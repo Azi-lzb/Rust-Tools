@@ -1,10 +1,11 @@
 [package]
 name = "pytools-core"
-version = "1.1.1"
+version = "1.3.1"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+excel-summary-rust = { path = "simple-summary" }
 excel-aspose.workspace = true
 anyhow.workspace = true
 chrono.workspace = true

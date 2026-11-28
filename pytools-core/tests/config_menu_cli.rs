@@ -77,7 +77,7 @@ fn missing_configuration_bootstraps_through_menu_and_can_be_viewed() -> Result<(
     assert!(!stdout.contains("实际读取组件"));
 
     let workbook = read_workbook(&config)?;
-    assert_eq!(workbook.sheets.len(), 11);
+    assert_eq!(workbook.sheets.len(), 12);
     assert_eq!(workbook.sheets[0].name, "全局配置");
     assert_eq!(
         load_global(&config)?.log_dir,
@@ -348,7 +348,7 @@ fn default_menu_configuration_is_created_beside_executable_not_working_directory
     assert!(expected_config.is_file());
     assert!(!launch_dir.join("config/config.xlsx").exists());
     let workbook = read_workbook(&expected_config)?;
-    assert_eq!(workbook.sheets.len(), 11);
+    assert_eq!(workbook.sheets.len(), 12);
     assert_eq!(workbook.sheets[0].name, "全局配置");
     Ok(())
 }
@@ -486,7 +486,7 @@ fn config_menu_history_records_writer_and_view_without_config_contents() -> Resu
     assert!(!init_history_text.contains(&config.to_string_lossy().to_string()));
     let init_history: Value = serde_json::from_str(&init_history_text)?;
     assert_eq!(init_history["metrics"]["operation"], "initialized");
-    assert_eq!(init_history["metrics"]["sheets"], 11);
+    assert_eq!(init_history["metrics"]["sheets"], 12);
     assert_eq!(init_history["actual_engines"][0], "rust_xlsxwriter");
     assert_eq!(init_history["excel_writer_invoked"], true);
     assert_eq!(init_history["excel_modifier_invoked"], false);
@@ -512,7 +512,7 @@ fn config_menu_history_records_writer_and_view_without_config_contents() -> Resu
     let view_history: Value = serde_json::from_str(&view_history_text)?;
     assert_eq!(view_history["feature_id"], "PT-5-2");
     assert_eq!(view_history["status"], "succeeded");
-    assert_eq!(view_history["metrics"]["sheet_count"], 11);
+    assert_eq!(view_history["metrics"]["sheet_count"], 12);
     assert!(view_history["actual_engines"]
         .as_array()
         .is_some_and(|engines| engines.iter().any(|engine| engine == "calamine")));

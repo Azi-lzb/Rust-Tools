@@ -227,6 +227,7 @@ pub fn menu_reference(feature: &str, name: &str) -> Option<&'static str> {
         return Some(menu);
     }
     match feature {
+        "1-8" => Some("1-8"),
         "1-1" => Some("1-1"),
         "PT-6-1" => Some("1-2"),
         "PT-6-2" if name.contains("命名区域") => Some("1-3"),

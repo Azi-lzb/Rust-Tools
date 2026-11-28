@@ -253,13 +253,18 @@ pub fn initialize_new_config(path: impl AsRef<Path>) -> Result<ConfigInitResult>
     rename.write_string(1, 15, "sheet1@A1;sheet2@A2")?;
     rename.write_string(1, 16, "示例：按文件内容单元格生成前缀")?;
     write_examples(&mut workbook)?;
+    let functions = workbook.add_worksheet();
+    functions.set_name("函数映射")?;
+    for (row, col, value) in simple_summary_function_defaults()? {
+        functions.write_string(row, col, value)?;
+    }
     workbook
         .save(path)
         .with_context(|| format!("save new configuration {}", path.display()))?;
     Ok(ConfigInitResult {
         created: true,
         path: path.to_path_buf(),
-        sheets: SHEET_SPECS.len(),
+        sheets: SHEET_SPECS.len() + 1,
         message: "new configuration template created; existing files are never overwritten".into(),
     })
 }
@@ -415,6 +420,16 @@ pub fn build_config_repair_plan(
                     });
                 }
             }
+        }
+    }
+    if !dump.sheets.iter().any(|sheet| sheet.name == "函数映射") {
+        operations.push(EditOperation::CreateSheet { name: "函数映射".into() });
+        for (row, column, value) in simple_summary_function_defaults()? {
+            operations.push(EditOperation::SetCellValue {
+                sheet: "函数映射".into(),
+                cell: format!("{}{}", column_letters(usize::from(column) + 1), row + 1),
+                value: PlannedCellValue::Text(value),
+            });
         }
     }
     // V2 repair preserves existing workbook data. Although the legacy Python
@@ -748,6 +763,23 @@ fn column_letters(mut column: usize) -> String {
         column = (column - 1) / 26;
     }
     result
+}
+
+fn simple_summary_function_defaults() -> Result<Vec<(u32, u16, String)>> {
+    let rows: Vec<Vec<Option<String>>> =
+        serde_json::from_str(include_str!("simple_summary_functions.json"))?;
+    Ok(rows
+        .into_iter()
+        .enumerate()
+        .flat_map(|(row, cells)| {
+            cells
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(column, value)| {
+                    value.map(|value| (row as u32, column as u16, value))
+                })
+        })
+        .collect())
 }
 
 fn write_examples(workbook: &mut Workbook) -> Result<()> {

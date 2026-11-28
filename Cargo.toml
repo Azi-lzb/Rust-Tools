@@ -7,6 +7,7 @@ members = [
     "crates/excel-editor",
     "crates/ooxml-patch",
     "pytools-core",
+    "pytools-core/simple-summary",
 ]
 # vendor 修改版不作为成员（依赖图独立），仅通过 [patch.crates-io] 生效。
 exclude = [

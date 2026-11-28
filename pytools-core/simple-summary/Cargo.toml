@@ -1,0 +1,24 @@
+[package]
+name = "excel-summary-rust"
+version = "0.6.2"
+edition = "2024"
+license.workspace = true
+
+[lib]
+name = "excel_summary"
+
+[dependencies]
+bigdecimal = "0.4.11"
+calamine.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+dunce = "1"
+num-integer = "0.1"
+regex = "1"
+roxmltree.workspace = true
+same-file = "1"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+umya-spreadsheet.workspace = true
+unicode-casefold = "0.2"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }

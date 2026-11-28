@@ -15,6 +15,73 @@ use std::{
 
 static NEXT_TEST_DIRECTORY_ID: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn simple_summary_menu_uses_config_and_reports_only_published_inputs() -> Result<()> {
+    for (corrupt, choose_output_dir) in [(false, false), (false, true), (true, false)] {
+        let root = TestDirectory::new()?;
+        let config = root.path().join("app/config/config.xlsx");
+        pytools_core::config_admin::initialize_new_config(&config)?;
+        let template = root.path().join("template.xlsx");
+        let source = root.path().join("source.xlsx");
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet().set_name("Data")?;
+        sheet.write_string(1, 1, "FUN_1()")?;
+        workbook.save(&template)?;
+        create_used_range_source(&source, "机构", 12.0)?;
+        let before = fs::read(&template)?;
+        if corrupt {
+            fs::write(&source, b"invalid XLSX")?;
+        }
+        let source_before = fs::read(&source)?;
+        let default_dir = root.path().join("app/output");
+        let selected_dir = root.path().join("自选 输出;目录");
+        let (directory_input, expected_dir) = if choose_output_dir {
+            fs::create_dir(&selected_dir)?;
+            (format!("\"{}\"", selected_dir.display()), &selected_dir)
+        } else {
+            (String::new(), &default_dir)
+        };
+        let input = format!(
+            "1\n8\n{}\n1\n{};{}\n{directory_input}\n0\n",
+            template.display(),
+            source.display(),
+            source.display()
+        );
+        let result = run_menu_view(&config, &input, "user")?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let terminal = String::from_utf8_lossy(&result.stdout);
+        assert!(terminal.contains("8  按模板公式汇总"), "{terminal}");
+        let (_, history, _) = read_single_history(&root.path().join("app/logs"), "1-8_")?;
+        assert_eq!(history["feature_name"], "按模板公式汇总");
+        assert_eq!(history["output_stats"]["saved"], !corrupt);
+        assert_eq!(history["input_stats"]["succeeded"], usize::from(!corrupt));
+        assert_eq!(history["input_stats"]["failed"], usize::from(corrupt));
+        assert_eq!(history["input_stats"]["skipped"], 1);
+        assert_eq!(
+            history["overall_status"],
+            if corrupt { "FAILED" } else { "SUCCESS" }
+        );
+        if !corrupt {
+            let path = fs::read_dir(expected_dir)?
+                .next()
+                .context("汇总输出缺失")??
+                .path();
+            let workbook = read_workbook(&path)?;
+            assert_eq!(workbook.sheets[0].values["B2"]["value"], 12.0);
+        }
+        if choose_output_dir || corrupt {
+            assert!(!default_dir.exists());
+        }
+        assert_eq!(fs::read(&template)?, before);
+        assert_eq!(fs::read(&source)?, source_before);
+    }
+    Ok(())
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {

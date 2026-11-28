@@ -803,6 +803,7 @@ where
             output,
             "  7  时序配置预校验  【时序提取规则；路径标准化映射；全局配置】"
         )?;
+        writeln!(output, "  8  按模板公式汇总  【函数映射】")?;
         writeln!(output, "  0  返回")?;
         writeln!(output, "--------------------------")?;
         let Some(choice) = read_menu_choice(input, output, "子菜单选择> ")? else {
@@ -817,14 +818,65 @@ where
             "5" => "data.named_validation_extract",
             "6" => "data.header_path_compare",
             "7" => "data.timeline_precheck",
+            "8" => "data.simple_summary",
             "0" => return Ok(()),
             _ => {
-                writeln!(output, "仅接受 1、2、3、4、5、6、7 或 0")?;
+                writeln!(output, "仅接受 1 至 8 或 0")?;
                 continue;
             }
         };
 
         match feature_id {
+            "data.simple_summary" => {
+                let Some(template_path) = choose_input_paths(
+                    "选择含汇总公式的模板（.xlsx）",
+                    false,
+                    NativeFileFilter::XlsxOnly,
+                    input,
+                    output,
+                    allow_native_dialog,
+                )?.and_then(|paths| paths.into_iter().next()) else {
+                    return Ok(());
+                };
+                let Some(source_paths) = choose_source_files_or_folders(
+                    "选择按模板公式汇总的源文件或文件夹（.xlsx）",
+                    NativeFileFilter::XlsxOnly,
+                    input,
+                    output,
+                    allow_native_dialog,
+                )? else {
+                    return Ok(());
+                };
+                let chosen_output_dir = allow_native_dialog
+                    .then(|| native_folder_dialog("选择按模板公式汇总的输出目录（可跳过）"))
+                    .flatten();
+                let output_dir = if let Some(path) = chosen_output_dir {
+                    path
+                } else {
+                    writeln!(
+                        output,
+                        "→ 可手动输入输出目录，直接回车使用默认目录：{}",
+                        display_path_for_user(&global.output_dir)
+                    )?;
+                    read_menu_choice(input, output, "输出目录> ")?
+                        .map(|path| PathBuf::from(path.trim_matches('"')))
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or_else(|| global.output_dir.clone())
+                };
+                let output_path = excel_summary::default_output_path(&template_path, &output_dir);
+                run_simple_summary_menu(
+                    output,
+                    global,
+                    log_view,
+                    excel_summary::AggregationRequest {
+                        template_path,
+                        source_paths,
+                        output_path,
+                        config_path: Some(config_path.to_path_buf()),
+                    },
+                )?;
+                return Ok(());
+            }
             "data.timeline_wide_summary" => {
                 if config_error.is_some() {
                     writeln!(output, "当前配置不可用；请先进入 7-1 初始化/修复配置。")?;
@@ -4089,6 +4141,185 @@ impl ConfiguredRunLog {
         }
         summary
     }
+}
+
+fn run_simple_summary_menu<W: Write>(
+    output: &mut W,
+    global: &GlobalConfig,
+    log_view: &str,
+    request: excel_summary::AggregationRequest,
+) -> Result<()> {
+    use excel_summary::model::{AggregationPhase, Severity};
+    use pytools_core::run_logging::{BusinessIssue, FileStatus, Level, OutputStats};
+
+    let mut session =
+        UnifiedRunSession::new(&global.log_dir, "1-8", "按模板公式汇总", log_view, None);
+    session.set_inputs(&request.source_paths, None);
+    let stage = std::cell::Cell::new("read_config_and_template");
+    session.progress(
+        Level::Info,
+        "phase_started",
+        stage.get(),
+        "started",
+        "读取函数映射与汇总模板",
+        None,
+        Some("Calamine / UMYA / OOXML"),
+        None,
+    );
+    let result = {
+        let log = std::cell::RefCell::new(&mut session);
+        let phase = |phase| {
+            let (name, message) = match phase {
+                AggregationPhase::ReadSources => ("read_sources", "读取源工作簿并累加模板参数"),
+                AggregationPhase::Calculate => ("calculate", "计算模板汇总公式"),
+                AggregationPhase::Publish => ("validate_and_publish", "校验并发布汇总工作簿"),
+            };
+            stage.set(name);
+            log.borrow_mut().progress(
+                Level::Info,
+                "phase_started",
+                name,
+                "started",
+                message,
+                None,
+                None,
+                None,
+            );
+        };
+        excel_summary::aggregate(
+            &request,
+            &excel_summary::RunControl {
+                phase: Some(&phase),
+                ..Default::default()
+            },
+        )
+    };
+    let (issues, successful_indices) = match &result {
+        Ok(report) => {
+            session.set_business_metric("汇总指令数", serde_json::json!(report.rule_count));
+            session.set_business_metric(
+                "读取源工作表数",
+                serde_json::json!(report.source_sheet_count),
+            );
+            (&report.issues, report.source_indices.as_slice())
+        }
+        Err(error) => (&error.issues, &[][..]),
+    };
+    for issue in issues {
+        if issue.severity == Severity::Info {
+            continue;
+        }
+        let file = Path::new(&issue.source_file)
+            .file_name()
+            .and_then(|name| name.to_str());
+        let (sheet, cell) = if issue.source_sheet.is_empty() {
+            (issue.template_sheet.as_str(), issue.template_cell.as_str())
+        } else {
+            (issue.source_sheet.as_str(), issue.source_cell.as_str())
+        };
+        let mut event = session.tracker.event(
+            if issue.severity == Severity::Error {
+                Level::Error
+            } else {
+                Level::Warn
+            },
+            "aggregation_issue",
+            stage.get(),
+            "issue",
+            "按模板公式汇总发现异常",
+        );
+        event.file_name = file.map(str::to_owned);
+        event.file_index = issue.source_index.map(|index| index + 1);
+        event.sheet_name = (!sheet.is_empty()).then(|| sheet.to_owned());
+        event.cell_address = (!cell.is_empty()).then(|| cell.to_owned());
+        event.error_code = Some(issue.code.clone());
+        session.record_business_issue(
+            BusinessIssue::new(&issue.code, "按模板公式汇总发现异常").at(
+                file,
+                event.sheet_name.as_deref(),
+                event.cell_address.as_deref(),
+            ),
+        );
+        session.write_event(&event);
+        writeln!(
+            output,
+            "{} {} {}：{}",
+            file.unwrap_or("模板"),
+            sheet,
+            cell,
+            issue.message
+        )?;
+    }
+    for offset in 0..request.source_paths.len() {
+        let issue = issues
+            .iter()
+            .find(|issue| issue.severity == Severity::Error && issue.source_index == Some(offset));
+        let (status, attempted, message, code) = if successful_indices.contains(&offset) {
+            (
+                FileStatus::Succeeded,
+                true,
+                "已计入发布的汇总工作簿",
+                None,
+            )
+        } else if let Some(issue) = issue {
+            (
+                FileStatus::Failed,
+                true,
+                "源工作簿汇总失败",
+                Some(issue.code.as_str()),
+            )
+        } else {
+            (FileStatus::Skipped, false, "未计入本次发布结果", None)
+        };
+        session.file_result(
+            offset + 1,
+            status,
+            attempted,
+            stage.get(),
+            message,
+            code,
+            None,
+        );
+    }
+    let mut outputs = Vec::new();
+    match result {
+        Ok(report) => {
+            writeln!(
+                output,
+                "按模板公式汇总已保存：{}",
+                display_path_for_user(&report.output_path)
+            )?;
+            outputs.push(report.output_path);
+        }
+        Err(error) => {
+            let message = "按模板公式汇总失败，未生成结果";
+            writeln!(output, "{message}：{error}")?;
+            session.operation_failure(
+                stage.get(),
+                "SIMPLE_SUMMARY_FAILED",
+                message,
+                &anyhow::anyhow!(message),
+            );
+        }
+    }
+    let saved = !outputs.is_empty();
+    let (summary, _) = session.finish(
+        !saved,
+        false,
+        false,
+        &outputs,
+        Some(OutputStats {
+            workbooks_saved: Some(outputs.len()),
+            sheets_saved: None,
+            saved: Some(saved),
+        }),
+        None,
+        None,
+    );
+    if log_view == "user" {
+        emit_unified_terminal_summary_with_outputs(&summary, &outputs);
+    }
+    Ok(())
 }
 
 /// Shared run log adapter for file operations that already expose structured
