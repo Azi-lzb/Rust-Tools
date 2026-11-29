@@ -6,10 +6,10 @@ BetterOffice model and calculation crates and does not link into production.
 
 ## Reproduce
 
-Run from the Rust-Tools-test root in PowerShell:
+Run from the Rust-Tools repository root in PowerShell:
 
 ```powershell
-$env:CARGO_TARGET_DIR = 'F:\RustBuild\pytools-test'
+$env:CARGO_TARGET_DIR = 'D:\RustBuild\pytools-benchmarks\betteroffice-modification-audit'
 cargo test --release --offline --manifest-path benchmark/rust-xlsx-modifier/adapters/betteroffice/Cargo.toml
 cargo run --release --offline --manifest-path benchmark/rust-xlsx-modifier/adapters/betteroffice/Cargo.toml -- audit benchmark/rust-xlsx-modifier/adapters/betteroffice/results
 cargo run --release --offline --manifest-path benchmark/rust-xlsx-modifier/adapters/betteroffice/Cargo.toml -- gen100k benchmark/rust-xlsx-modifier/adapters/betteroffice/results

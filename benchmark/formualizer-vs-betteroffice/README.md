@@ -16,7 +16,7 @@ production runtime. Nothing here changes rustTools menus or the 1-4 route.
 2. From the repository root, build and run the basic fixture:
 
    ```powershell
-   $env:CARGO_TARGET_DIR='F:\RustBuild\pytools-test'
+   $env:CARGO_TARGET_DIR='D:\RustBuild\pytools-benchmarks\formualizer-vs-betteroffice'
    cargo run --release --locked --offline --manifest-path benchmark/formualizer-vs-betteroffice/Cargo.toml -- run benchmark/formualizer-vs-betteroffice/fixtures/synthetic/formula-suite.xlsx benchmark/formualizer-vs-betteroffice/results/synthetic benchmark/formualizer-vs-betteroffice/fixtures/synthetic/cases.json benchmark/formualizer-vs-betteroffice/fixtures/synthetic/excel-com-oracle.json benchmark/formualizer-vs-betteroffice/fixtures/synthetic/excel-com-incremental-oracle.json
    ```
 

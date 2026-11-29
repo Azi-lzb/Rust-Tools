@@ -8,7 +8,7 @@
 
 | 工作目录 | 分支 | 主要用途 | `CARGO_TARGET_DIR` |
 | --- | --- | --- | --- |
-| `C:\Users\AZI\Desktop\VibeCode\Rust-Tools` | `main` | 正式集成、回归和 Release 发布 | `F:\RustBuild\pytools` |
+| `C:\Users\AZI\Desktop\VibeCode\Rust-Tools` | `main` | 正式集成、回归和 Release 发布 | `D:\RustBuild\pytools` |
 | `C:\Users\AZI\Desktop\VibeCode\Rust-Tools-feature` | `feature/business-development` | 业务功能与定点修复 | `F:\RustBuild\pytools-feature` |
 | `C:\Users\AZI\Desktop\VibeCode\Rust-Tools-test` | `test/business-coverage` | 测试、夹具和测试发现的定点修复 | `F:\RustBuild\pytools-test` |
 
@@ -16,7 +16,8 @@
 - 开始修改或运行 Cargo 前，先确认 `git rev-parse --show-toplevel` 和 `git branch --show-current` 与当前工作目录/任务一致；不要在一个工作树里改写另一个工作树的源码、配置或 `dist`。
 - Feature 与 Test 都可以修改 Rust 业务代码、Excel-Core 和测试。若要共同修改同一公共模块，先明确各自文件/接口边界；各自先提交到本分支，再通过普通 Git merge 集成到 `main`。冲突应针对性解决，禁止用强制 reset、覆盖或丢弃修改来处理。
 - 只有 `main` 可进行正式集成和发布；Feature/Test 的构建与压缩包必须清楚标记为测试产物。正式发布前在 `main` 运行所需回归并完成验收。
-- 任何直接 Cargo 命令都必须先按上表为当前工作树设置 `CARGO_TARGET_DIR`，避免默认在 C 盘生成 `target` 或多个工作树共用缓存。Release 构建使用 `cargo build --release --offline -p pytools-core --bin RustTools`（main 分支映射 `F:\RustBuild\pytools`）。
+- 任何直接 Cargo 命令都必须先按上表为当前工作树设置 `CARGO_TARGET_DIR`，避免默认在 C 盘生成 `target` 或多个工作树共用缓存。Release 构建使用 `cargo build --release --offline -p pytools-core --bin RustTools`（main 分支映射 `D:\RustBuild\pytools`）。
+- 按用户要求，E、F 盘（含 WSL 的 `/mnt/e`、`/mnt/f`）不得用于新的编译产物或编译缓存。Windows 主工作树使用 `D:\RustBuild\pytools`，WSL 使用 `/mnt/d/RustBuild/pytools`。构建前确认目录实际落在 D 盘；D 盘不可用时先报告。表中的 Feature/Test 旧 F 盘路径仅供查阅，恢复并行前须在 D 盘另设独立目录。
 - 所有 BAT 必须以脚本自身目录 `%~dp0` 定位项目，只操作当前工作树，不引用旧 Main、其他项目或旧 Codex 工作树。
 - 本仓库独立拥有业务代码、Cargo workspace、配置和 `crates/` 内的 Excel-Core。不得依赖旧共享 Main、其他项目或旧共享 workspace 的源码、同步、合并或 cherry-pick；可按当前业务需要独立修改本仓库的 Excel-Core，不为统一其他项目而覆盖现有实现。
 - Python 原项目 `C:\Users\AZI\Desktop\VibeCode\4.pytools-main` 只读，`probe/` 和测试辅助中的 Python 仅供按需比较。所有交互菜单不要求外部 ExcelModifier capability 文件；需要修改既有 XLSX 时使用随包隔离 openpyxl worker 或该功能已确定的专用路径，并继续执行候选校验、源文件快照和安全提交。Openpyxl worker 不承载 PyTools 业务规则或公式计算。Windows 上经用户明确授权，可为 5-1 至 5-7 增加与 PyCode 对应的、按功能限定的 Excel/WPS COM 业务操作，优先用于需要处理 `.xls` 的既有功能；这是专用业务路由，不是通用 Excel 修改器，当前需逐项实现和验收。其他读取、新建、转换和公式重算仍分别按 Calamine、rust_xlsxwriter、pywin32 COM 或 Linux LibreOffice Calc 路由。4-5 对 `.xlsx` 使用 Openpyxl（改写跨表公式和命名区域引用），对 Windows `.xls` 使用专用 pywin32 Excel/WPS COM 改名路由（本轮 Excel.Application 已验证，WPS 尚需单独验收）。Linux `.xls` 改名不支持，可先通过 4-4 转为 `.xlsx`；4-5 的 Linux `.xlsx` 菜单路由使用随包通用 Openpyxl worker，改写跨表公式和命名区域、保留可验证的公式缓存，并在候选校验和源快照检查后安全提交；不能安全改写的动态引用拒绝提交。此接入不代表麒麟或 deb 安装验收通过。Linux 1-4 公式重算使用用户提供的 LibreOffice UNO worker。

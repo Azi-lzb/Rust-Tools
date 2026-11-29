@@ -12,7 +12,7 @@ $tempRoot = Join-Path $env:TEMP "aspose-dotnet-worker-$runId"
 $publishRoot = Join-Path $tempRoot 'publish'
 $inputRoot = Join-Path $tempRoot 'input'
 $outputRoot = Join-Path $tempRoot 'output'
-$targetRoot = 'F:\RustBuild\pytools-test'
+$targetRoot = 'D:\RustBuild\pytools-benchmarks'
 $evidence = Join-Path $experimentRoot 'reports\evidence\bridge\aspose-dotnet-worker'
 $samples = Join-Path $experimentRoot 'reports\samples\bridge\aspose-dotnet-worker'
 New-Item -ItemType Directory -Force -Path $publishRoot, $inputRoot, $outputRoot, $evidence, $samples, $targetRoot | Out-Null

@@ -171,15 +171,14 @@ defaults; explicit paths can be supplied for reproducible capture.
 
 ## Build and targeted tests
 
-Use the portable SDK unpacked at
-`F:/RustBuild/pytools/aspose-worker-sdk-10.0.404`; no system install is required.
-Set DOTNET_ROOT to that directory. Restore from the existing NuGet cache, then
+Set DOTNET_ROOT to the directory of the existing portable SDK. Restore from the
+existing NuGet cache, then
 build with BaseIntermediateOutputPath and OutputPath under
-`F:/RustBuild/pytools/aspose-worker/{obj,bin}`. Repository bin/obj, DLL/PDB and
+`D:/RustBuild/pytools/aspose-worker/{obj,bin}`. Repository bin/obj, DLL/PDB and
 test-output are ignored; licenses must never enter Git.
 
 Before **every** Cargo invocation in main set
-`CARGO_TARGET_DIR=F:/RustBuild/pytools`.
+`CARGO_TARGET_DIR=D:/RustBuild/pytools`.
 
 ```text
 cargo fmt --manifest-path tools/aspose-worker-host/Cargo.toml -- --check

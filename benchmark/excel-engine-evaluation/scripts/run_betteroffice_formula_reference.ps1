@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $experimentRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = (Resolve-Path (Join-Path $experimentRoot '..\..')).Path
-$targetDir = 'F:\RustBuild\pytools-test\betteroffice-reference'
+$targetDir = 'D:\RustBuild\pytools-benchmarks\betteroffice-reference'
 $env:CARGO_TARGET_DIR = $targetDir
 $manifest = Join-Path $experimentRoot 'bridge\betteroffice\Cargo.toml'
 $evidence = Join-Path $experimentRoot 'reports\evidence\formula-reference'

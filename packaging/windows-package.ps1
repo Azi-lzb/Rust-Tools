@@ -31,7 +31,7 @@ if ($PackageKind -eq 'release' -and ($branch -ne 'main' -or -not $ReleaseAccepte
 }
 
 if (-not (Test-Path -LiteralPath $exe)) {
-    throw "Missing $exe. Build release first: cargo build --release --offline -p pytools-core --bin RustTools"
+    throw "Missing $exe. Set CARGO_TARGET_DIR=D:\RustBuild\pytools and run cargo build --release --offline -p pytools-core --bin RustTools from main."
 }
 if (-not (Test-Path -LiteralPath $pythonDir)) {
     throw "Missing $pythonDir. Stage runtime first: python packaging/openpyxl/stage-windows-runtime.py --dist dist"

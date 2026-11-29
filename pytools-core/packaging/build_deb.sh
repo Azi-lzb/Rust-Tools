@@ -46,13 +46,37 @@ if [[ -n "${PACKAGE_REVISION:-}" ]]; then
     VERSION="$VERSION.$PACKAGE_REVISION"
 fi
 case "$branch" in
-  feature/business-development) default_target=/mnt/f/RustBuild/pytools-feature ;;
-  test/business-coverage) default_target=/mnt/f/RustBuild/pytools-test ;;
-  main) default_target=/mnt/f/RustBuild/pytools ;;
+  feature/business-development) default_target=/mnt/d/RustBuild/pytools-feature ;;
+  test/business-coverage) default_target=/mnt/d/RustBuild/pytools-test ;;
+  main) default_target=/mnt/d/RustBuild/pytools ;;
   *) [[ -n "$CARGO_TARGET_DIR" ]] || { echo "Set a separate CARGO_TARGET_DIR for this branch" >&2; exit 1; } ;;
 esac
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$default_target}"
-OUT_DIR="$CARGO_TARGET_DIR/deb"
+OUT_DIR="${PACKAGE_OUTPUT_DIR:-$CARGO_TARGET_DIR/deb}"
+
+check_output_location() {
+    local label="$1" location="$2"
+    if [[ "$location" != [eEfF]:* ]]; then
+        location="$(realpath -m -- "$location")"
+    fi
+    case "$location" in
+        [eEfF]:*|/mnt/[eEfF]|/mnt/[eEfF]/*)
+            printf '%s points to E: or F: (%s). Use D: or a Linux-local directory.\n' "$label" "$location" >&2
+            return 1 ;;
+    esac
+}
+
+check_output_location PACKAGE_OUTPUT_DIR "$OUT_DIR"
+check_output_location "Packaging staging directory" /tmp
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+    check_output_location CARGO_TARGET_DIR "$CARGO_TARGET_DIR"
+    check_output_location CARGO_BUILD_BUILD_DIR "${CARGO_BUILD_BUILD_DIR:-$CARGO_TARGET_DIR}"
+    check_output_location CARGO_HOME "${CARGO_HOME:-$HOME/.cargo}"
+    check_output_location RUSTUP_HOME "${RUSTUP_HOME:-$HOME/.rustup}"
+    check_output_location ZIG_GLOBAL_CACHE_DIR "${ZIG_GLOBAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig}"
+    check_output_location ZIG_LOCAL_CACHE_DIR "${ZIG_LOCAL_CACHE_DIR:-$WORKSPACE/.zig-cache}"
+    check_output_location TMPDIR "${TMPDIR:-/tmp}"
+fi
 STAGING="$(mktemp -d /tmp/rusttools-deb-XXXXXX)"
 export CARGO_TARGET_DIR
 export PATH="/root/.cargo/bin:/root/.local/bin:$PATH"

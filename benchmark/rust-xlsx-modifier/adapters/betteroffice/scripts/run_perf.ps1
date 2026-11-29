@@ -3,7 +3,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Results = [System.IO.Path]::GetFullPath($Results)
-$Exe = 'F:\RustBuild\pytools-test\release\betteroffice-modification-audit.exe'
+$Exe = 'D:\RustBuild\pytools-benchmarks\betteroffice-modification-audit\release\betteroffice-modification-audit.exe'
 $Stdout = Join-Path $Results 'perf.stdout.txt'
 $Stderr = Join-Path $Results 'perf.stderr.txt'
 $Started = Get-Date

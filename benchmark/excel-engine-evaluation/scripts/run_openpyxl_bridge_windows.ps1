@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $experimentRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = (Resolve-Path (Join-Path $experimentRoot '..\..')).Path
-$targetDir = 'F:\RustBuild\pytools-test\bridge-python'
+$targetDir = 'D:\RustBuild\pytools-benchmarks\bridge-python'
 $env:CARGO_TARGET_DIR = $targetDir
 $project = Join-Path $experimentRoot 'bridge\python\rust-client\Cargo.toml'
 $worker = Join-Path $experimentRoot 'bridge\python\worker.py'

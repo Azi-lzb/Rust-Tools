@@ -14,10 +14,10 @@ BetterOffice 当前只测 XLSX 的计算，Calamine→模型装载在计时外�
 
 ## 命令
 
-所有 Cargo 先设置 `$env:CARGO_TARGET_DIR='F:\RustBuild\pytools'`。
+所有 Cargo 先设置 `$env:CARGO_TARGET_DIR='D:\RustBuild\pytools'`。
 
 1. `cargo build --release --offline --manifest-path benchmark/excel-engine-evaluation/baselines/adapters/rust/Cargo.toml --bin four_dim`
-2. 用现有 .NET 10 SDK publish `four_dim/dotnet/FourDim.csproj` 到 `F:/RustBuild/pytools/fourdim-dotnet`，中间产物也置 F 盘，不安装 SDK。
+2. 用现有 .NET 10 SDK publish `four_dim/dotnet/FourDim.csproj` 到 `D:/RustBuild/pytools/fourdim-dotnet`，中间产物也置于该目录下，不安装 SDK。
 3. `fixtures.py <新结果根>/fixtures`，使用已有初版 1/10 MiB 合成样本；不存在时先运行父级 fixtures/generate.py。
 4. `FourDim.exe --fixture <新结果根>/fixtures`，生成 XLS/XLSX 错误缓存；independent openpyxl/xlrd 验证 2048 个缓存均为 -9999。
 5. `run.py --root <新结果根> --rust .../four_dim.exe --aspose .../FourDim.exe --no-tiered`。读写检查点输出后等待结果根的 `phase2.ready`，用于先给用户第一版表格；写入该标记后继续，不重启 Worker。

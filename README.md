@@ -5,8 +5,8 @@ Rust-Tools 是独立维护的 PyTools Rust 项目。正式源码目录为 `C:\Us
 ## Windows 启动与构建
 
 - 直接双击 `dist\RustTools.exe` 即可运行交互菜单；程序自动定位配置（依次探测 exe 目录、上级目录与当前目录的 `config.xlsx`），无需任何启动脚本。
-- `run-dev.bat` 从当前项目运行 Debug 菜单：调用 `cargo run --offline -p pytools-core --bin pytools -- menu`，复用 `F:\RustBuild\pytools` 增量缓存，并默认读取项目根目录的 `config.xlsx`。首次编译可能较慢；后续按源码变化增量重编译，不打 Release 包。
-- Release 构建入口：`cargo build --release --offline -p pytools-core --bin RustTools`（`CARGO_TARGET_DIR=F:\RustBuild\pytools`）；成功后将 `RustTools.exe` 复制到本项目 `dist\`。
+- `run-dev.bat` 从当前项目运行 Debug 菜单：调用 `cargo run --offline -p pytools-core --bin pytools -- menu`，复用 `D:\RustBuild\pytools` 增量缓存，并默认读取项目根目录的 `config.xlsx`。首次编译可能较慢；后续按源码变化增量重编译，不打 Release 包。
+- Release 构建入口：`cargo build --release --offline -p pytools-core --bin RustTools`（`CARGO_TARGET_DIR=D:\RustBuild\pytools`）；成功后将 `RustTools.exe` 复制到本项目 `dist\`。
 - Windows 包：先 `python packaging/openpyxl/stage-windows-runtime.py --dist dist` 暂存运行时，再
   `powershell -File packaging/windows-package.ps1` 组装。包内布局（解压后在根目录双击 exe 即用）：
   `RustTools.exe` + `config/config.xlsx` + `python/`（openpyxl 运行时）+ `doc/README.md`。

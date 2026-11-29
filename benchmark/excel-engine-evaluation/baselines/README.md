@@ -20,7 +20,7 @@ Aspose .NET 保持外部独立评估探针；SDK、运行时、许可证及生�
 - `compare/package_diff.py`：全部 ZIP 部件未压缩内容哈希与单独 XML 规范化结果，不把容器压缩差异当作结构变化。
 - `capabilities.py`：合成 XLS 未缓存公式（检查真实 BIFF 字节）和 XLSX no-op/值/样式/页眉修改，保存原始输出及差异。
 
-所有直接 Cargo 命令必须先设置 `$env:CARGO_TARGET_DIR='F:\RustBuild\pytools'`，然后仅构建本目录独立 manifest。依赖离线复用，.NET SDK 使用现有 `%TEMP%/dotnet-sdk-10.0.404-expanded/dotnet.exe`，输出在 F 盘专用目录。不安装 SDK、不运行主项目构建、不更新 dist。
+所有直接 Cargo 命令必须先设置 `$env:CARGO_TARGET_DIR='D:\RustBuild\pytools'`，然后仅构建本目录独立 manifest。依赖离线复用，.NET SDK 使用现有 `%TEMP%/dotnet-sdk-10.0.404-expanded/dotnet.exe`，中间产物和发布输出都使用 `D:\RustBuild\pytools` 下的实验专用子目录。不安装 SDK、不运行主项目构建、不更新 dist。
 
 ## 计时口径
 

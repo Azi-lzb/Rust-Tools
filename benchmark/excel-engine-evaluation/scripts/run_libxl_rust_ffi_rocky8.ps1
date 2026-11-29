@@ -8,7 +8,7 @@ $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $tempRoot = Join-Path $env:TEMP "libxl-ffi-rocky8-$runId"
 $packageRoot = Join-Path $tempRoot 'package'
 $outputRoot = Join-Path $tempRoot 'output'
-$targetRoot = 'F:\RustBuild\pytools-test'
+$targetRoot = 'D:\RustBuild\pytools-benchmarks'
 $evidence = Join-Path $experimentRoot 'reports\evidence\bridge\libxl-ffi'
 $samples = Join-Path $experimentRoot 'reports\samples\bridge\libxl-ffi'
 New-Item -ItemType Directory -Force -Path $packageRoot, $outputRoot, $evidence, $samples, $targetRoot | Out-Null
