@@ -4,12 +4,12 @@
 use crate::config::PrintTask;
 use crate::engine_diag::{DiagEvent, DiagOutcome, DiagStage};
 use crate::print_ops::{
-    is_xls_print_source, write_xls_static_print_group, write_xls_static_print_group_with_layouts,
-    xls_print_limitations, StaticPrintExecution, PRINT_AUTO_MAX_WIDTH, PRINT_AUTO_MIN_WIDTH,
-    PRINT_AUTO_WIDTH_PADDING, PRINT_DATE_DISPLAY_LENGTH, PRINT_WIDE_ASCII,
+    PRINT_AUTO_MAX_WIDTH, PRINT_AUTO_MIN_WIDTH, PRINT_AUTO_WIDTH_PADDING,
+    PRINT_DATE_DISPLAY_LENGTH, PRINT_WIDE_ASCII, StaticPrintExecution, is_xls_print_source,
+    write_xls_static_print_group, write_xls_static_print_group_with_layouts, xls_print_limitations,
 };
 use crate::run_logging::BusinessIssue;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use excel_reader::SheetDump;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -1389,7 +1389,7 @@ pub fn run_configured_static_print_with_python(
 }
 
 fn run_com_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
-    use crate::conversion_engine::{unique_temp_dir, ConversionRuntime, TempDirGuard};
+    use crate::conversion_engine::{ConversionRuntime, TempDirGuard, unique_temp_dir};
     use crate::file_commit::sha256_file;
 
     ensure!(cfg!(windows), "打印 COM 版式路径仅支持 Windows");

@@ -177,7 +177,13 @@ fn numeric_text_blank_percent_grouping_exponent() {
             "{text}"
         );
     }
-    for text in ["NaN", "Inf", "1,23", "abc", "10%%", "1e1001", "1e-1001"] {
+    for text in ["NaN", "Inf", "1,23", "abc", "10%%"] {
+        let parsed = parse_text(text).unwrap();
+        assert!(parsed.blank);
+        assert_eq!(parsed.value, BigDecimal::zero());
+        assert!(parsed.coerced_text);
+    }
+    for text in ["1e1001", "1e-1001"] {
         assert!(parse_text(text).is_err(), "{text}");
     }
 }
@@ -244,6 +250,43 @@ fn eight_algorithms_and_blank_semantics() {
     }
 }
 #[test]
+fn empty_weight_results_are_distinct_from_zero_rates_and_cancelling_weights() {
+    for rows in [
+        vec![vec!["0", "0"], vec!["", ""]],
+        vec![vec!["", ""], vec!["0", "0"]],
+    ] {
+        let result = calculate("WAVG", &rows);
+        assert!(result.is_blank);
+        assert!(result.source_note.contains("正常无业务"));
+        assert!(
+            result
+                .notices
+                .iter()
+                .any(|n| n.code == "no_weight_data" && n.severity == Severity::Info)
+        );
+    }
+    let mismatch = calculate("WAVG", &[vec!["3%", "0"]]);
+    assert!(mismatch.is_blank);
+    assert!(
+        mismatch
+            .notices
+            .iter()
+            .any(|n| n.code == "no_weight_data" && n.severity == Severity::Warning)
+    );
+    let zero_rate = calculate("WAVG", &[vec!["0", "100"]]);
+    assert!(!zero_rate.is_blank);
+    assert_eq!(zero_rate.value, BigDecimal::zero());
+    let cancellation = calculate("WAVG", &[vec!["0", "100"], vec!["0", "-100"]]);
+    assert!(cancellation.is_blank);
+    assert!(
+        cancellation
+            .notices
+            .iter()
+            .any(|n| n.code == "zero_weight" && n.severity == Severity::Warning)
+    );
+}
+
+#[test]
 fn weighted_notices_and_zero_denominators() {
     let registry = FunctionRegistry::default();
     let mut calculator = (registry.get("WAVG").unwrap().factory)();
@@ -261,12 +304,13 @@ fn weighted_notices_and_zero_denominators() {
     assert_eq!(calculator.finish(1).value, BigDecimal::zero());
     for (name, code) in [("WAVG", "zero_weight"), ("RATIO", "zero_denominator")] {
         let result = calculate(name, &[vec!["1", "1"], vec!["2", "-1"]]);
-        assert!(
-            result
-                .notices
-                .iter()
-                .any(|n| n.severity == Severity::Error && n.code == code)
-        );
+        assert!(result.notices.iter().any(|n| n.severity
+            == if name == "WAVG" {
+                Severity::Warning
+            } else {
+                Severity::Error
+            }
+            && n.code == code));
     }
     assert!(
         (registry.get("AVG").unwrap().factory)()

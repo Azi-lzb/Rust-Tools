@@ -9,12 +9,32 @@ use excel_editor::{
 };
 use serde::Deserialize;
 use std::{
+    cell::Cell,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use crate::betteroffice_edit::BetterOfficeAdapter;
+
+thread_local! {
+    static APPEND_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn with_append_formula_policy<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset<'a>(&'a Cell<bool>, bool);
+
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    APPEND_ONLY.with(|scope| {
+        let _reset = Reset(scope, scope.replace(true));
+        run()
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -70,7 +90,7 @@ pub fn apply_plan_in_place(
         }
     };
     let commit =
-        match crate::file_commit::commit_validated_candidate(&candidate, &target, &original_hash) {
+        match crate::file_commit::commit_edit_execution(&execution, &target, &original_hash) {
             Ok(commit) => commit,
             Err(error) => {
                 let _ = fs::remove_file(&candidate);
@@ -144,8 +164,8 @@ pub(crate) fn apply_plan(
             EngineId::OoxmlPatch => {
                 backends.push(Arc::new(OoxmlHeaderTextBackend::new(capability)?))
             }
-            EngineId::OpenpyxlWorker => backends.push(Arc::new(
-                OpenpyxlXlsxBackend::for_product_binary(
+            EngineId::OpenpyxlWorker => {
+                let backend = OpenpyxlXlsxBackend::for_product_binary(
                     capability,
                     std::env::current_exe()
                         .context("resolve pytools executable for bundled openpyxl runtime")?,
@@ -154,8 +174,15 @@ pub(crate) fn apply_plan(
                 .with_sheet_verification(
                     crate::result_validation::current()
                         != crate::result_validation::ResultValidation::Off,
-                ),
-            )),
+                )
+                .with_default_cell_style_normalization(crate::result_validation::check_content());
+                let backend = if APPEND_ONLY.with(Cell::get) {
+                    backend.without_formula_cache_preservation()
+                } else {
+                    backend
+                };
+                backends.push(Arc::new(backend));
+            }
             EngineId::RustNativeOoxml => backends.push(Arc::new(
                 excel_editor::RustNativeOoxmlBackend::new(capability)?,
             )),
@@ -200,9 +227,11 @@ pub(crate) fn apply_plan_with_openpyxl_config(
     config: OpenpyxlWorkerConfig,
     platform: &str,
 ) -> Result<EditExecutionReport> {
-    let backend = OpenpyxlXlsxBackend::new(capability, config)?.with_sheet_verification(
-        crate::result_validation::current() != crate::result_validation::ResultValidation::Off,
-    );
+    let backend = OpenpyxlXlsxBackend::new(capability, config)?
+        .with_sheet_verification(
+            crate::result_validation::current() != crate::result_validation::ResultValidation::Off,
+        )
+        .with_default_cell_style_normalization(crate::result_validation::check_content());
     let mut modifier = ExcelModifier::new(
         platform,
         vec![Arc::new(backend)],

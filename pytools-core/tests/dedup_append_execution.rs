@@ -328,21 +328,15 @@ fn pt_2_5_absent_target_appends_unique_rows_through_the_rust_cli() -> Result<()>
 }
 
 #[test]
-fn pt_2_5_skips_existing_targets_when_header_names_order_or_width_differ() -> Result<()> {
+fn pt_2_5_skips_existing_targets_when_source_columns_do_not_match_in_order() -> Result<()> {
     let dir = TestDir::new();
     let source = dir.path("source.xlsx");
     make_source(&source)?;
     let source_before = fs::read(&source)?;
 
     for (case, headers) in [
-        (
-            "extra-target-column",
-            vec!["ID", "Amount", "Derived", "Extra"],
-        ),
-        (
-            "leading-header-whitespace",
-            vec![" ID", "Amount", "Derived"],
-        ),
+        ("missing-target-column", vec!["ID", "Amount"]),
+        ("different-target-column", vec!["ID", "Total", "Derived"]),
         ("reordered-target-columns", vec!["Amount", "ID", "Derived"]),
         (
             "blank-first-but-not-empty-header",
@@ -830,14 +824,21 @@ fn pt_2_5_chart_target_falls_back_to_openpyxl_and_keeps_charts() -> Result<()> {
 
     // 直接调用 planner 的直连追加执行器（菜单 2-3 在没有 capability 时
     // 走的正是这条路径）：umya 结构校验失败后应自动回退 openpyxl。
-    let candidate = pytools_core::dedup_ops::write_existing_append_candidate(&plan)
+    let execution = pytools_core::dedup_ops::write_existing_append_candidate_with_execution(&plan)
         .context("direct append with openpyxl fallback")?;
+    let candidate = &execution.output;
+    let validated_hash = pytools_core::file_commit::sha256_file(candidate)?;
+    assert_eq!(execution.engine, EngineId::OpenpyxlWorker);
+    assert_eq!(
+        execution.validated_output_sha256(),
+        Some(validated_hash.as_str())
+    );
     anyhow::ensure!(
         candidate.is_file(),
         "fallback candidate was not produced: {}",
         candidate.display()
     );
-    let after = excel_editor::inspect_xlsx_profile(&candidate)?;
+    let after = excel_editor::inspect_xlsx_profile(candidate)?;
     anyhow::ensure!(
         target_profile_before
             .features_present
@@ -854,10 +855,26 @@ fn pt_2_5_chart_target_falls_back_to_openpyxl_and_keeps_charts() -> Result<()> {
     );
 
     // 追加结果本身也必须正确：既有行保留、新行写入。
-    let output = read_workbook(&candidate)?;
+    let output = read_workbook(candidate)?;
     let combined = sheet(&output, "Combined")?;
     assert_eq!(text_at(combined, "A1"), Some("ID"));
     assert_eq!(text_at(combined, "A2"), Some("Z"));
+    // A different but still readable workbook must not inherit the receipt.
+    let original_bytes = fs::read(&target)?;
+    fs::copy(&target, candidate)?;
+    let error = pytools_core::file_commit::commit_edit_execution(
+        &execution,
+        &target,
+        plan.target_sha256
+            .as_deref()
+            .context("target snapshot missing")?,
+    )
+    .expect_err("changed candidate must not replace the target");
+    assert!(
+        format!("{error:#}").contains("candidate SHA-256 changed"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(&target)?, original_bytes);
     Ok(())
 }
 

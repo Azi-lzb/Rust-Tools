@@ -15,7 +15,7 @@ internal static class RawOutputArchive
         if (!Path.IsPathFullyQualified(directory)) throw new ArgumentException("Raw SDK archive directory must be absolute");
         directory = Path.GetFullPath(directory);
         Directory.CreateDirectory(directory);
-        var archive = Path.Combine(directory, $"sdk-save-{Environment.ProcessId}-{Guid.NewGuid():N}.xlsx");
+        var archive = Path.Combine(directory, $"sdk-save-{Environment.ProcessId}-{Guid.NewGuid():N}{Path.GetExtension(candidate)}");
         var manifest = archive + ".json";
         using (var source = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.Read))
         using (var target = new FileStream(archive + ".partial", FileMode.CreateNew, FileAccess.Write, FileShare.None))

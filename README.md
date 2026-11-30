@@ -10,7 +10,8 @@ Rust-Tools 是独立维护的 PyTools Rust 项目。正式源码目录为 `C:\Us
 - Windows 包：先 `python packaging/openpyxl/stage-windows-runtime.py --dist dist` 暂存运行时，再
   `powershell -File packaging/windows-package.ps1` 组装。包内布局（解压后在根目录双击 exe 即用）：
   `RustTools.exe` + `config/config.xlsx` + `python/`（openpyxl 运行时）+ `doc/README.md`。
-- 格式转换（XLS/ET/ETT→XLSX、DOC/WPS/WPT→DOCX）由 pytools 内置转换引擎完成：Windows 全部 Office 格式统一使用随包 CPython + pywin32 调用本机 Excel/WPS（`.et/.ett` 走 WPS 表格、`.wps/.wpt` 走 WPS 文字，并核验 WPS 原生文件格式），在批次内复用同一 COM 会话；不再保留 Rust 直连 COM 通道。非 Windows 使用本机 LibreOffice `soffice`（可选，仅支持 `.xls/.xlsb/.xlsm→.xlsx`、`.doc→.docx`）。没有独立 sidecar EXE，也不依赖系统 Python。
+- 4-4 自动转换普通 BIFF8 `.xls` 的顺序为 ASPOSE RUST → Aspose .NET → Excel/WPS COM（仅 Windows）→ Rust 转换（全）。含 VBA 时，两端依次尝试 ASPOSE RUST、Aspose .NET、Rust 转换（全），仅在保留 VBA 项目时输出 `.xlsm`。Windows 的 `.xlsx` 规范另存和 Word 转换继续使用 COM。
+- Windows ZIP 和 Linux DEB 随包提供 Aspose.Cells Worker 和已验证的 ASPOSE RUST 转换器。Windows 打包从 `dist/workers` 或 `-WorkerDirectory` 指定的目录读取，Linux 打包使用 `ASPOSE_WORKERS_SOURCE`。目录下放置 `aspose/` 的对应平台 .NET Worker，以及 `xls-converter/xlsx-research.exe`（Windows）或 `xls-converter/xlsx-research`（Linux）。
 - 项目根目录的 `config.xlsx` 是本地用户配置，已被 Git 忽略；不要将业务文件或本地配置提交到仓库。
 - Linux DEB 首次安装使用随包配置模板。升级遇到配置冲突时，在终端安装器中按 **N**（默认）保留 `/opt/rusttools/config/config.xlsx`，或按 **Y** 使用新版默认模板。业务工作簿不参与替换。
 

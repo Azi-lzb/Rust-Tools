@@ -4,12 +4,12 @@ use crate::config::PrintTask;
 use crate::engine_diag::{DiagEvent, DiagOutcome, DiagStage};
 use anyhow::{Context, Result};
 use excel_editor::{
-    inspect_xlsx_profile, EditOperation, ExcelEditPlan, PageOrientation, PageSettings,
-    PreservationRequirement, RangeStyleMode, WorkbookFormat,
+    EditOperation, ExcelEditPlan, PageOrientation, PageSettings, PreservationRequirement,
+    RangeStyleMode, WorkbookFormat, inspect_xlsx_profile,
 };
 use excel_reader::{
-    read_workbook, read_xls_worksheet_extents, uses_1904_date_system, SheetDump, WorkbookDump,
-    WorksheetExtent,
+    SheetDump, WorkbookDump, WorksheetExtent, read_workbook, read_xls_worksheet_extents,
+    uses_1904_date_system,
 };
 use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use serde::Serialize;
@@ -103,7 +103,9 @@ pub(crate) fn xls_print_limitations(task: &PrintTask) -> String {
     } else {
         ""
     };
-    format!("无法完整读取 XLS 单元格格式{dimensions}，输出使用可识别的值类型及默认格式，列宽按可见内容估算{comments}")
+    format!(
+        "无法完整读取 XLS 单元格格式{dimensions}，输出使用可识别的值类型及默认格式，列宽按可见内容估算{comments}"
+    )
 }
 
 /// Check mode 1-3 config tasks. This menu's precheck (3-3) never renders pages
@@ -550,7 +552,7 @@ pub fn build_config_print_plans(tasks: &[PrintTask]) -> Result<Vec<PrintPlanRepo
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("check print target path {}", target.display()))
+                    .with_context(|| format!("check print target path {}", target.display()));
             }
         }
         let first_task = target_tasks
@@ -2399,7 +2401,7 @@ fn patch_generated_print_dimensions(
     widths: &BTreeMap<String, BTreeMap<u32, f64>>,
 ) -> Result<()> {
     use std::io::{Read, Write};
-    use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut created = false;
     let result = (|| -> Result<()> {
         let mut archive = ZipArchive::new(fs::File::open(source)?)?;

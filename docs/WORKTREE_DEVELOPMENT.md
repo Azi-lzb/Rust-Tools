@@ -33,7 +33,7 @@ Main 是正式集成和唯一正式发布分支。当前单工作树模式下，
 - WSL 的主工作树使用 `/mnt/d/RustBuild/pytools`。按根 `AGENTS.md`，编译前核对目标实际落盘位置，E、F 盘上的旧映射只供查阅。
 - Release 构建使用 `cargo build --release --offline -p pytools-core --bin RustTools`（按分支映射 `CARGO_TARGET_DIR`），成功后只复制到当前工作树的 `dist`。用户直接双击 `dist\RustTools.exe` 运行，程序自动定位配置。
 - 打包使用已有 `dist` 和 `packaging/` 脚本，不隐式构建。Feature/Test 包必须标记为测试包；正式 Release 构建与正式交付包只允许来自 `main`。
-- 本规范不授予编译、运行、测试或打包权限。仍须遵守当前用户对本次任务的明确授权；没有授权时不得运行 Cargo 或通过脚本间接编译。不得执行 `cargo clean` 或主动清除 Cargo 构建缓存。
+- 编译、运行、测试和打包遵守根 `AGENTS.md`。任务所需的本地编译和针对性测试已获常规授权，按当前任务限制执行。不得执行 `cargo clean` 或主动清除 Cargo 构建缓存。
 
 ## 4. 修改权限与跨工作树边界
 
@@ -49,7 +49,7 @@ Main 是正式集成和唯一正式发布分支。当前单工作树模式下，
 2. 不自动 push；只有用户明确要求时才推送远端。
 3. 集成前核实来源分支与 Main 的路径、分支和状态，并确认未提交改动已被保留和考虑。未经用户明确指定的集成任务，不跨分支合并。
 4. 指定集成任务使用普通 Git merge 将已完成的 Feature/Test 修改合入 Main。发生冲突时逐项查看并有针对性地解决；禁止强制 reset、强制 push、覆盖文件或丢弃未提交修改。
-5. 合并后在 Main 重新执行本次任务明确授权的必要编译、测试和回归。Feature/Test 单独通过不代表 Main 已通过；Main 验收通过后才可进行正式 Release。
+5. 合并后在 Main 按根 `AGENTS.md` 重新执行必要的编译、测试和回归。Feature/Test 单独通过不代表 Main 已通过；Main 验收通过后才可进行正式 Release。
 6. Main 稳定后，Feature/Test 可在明确安排下通过普通 Git merge 同步 Main 的新提交；不得自动合并。
 7. 本文或 `AGENTS.md` 更新后，由 Main Agent 随普通 commit 记录，并在检查各工作树状态、安全确认无冲突后，通过正常 Git merge 传播。修改 Main 的规则不会自动更新 Feature/Test，也不得覆盖它们的未提交改动。
 

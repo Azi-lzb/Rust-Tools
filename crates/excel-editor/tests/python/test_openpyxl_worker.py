@@ -1040,6 +1040,45 @@ class OpenpyxlWorkerTests(unittest.TestCase):
         self.assertEqual(response["error"]["kind"], "operation_failed")
         self.assertFalse(output.exists())
 
+    def test_append_does_not_scan_existing_formula_caches_or_force_recalculation(self):
+        worker = load_worker()
+        workbook = openpyxl.load_workbook(self.source)
+        workbook.calculation.fullCalcOnLoad = False
+        workbook.calculation.forceFullCalc = False
+        workbook.save(self.source)
+        workbook.close()
+        self._add_formula_cache(self.source, "xl/worksheets/sheet1.xml", "C2", "5")
+        source_sha = digest(self.source)
+
+        output = self.root / "append-no-cache-work.xlsx"
+        plan = self.base_plan(output, [operation(
+            "import_range",
+            source_workbook=str(self.import_source), source_sheet="Source",
+            source_range="A1:C1", target_sheet="Notes", target_start="A2",
+            copy_values=True, copy_formulas=True, style_mode="full",
+        )])
+        request = worker_request(plan, output)
+        request["preserve_formula_caches"] = False
+        with (patch.object(worker, "_formula_cache_write_conflict") as preflight_cache,
+              patch.object(worker, "_formula_cache_values") as load_caches,
+              patch.object(worker, "_preserve_formula_caches") as restore_caches):
+            self.assertEqual(worker._apply(request)["status"], "applied")
+            preflight_cache.assert_not_called()
+            load_caches.assert_not_called()
+            restore_caches.assert_not_called()
+
+        result = openpyxl.load_workbook(output)
+        try:
+            self.assertEqual(result["Notes"]["A1"].value, "keep")
+            self.assertEqual(result["Notes"]["A2"].value, "imported")
+            self.assertEqual(result["Notes"]["C2"].value, "=1+1")
+            self.assertEqual(result["Data"]["C2"].value, '=A1&"!"')
+            self.assertFalse(result.calculation.fullCalcOnLoad)
+            self.assertFalse(result.calculation.forceFullCalc)
+        finally:
+            result.close()
+        self.assertEqual(digest(self.source), source_sha)
+
     def test_error_diagnostics_preserve_outer_and_deep_stack_frames(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("worker_full_trace_test", WORKER)
@@ -1109,6 +1148,55 @@ class OpenpyxlWorkerTests(unittest.TestCase):
         saved = openpyxl.load_workbook(output, data_only=True)
         self.assertIsNone(saved["Data"]["C2"].value)
         saved.close()
+
+    def test_append_formula_cache_batch_preserves_types_and_leaves_ambiguous_cells(self):
+        worker = load_worker()
+        sheet = (
+            b'<worksheet><sheetData><row r="1">'
+            b'<c r="A1" s="1"/><c r="B1"><f>2+3</f><v/></c>'
+            b'<c r="C1"><f>text</f></c><c r="D1"><f>1</f><v/></c>'
+            b'<c r="D1"><f>2</f><v/></c><c r="E1"><v>42</v></c>'
+            b'</row></sheetData></worksheet>'
+        )
+        with self.assertLogs(worker.__name__, level="WARNING") as warnings:
+            result = worker._restore_formula_cache_cells(sheet, {
+                "A1": (None, "1"),
+                "B1": (None, "5"),
+                "C1": ("str", "A&B<"),
+                "D1": (None, "6"),
+                "E1": (None, "7"),
+            })
+        root = ET.fromstring(result)
+        self.assertEqual(root.find(".//c[@r='A1']").attrib, {"r": "A1", "s": "1"})
+        self.assertEqual(root.findtext(".//c[@r='B1']/v"), "5")
+        self.assertEqual(root.find(".//c[@r='C1']").get("t"), "str")
+        self.assertEqual(root.findtext(".//c[@r='C1']/v"), "A&B<")
+        self.assertTrue(all(not node.findtext("v") for node in root.findall(".//c[@r='D1']")))
+        self.assertEqual(root.findtext(".//c[@r='E1']/v"), "42")
+        self.assertTrue(any("D1" in message for message in warnings.output))
+
+    def test_soft_append_omits_default_style_rewrite_and_keeps_formulas(self):
+        worker = load_worker()
+        output = self.root / "soft-append.xlsx"
+        self._add_formula_cache(self.source, "xl/worksheets/sheet1.xml", "C2", "5")
+        request = worker_request(self.base_plan(output, [
+            operation("set_cell_value", sheet="Notes", cell="A2",
+                      value={"type": "text", "value": "appended"}),
+        ]), output)
+        request["normalize_default_cell_styles"] = False
+        source_sha = digest(self.source)
+        with patch.object(worker, "_materialize_explicit_style_attributes") as normalize:
+            self.assertEqual(worker._apply(request)["status"], "applied")
+            normalize.assert_not_called()
+        with zipfile.ZipFile(output) as archive:
+            self.assertIn(b"<v>5</v>", archive.read("xl/worksheets/sheet1.xml"))
+        result = openpyxl.load_workbook(output)
+        try:
+            self.assertEqual(result["Data"]["C2"].value, '=A1&"!"')
+            self.assertEqual(result["Notes"]["A2"].value, "appended")
+        finally:
+            result.close()
+        self.assertEqual(digest(self.source), source_sha)
 
     def test_failed_saved_output_validation_keeps_candidate_and_input(self):
         worker = load_worker()

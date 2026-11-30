@@ -1,7 +1,7 @@
 //! Ordered substring replacement for filenames, migrated from pytools operation 4-8.
 
-use anyhow::{anyhow, Result};
-use excel_reader::{read_workbook, SheetDump};
+use anyhow::{Result, anyhow};
+use excel_reader::{SheetDump, read_workbook};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;

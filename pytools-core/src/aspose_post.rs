@@ -49,19 +49,24 @@ pub fn archive_raw_candidate(candidate: &Path, diagnostics_dir: &Path) -> Result
         .file_stem()
         .map(|value| value.to_string_lossy().into_owned())
         .unwrap_or_else(|| "candidate".to_owned());
+    let extension = if candidate.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xlsm")) {
+        "xlsm"
+    } else {
+        "xlsx"
+    };
     for attempt in 0..256u32 {
         let suffix = if attempt == 0 {
             String::new()
         } else {
             format!("-{attempt}")
         };
-        let target = dir.join(format!("{stem}{suffix}.xlsx"));
+        let target = dir.join(format!("{stem}{suffix}.{extension}"));
         match crate::file_commit::create_target_from_candidate(candidate, &target) {
             Ok(report) => {
                 return Ok(RawSdkArchive {
                     path: target,
                     sha256: report.sha256_after,
-                })
+                });
             }
             Err(error)
                 if error
@@ -69,10 +74,10 @@ pub fn archive_raw_candidate(candidate: &Path, diagnostics_dir: &Path) -> Result
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
             {
-                continue
+                continue;
             }
             Err(error) => {
-                return Err(error).context("archive raw Aspose SDK output without overwrite")
+                return Err(error).context("archive raw Aspose SDK output without overwrite");
             }
         }
     }
@@ -159,9 +164,15 @@ pub fn remove_evaluation_warning_sheet(
     }
     for input in inputs {
         match &input.sheets {
-            None => return EvaluationPostOutcome::InputUnknown { input: input.path.clone() },
+            None => {
+                return EvaluationPostOutcome::InputUnknown {
+                    input: input.path.clone(),
+                };
+            }
             Some(names) if names.iter().any(|s| s == EVALUATION_SHEET_NAME) => {
-                return EvaluationPostOutcome::ConflictSkipped { input: input.path.clone() };
+                return EvaluationPostOutcome::ConflictSkipped {
+                    input: input.path.clone(),
+                };
             }
             Some(_) => {}
         }
@@ -246,7 +257,10 @@ mod tests {
             let xml = format!("<element {fixed}/>");
             let doc = roxmltree::Document::parse(&xml).unwrap();
             assert_eq!(doc.root_element().attribute(key), Some(value));
-            assert_eq!(doc.root_element().attributes().len(), 2 + usize::from(key == "i"));
+            assert_eq!(
+                doc.root_element().attributes().len(),
+                2 + usize::from(key == "i")
+            );
         }
     }
 }

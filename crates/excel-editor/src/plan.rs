@@ -935,6 +935,15 @@ pub trait EditBackend: Send + Sync {
     /// the output path.
     fn apply(&self, plan: &ExcelEditPlan) -> std::result::Result<(), BackendFailure>;
 
+    /// Return a checksum only if the backend has already checked that the
+    /// final saved workbook can be reopened.
+    fn apply_with_validated_output_sha256(
+        &self,
+        plan: &ExcelEditPlan,
+    ) -> std::result::Result<Option<String>, BackendFailure> {
+        self.apply(plan).map(|()| None)
+    }
+
     /// Optional backend-specific validation. This runs after the worker writes
     /// its candidate and before the modifier's shared output validator. A
     /// failed candidate is discarded; an explicit Openpyxl fallback route can
@@ -996,6 +1005,23 @@ pub struct EditExecutionReport {
     pub elapsed_ms: u128,
     pub route_decisions: Vec<BackendRouteDecision>,
     pub attempts: Vec<BackendAttempt>,
+    #[serde(skip)]
+    pub validation_receipt: Option<WorkbookValidationReceipt>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkbookValidationReceipt {
+    output: PathBuf,
+    sha256: String,
+}
+
+impl EditExecutionReport {
+    pub fn validated_output_sha256(&self) -> Option<&str> {
+        self.validation_receipt
+            .as_ref()
+            .filter(|receipt| receipt.output == self.output)
+            .map(|receipt| receipt.sha256.as_str())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1309,8 +1335,9 @@ impl ExcelModifier {
             attempt_plan.input = input_snapshot.path().to_path_buf();
             attempt_plan.output = output_candidate.path().to_path_buf();
 
-            match backend.apply(&attempt_plan) {
-                Ok(()) => {}
+            let applied = backend.apply_with_validated_output_sha256(&attempt_plan);
+            let validated_output_sha256 = match applied {
+                Ok(hash) => hash,
                 Err(failure) if failure.kind == BackendErrorKind::UnsupportedBeforeWrite => {
                     let metadata = fs::metadata(output_candidate.path()).map_err(|error| {
                         attempts.push(BackendAttempt {
@@ -1393,7 +1420,7 @@ impl ExcelModifier {
                         &attempts,
                     ));
                 }
-            }
+            };
 
             let metadata = match fs::metadata(output_candidate.path()) {
                 Ok(metadata) => metadata,
@@ -1544,6 +1571,10 @@ impl ExcelModifier {
                 elapsed_ms: started.elapsed().as_millis(),
                 route_decisions: route,
                 attempts,
+                validation_receipt: validated_output_sha256.map(|sha256| WorkbookValidationReceipt {
+                    output: plan.output.clone(),
+                    sha256,
+                }),
             });
         }
 

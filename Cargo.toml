@@ -4,6 +4,7 @@ members = [
     "crates/excel-aspose",
     "crates/excel-reader",
     "crates/excel-writer",
+    "crates/excel-xls-simple",
     "crates/excel-editor",
     "crates/ooxml-patch",
     "pytools-core",
@@ -43,7 +44,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 umya-spreadsheet = "=3.1.1"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem"] }
 zip = "6"
 
 

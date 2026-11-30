@@ -39,6 +39,8 @@ pub struct CalculationResult {
     pub notices: Vec<Notice>,
     pub sources: Vec<ResultSource>,
     pub source_note: String,
+    /// Clear the output cell instead of writing `value`; the note explains why.
+    pub is_blank: bool,
 }
 
 impl CalculationResult {
@@ -245,6 +247,15 @@ impl Calculator for Ratio {
         Vec::new()
     }
     fn finish(&self, _: usize) -> CalculationResult {
+        if self.denominator.is_zero() && self.numerator.is_zero() {
+            let message = "RATIO 分子和分母合计均为0，无法计算合计比率，结果留空；请结合业务核对无业务或正负抵消情况。";
+            return CalculationResult {
+                is_blank: true,
+                source_note: message.into(),
+                notices: vec![Notice::new(Severity::Info, "empty_ratio", message, None)],
+                ..CalculationResult::default()
+            };
+        }
         quotient(
             &self.numerator,
             &self.denominator,
@@ -258,9 +269,13 @@ impl Calculator for Ratio {
 struct Weighted {
     numerator: BigDecimal,
     denominator: BigDecimal,
+    has_nonzero_weight: bool,
+    has_nonzero_rate: bool,
 }
 impl Calculator for Weighted {
     fn add(&mut self, values: &[Number]) -> Vec<Notice> {
+        self.has_nonzero_weight |= !values[1].value.is_zero();
+        self.has_nonzero_rate |= !values[0].value.is_zero();
         self.numerator = context().add_refs(
             &self.numerator,
             &context().multiply(&values[0].value, &values[1].value),
@@ -286,12 +301,38 @@ impl Calculator for Weighted {
         notices
     }
     fn finish(&self, _: usize) -> CalculationResult {
-        quotient(
-            &self.numerator,
-            &self.denominator,
-            "zero_weight",
-            "WAVG 权重合计为0，无法计算加权平均值，请核对空白、零权重或正负抵消。",
-        )
+        if !self.has_nonzero_weight {
+            let message = if self.has_nonzero_rate {
+                "所有来源机构的对应权重均为0或空白，但存在非0数值，无法加权，结果留空；请核对利率与余额或发生额是否对应。"
+            } else {
+                "所有来源机构的对应权重均为0或空白，无可用加权数据，结果留空；余额和利率均为0时属于正常无业务情况。"
+            };
+            return CalculationResult {
+                is_blank: true,
+                notices: vec![Notice::new(
+                    if self.has_nonzero_rate {
+                        Severity::Warning
+                    } else {
+                        Severity::Info
+                    },
+                    "no_weight_data",
+                    message,
+                    None,
+                )],
+                source_note: message.into(),
+                ..CalculationResult::default()
+            };
+        }
+        if self.denominator.is_zero() {
+            let message = "WAVG 正负权重相互抵消，权重合计为0，无法计算加权平均值，结果留空；请核对业务口径。";
+            return CalculationResult {
+                is_blank: true,
+                source_note: message.into(),
+                notices: vec![Notice::new(Severity::Warning, "zero_weight", message, None)],
+                ..CalculationResult::default()
+            };
+        }
+        CalculationResult::new(divide(&self.numerator, &self.denominator))
     }
 }
 

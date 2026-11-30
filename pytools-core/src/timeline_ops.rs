@@ -3,23 +3,23 @@
 //! migration slice.
 
 use crate::{
-    config::{load_global, GlobalConfig, PathMapRule, TimelineRule},
+    config::{GlobalConfig, PathMapRule, TimelineRule, load_global},
     dedup_ops::{
-        write_append_workbook_payload, AppendCell, AppendTargetPlan, NewAppendSheet,
-        NewAppendWorkbook,
+        AppendCell, AppendTargetPlan, NewAppendSheet, NewAppendWorkbook,
+        write_append_workbook_payload,
     },
-    rule_engine::{pick_rules_for_workbook, MergeRange, SheetValue},
-    workbook_extract::{matrix_from_dump, WorkbookCell},
+    rule_engine::{MergeRange, SheetValue, pick_rules_for_workbook},
+    workbook_extract::{WorkbookCell, matrix_from_dump},
 };
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use excel_editor::{
-    inspect_xlsx_profile, CellValue, EditOperation, ExcelEditPlan, PreservationRequirement,
-    RangeStyleMode, WorkbookFormat,
+    CellValue, EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode,
+    WorkbookFormat, inspect_xlsx_profile,
 };
 use excel_reader::{
-    read_value_columns_with_iso_dates, read_workbook, uses_1904_date_system,
-    CellValue as ReaderCellValue, SheetDump,
+    CellValue as ReaderCellValue, SheetDump, read_value_columns_with_iso_dates, read_workbook,
+    uses_1904_date_system,
 };
 use excel_writer::{Format, FormatAlign, FormatBorder, Workbook};
 use serde::Serialize;
@@ -2909,6 +2909,7 @@ pub fn build_wide_target_append_plans(
             duplicate_rows_filtered: 0,
             merged_tasks: 0,
             issues: Vec::new(),
+            config_results: Vec::new(),
             edit_plan: None,
             new_workbook: None,
             replacement_workbook: None,
@@ -3425,7 +3426,8 @@ pub fn validate_wide_target_replacement_candidate(
         .context("wide target plan has no replacement workbook payload")?;
     if !crate::result_validation::check_content() {
         let mut expected = Vec::new();
-        if crate::result_validation::current() == crate::result_validation::ResultValidation::Sheets {
+        if crate::result_validation::current() == crate::result_validation::ResultValidation::Sheets
+        {
             expected = excel_reader::read_sheet_names(&plan.target)?;
             expected.extend(replacements.sheets.iter().map(|sheet| sheet.name.clone()));
         }
@@ -3673,11 +3675,13 @@ fn wide_existing_append_rows(
     sheet: &excel_reader::SheetDump,
     headers: &[String],
 ) -> Result<Vec<Vec<AppendCell>>> {
-    let mut rows = vec![headers
-        .iter()
-        .cloned()
-        .map(|header| AppendCell::Value(CellValue::Text(header)))
-        .collect::<Vec<_>>()];
+    let mut rows = vec![
+        headers
+            .iter()
+            .cloned()
+            .map(|header| AppendCell::Value(CellValue::Text(header)))
+            .collect::<Vec<_>>(),
+    ];
     let max_row = wide_used_row_count(sheet);
     for row in 2..=max_row {
         let mut values = Vec::with_capacity(headers.len());
@@ -4405,8 +4409,8 @@ fn write_compare_summary_table(workbook: &mut Workbook, rows: &[Vec<String>]) ->
 #[cfg(test)]
 mod keyword_match_tests {
     #[test]
-    fn validation_policy_compares_replacement_literals_and_formulas_not_old_caches(
-    ) -> anyhow::Result<()> {
+    fn validation_policy_compares_replacement_literals_and_formulas_not_old_caches()
+    -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "wide-replacement-policy-{}-{}",
             std::process::id(),
@@ -4435,35 +4439,41 @@ mod keyword_match_tests {
         output.sheets[0]
             .values
             .insert("A1".into(), json!({"type":"string","value":"7"}));
-        assert!(super::ensure_sheet_dump_matches(
-            &original.sheets[0],
-            &output.sheets[0],
-            "Keep",
-            &arrays
-        )
-        .is_err());
+        assert!(
+            super::ensure_sheet_dump_matches(
+                &original.sheets[0],
+                &output.sheets[0],
+                "Keep",
+                &arrays
+            )
+            .is_err()
+        );
         output.sheets[0]
             .values
             .insert("A1".into(), json!({"type":"number","value":7.0}));
         output.sheets[0]
             .values
             .insert("Z99".into(), json!({"type":"number","value":99.0}));
-        assert!(super::ensure_sheet_dump_matches(
-            &original.sheets[0],
-            &output.sheets[0],
-            "Keep",
-            &arrays
-        )
-        .is_err());
+        assert!(
+            super::ensure_sheet_dump_matches(
+                &original.sheets[0],
+                &output.sheets[0],
+                "Keep",
+                &arrays
+            )
+            .is_err()
+        );
         output.sheets[0].values.remove("Z99");
         output.sheets[0].formulas.insert("C1".into(), "A1+2".into());
-        assert!(super::ensure_sheet_dump_matches(
-            &original.sheets[0],
-            &output.sheets[0],
-            "Keep",
-            &arrays
-        )
-        .is_err());
+        assert!(
+            super::ensure_sheet_dump_matches(
+                &original.sheets[0],
+                &output.sheets[0],
+                "Keep",
+                &arrays
+            )
+            .is_err()
+        );
         Ok(())
     }
     use super::{
@@ -4567,9 +4577,12 @@ mod keyword_match_tests {
         assert!(by_path.iter().all(|(kind, _, _)| kind != "行头"));
         assert!(positional.iter().any(|(kind, _, _)| kind == "列头"));
         assert!(by_path.iter().any(|(kind, _, _)| kind == "列头"));
-        assert!(by_path
-            .iter()
-            .all(|(_, source_value, template_value)| source_value != "e" && template_value != "a"));
+        assert!(
+            by_path
+                .iter()
+                .all(|(_, source_value, template_value)| source_value != "e"
+                    && template_value != "a")
+        );
     }
 
     #[test]

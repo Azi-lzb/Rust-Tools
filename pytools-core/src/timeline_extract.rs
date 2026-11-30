@@ -3,17 +3,17 @@
 use crate::{
     config::{GlobalConfig, PathMapRule, TimelineRule},
     dedup_ops::{AppendCell, AppendTargetPlan, NewAppendSheet, NewAppendWorkbook},
-    rule_engine::{extract_cells_from_matrix, pick_rules_for_workbook, ExtractedCell},
-    workbook_extract::{matrix_from_dump, WorkbookCell},
+    rule_engine::{ExtractedCell, extract_cells_from_matrix, pick_rules_for_workbook},
+    workbook_extract::{WorkbookCell, matrix_from_dump},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use excel_editor::{
-    inspect_xlsx_profile, CellValue, EditOperation, ExcelEditPlan, PreservationRequirement,
-    RangeStyleMode, WorkbookFormat,
+    CellValue, EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode,
+    WorkbookFormat, inspect_xlsx_profile,
 };
 use excel_reader::{
-    read_value_columns_with_iso_dates, read_workbook, CellValue as ReaderCellValue,
+    CellValue as ReaderCellValue, read_value_columns_with_iso_dates, read_workbook,
 };
 use excel_writer::{Format, Workbook, Worksheet};
 use rayon::prelude::*;
@@ -677,6 +677,7 @@ fn build_timeline_target_append_plan(
         duplicate_rows_filtered: 0,
         merged_tasks: target_rows.sheets.len().saturating_sub(1),
         issues: Vec::new(),
+        config_results: Vec::new(),
         edit_plan: None,
         new_workbook: None,
         replacement_workbook: None,
@@ -717,10 +718,12 @@ fn build_timeline_target_append_plan(
             continue;
         }
 
-        let mut output_rows = vec![OUTPUT_HEADERS
-            .iter()
-            .map(|header| AppendCell::Value(CellValue::Text((*header).to_owned())))
-            .collect::<Vec<_>>()];
+        let mut output_rows = vec![
+            OUTPUT_HEADERS
+                .iter()
+                .map(|header| AppendCell::Value(CellValue::Text((*header).to_owned())))
+                .collect::<Vec<_>>(),
+        ];
         let mut seen_keys = HashSet::<Vec<String>>::new();
         if let Some(existing) = existing {
             for row_index in 2..=existing.max_row {

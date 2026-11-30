@@ -771,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "excel-summary-rust"
-version = "0.6.2"
+version = "0.6.4"
 dependencies = [
  "bigdecimal",
  "calamine",
@@ -794,6 +794,22 @@ name = "excel-writer"
 version = "0.1.0"
 dependencies = [
  "rust_xlsxwriter",
+]
+
+[[package]]
+name = "excel-xls-simple"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "betteroffice-xlsx",
+ "calamine",
+ "cfb",
+ "flate2",
+ "libc",
+ "roxmltree",
+ "rust_xlsxwriter",
+ "windows-sys",
+ "zip 6.0.0",
 ]
 
 [[package]]
@@ -1357,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "pytools-core"
-version = "1.3.1"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "betteroffice-xlsx",
@@ -1370,6 +1386,7 @@ dependencies = [
  "excel-reader",
  "excel-summary-rust",
  "excel-writer",
+ "excel-xls-simple",
  "ooxml-patch",
  "rayon",
  "roxmltree",

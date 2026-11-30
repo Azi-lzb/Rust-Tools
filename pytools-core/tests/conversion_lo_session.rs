@@ -54,7 +54,7 @@ fn explicit_libreoffice_spreadsheet_conversion_is_rejected_before_creating_outpu
         .expect_err("LibreOffice is not a spreadsheet conversion route");
     let message = format!("{error:#}");
     assert!(
-        message.contains("LibreOffice 不用于格式转换") && message.contains("4-4 的 Aspose"),
+        message.contains("LibreOffice 不用于格式转换") && message.contains("4-4 的纯 Rust"),
         "spreadsheet rejection should direct users to the supported route: {message}"
     );
     assert_eq!(fs::read(&input)?, original);

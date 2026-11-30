@@ -3,7 +3,7 @@ use excel_reader::read_workbook;
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
+    io::{Cursor, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -186,6 +186,9 @@ fn interactive_v2_data_menu_routes_compare_wide_summary_and_precheck() -> Result
     let precheck_stdout = String::from_utf8_lossy(&precheck.stdout);
     assert!(precheck_stdout.contains("7  时序配置预校验"));
     assert!(precheck_stdout.contains("预校验完成：错误 0 项，警告 0 项"));
+    assert!(precheck_stdout.contains("读取 files_selected=1"), "{precheck_stdout}");
+    assert!(precheck_stdout.contains("技术路径 Calamine"), "{precheck_stdout}");
+    assert!(precheck_stdout.contains("结果 总耗时="), "{precheck_stdout}");
     assert!(precheck_stdout.contains("时序配置预校验通过。"));
     assert!(precheck_stdout.contains("再见。"));
     assert!(!precheck_stdout.contains(r#""errors""#));
@@ -965,7 +968,7 @@ fn header_path_compare_menu_supports_user_developer_and_off_views() -> Result<()
     assert!(user_stderr.contains("路径标准化映射"));
     assert!(!user_stderr.contains("第 1/1 个源工作簿读取完成"));
     assert!(user_stderr.contains("表头路径比对"));
-    assert!(!user_stderr.contains("耗时"), "{user_stderr}");
+    assert!(user_stderr.contains("结果 总耗时="), "{user_stderr}");
     assert!(!user_stderr.contains(&source.display().to_string()));
     assert!(!user_stderr.contains("来源甲"));
     let user_report = latest_timeline_compare_report(&user)?;
@@ -1508,6 +1511,39 @@ fn wide_summary_appends_rows_to_matching_existing_sheet() -> Result<()> {
         .unwrap_or(0);
     assert!(first_rows > 0, "first write produced no rows");
 
+    // A stale Excel-generated filter name can remain even when the worksheet
+    // has no AutoFilter object. Openpyxl can omit it when saving.
+    let source = fs::read(&target)?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(source))?;
+    let mut revised = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(entry.compression());
+        revised.start_file(entry.name(), options)?;
+        if entry.name() == "xl/workbook.xml" {
+            let mut xml = String::new();
+            entry.read_to_string(&mut xml)?;
+            let name = "<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">$A$1:$A$2</definedName>";
+            xml = if xml.contains("</definedNames>") {
+                xml.replacen("</definedNames>", &format!("{name}</definedNames>"), 1)
+            } else {
+                xml.replacen(
+                    "</sheets>",
+                    &format!("</sheets><definedNames>{name}</definedNames>"),
+                    1,
+                )
+            };
+            revised.write_all(xml.as_bytes())?;
+        } else {
+            std::io::copy(&mut entry, &mut revised)?;
+        }
+    }
+    fs::write(&target, revised.finish()?.into_inner())?;
+    assert!(excel_reader::read_defined_names(&target)?
+        .iter()
+        .any(|name| name.name == "_xlnm._FilterDatabase"));
+
     let second = run_menu_with_view(
         &config,
         "developer",
@@ -1836,6 +1872,10 @@ fn wide_summary_matches_filenames_before_reading_and_reports_counts() -> Result<
     assert!(stdout.contains("跳过：unrelated.xlsx"), "{stdout}");
     assert!(stdout.contains("文件：1 个成功，1 个跳过"), "{stdout}");
     assert!(stdout.contains("宽表汇总：完成"));
+    assert!(
+        stdout.contains("宽表汇总总计 文件成功=1 跳过=1 失败=0"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("null 个"));
     let history = read_single_run_history(&root.path().join("app/logs"), "1-1")?;
     assert_eq!(history["total_inputs"], 1);
@@ -2716,7 +2756,7 @@ fn timeline_precheck_menu_prints_readable_success_and_returns_to_main() -> Resul
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("=== 预校验报告 ==="));
+    assert!(stdout.contains("时序配置预校验：执行成功"), "{stdout}");
     assert!(stdout.contains("预校验完成：错误 0 项，警告 0 项"));
     assert!(stdout.contains("时序配置预校验通过。"));
     assert!(stdout.contains("======== rustTools 菜单 ========"));
@@ -2966,6 +3006,9 @@ fn wide_summary_appends_multiple_target_sheets_in_one_openpyxl_pass() -> Result<
         sheet_bad.set_name("坏表头表")?;
         sheet_bad.write_string(0, 0, "列1")?;
         sheet_bad.write_string(0, 1, "列2")?;
+        let unrelated = workbook.add_worksheet();
+        unrelated.set_name("其他表")?;
+        unrelated.write_formula(0, 0, rust_xlsxwriter::Formula::new("=1+1").set_result("2"))?;
         workbook.save(&target)?;
     }
     let bad_sheet_before = {
@@ -3016,6 +3059,14 @@ fn wide_summary_appends_multiple_target_sheets_in_one_openpyxl_pass() -> Result<
     assert_eq!(
         bad_after, bad_sheet_before,
         "rejected sheet must be untouched"
+    );
+    assert_eq!(
+        appended_sheet("其他表")
+            .formulas
+            .get("A1")
+            .map(String::as_str),
+        Some("1+1"),
+        "a cached formula on a sheet outside the plan must retain its formula text"
     );
     assert_eq!(
         fs::read(&source)?,

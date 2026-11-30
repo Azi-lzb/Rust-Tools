@@ -1,6 +1,6 @@
 //! Date/type archive preview and copy workflows from the selected pytools scope.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Local;
 use excel_reader::read_workbook;
 use excel_writer::{Format, FormatAlign, FormatBorder, Workbook};

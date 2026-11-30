@@ -5,10 +5,10 @@
 //! candidate/commit pipeline own those steps.
 
 use crate::{
-    betteroffice_edit::{supported_operation as betteroffice_supports, BetterOfficeAdapter},
-    inplace_edit::{capability_for, platform_id, InPlaceEngine},
+    betteroffice_edit::{BetterOfficeAdapter, supported_operation as betteroffice_supports},
+    inplace_edit::{InPlaceEngine, capability_for, platform_id},
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use excel_editor::{
     BackendCapability, BackendFailure, EditBackend, EditOperation, EngineId, ExcelEditPlan,
     OutputValidator, PreservationRequirement, WorkbookFeature, WorkbookFormat,
@@ -72,10 +72,14 @@ impl std::str::FromStr for RouteMode {
         match normalized.as_str() {
             "openpyxlonly" | "openpyxl" => Ok(Self::OpenpyxlOnly),
             "umyaonly" | "umya" => Ok(Self::UmyaOnly),
-            "betterofficeonly" | "betteroffice" => bail!("BetterOffice 仅保留用于计算，请重新选择 Excel 修改路由"),
+            "betterofficeonly" | "betteroffice" => {
+                bail!("BetterOffice 仅保留用于计算，请重新选择 Excel 修改路由")
+            }
             "rustnativeonly" | "rustnative" | "native" => Ok(Self::RustNativeOnly),
             "auto" => Ok(Self::Auto),
-            "asposeonly" | "aspose" => bail!("Aspose 仅保留用于 XLS→XLSX 转换，请重新选择 Excel 修改路由"),
+            "asposeonly" | "aspose" => {
+                bail!("Aspose 仅保留用于 XLS→XLSX 转换，请重新选择 Excel 修改路由")
+            }
             _ => bail!(
                 "invalid {ROUTE_ENV}={value:?}; expected OpenpyxlOnly, UMYAOnly, RustNativeOnly, or Auto"
             ),
@@ -383,7 +387,9 @@ fn ensure_umya_plan(plan: &ExcelEditPlan) -> Result<()> {
                 .features_present
                 .contains(&WorkbookFeature::DefinedNames))
     {
-        bail!("UMYAOnly cannot rename worksheets while formula or defined-name references require validation");
+        bail!(
+            "UMYAOnly cannot rename worksheets while formula or defined-name references require validation"
+        );
     }
     ensure!(
         !has_complex_preservation_features(plan),
@@ -677,12 +683,16 @@ mod tests {
             assert_eq!(selected.engine, engine);
             let adjusted = execution_plan_for(&plan, &config, selected.engine);
             assert!(!adjusted.preserve.contains(&PreservationRequirement::Styles));
-            assert!(adjusted
-                .preserve
-                .contains(&PreservationRequirement::CellValuesAndTypes));
-            assert!(adjusted
-                .preserve
-                .contains(&PreservationRequirement::FormulaText));
+            assert!(
+                adjusted
+                    .preserve
+                    .contains(&PreservationRequirement::CellValuesAndTypes)
+            );
+            assert!(
+                adjusted
+                    .preserve
+                    .contains(&PreservationRequirement::FormulaText)
+            );
             assert_eq!(adjusted.operations, plan.operations);
             assert_eq!(route_plan(&plan, &config).unwrap().engine, engine);
         }
@@ -696,12 +706,16 @@ mod tests {
         assert_eq!(selection.engine, EngineId::RustNativeOoxml);
         assert!(selection.fallback_to_openpyxl);
         let fallback_plan = execution_plan_for(&plan, &auto, selection.engine);
-        assert!(!fallback_plan
-            .preserve
-            .contains(&PreservationRequirement::Styles));
-        assert!(fallback_plan
-            .preserve
-            .contains(&PreservationRequirement::CellValuesAndTypes));
+        assert!(
+            !fallback_plan
+                .preserve
+                .contains(&PreservationRequirement::Styles)
+        );
+        assert!(
+            fallback_plan
+                .preserve
+                .contains(&PreservationRequirement::CellValuesAndTypes)
+        );
         assert_eq!(
             route_plan(&plan, &auto).unwrap().engine,
             EngineId::RustNativeOoxml
@@ -836,9 +850,11 @@ mod tests {
             .insert(WorkbookFeature::Formulas);
         let error = route_plan(&plan, &RouteConfig::new(RouteMode::UmyaOnly))
             .expect_err("UMYA formula-reference preservation has not been verified");
-        assert!(error
-            .to_string()
-            .contains("formula or defined-name references"));
+        assert!(
+            error
+                .to_string()
+                .contains("formula or defined-name references")
+        );
 
         let automatic = route_plan(&plan, &RouteConfig::new(RouteMode::Auto)).unwrap();
         assert_eq!(automatic.engine, EngineId::OpenpyxlWorker);

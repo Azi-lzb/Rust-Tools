@@ -23,7 +23,7 @@ use pytools_core::conversion::{
 use pytools_core::dedup_ops::{
     build_append_by_config_plans, build_comment_duplicate_plan, build_config_duplicate_plan,
     precheck_dedup_tasks, write_config_duplicate_check_candidate,
-    write_config_duplicate_delete_candidate, write_existing_append_candidate,
+    write_config_duplicate_delete_candidate,
     write_existing_xls_append_candidate, write_new_append_candidate, AppendTargetPlan,
     DuplicateAction,
 };
@@ -1013,7 +1013,7 @@ where
                 return Ok(());
             }
             "data.named_validation_extract" => {
-                let Some(calc_mode) = choose_validation_calc_mode(input, output)? else {
+                let Some(calc_mode) = choose_validation_calc_mode(input, output, config_path)? else {
                     return Ok(());
                 };
                 let Some(template) = choose_workbooks(
@@ -1061,18 +1061,14 @@ where
                     writeln!(output, "没有可校验的源工作簿。")?;
                     return Ok(());
                 }
-                let fallback = if cfg!(windows) {
-                    "默认回退 Excel/WPS COM"
-                } else if cfg!(target_os = "linux") {
-                    "仅在显式配置 libreoffice 后回退 LibreOffice Calc"
-                } else {
-                    "无 Office 回退"
-                };
                 write_menu_route(
                     output,
                     log_view,
                     &if calc_mode == pytools_core::aspose_integration::ValidationCalcMode::Auto {
-                        format!("按校验计算配置处理副本；默认 BetterOffice，{fallback}")
+                        format!(
+                            "在副本上自动计算，{}",
+                            pytools_core::engine_reference::validation_auto_route_hint(config_path)
+                        )
                     } else {
                         format!("在副本上使用 {}", calc_mode.label())
                     },
@@ -1304,6 +1300,7 @@ fn config_unified_status(facts: &ConfigMenuRunFacts) -> pytools_core::run_loggin
 
 fn finish_config_menu_action<W: Write>(
     output: &mut W,
+    mut diagnostic: ConfiguredRunLog,
     global: &GlobalConfig,
     log_view: &str,
     feature_id: &str,
@@ -1313,17 +1310,45 @@ fn finish_config_menu_action<W: Write>(
     elapsed_ms: u128,
     facts: &ConfigMenuRunFacts,
 ) -> Result<()> {
-    if log_view == "user" {
-        let status = match facts.status {
-            "failed" => "失败",
-            "partial" => "完成（部分配置未能解析）",
-            _ => "完成",
+    use pytools_core::run_logging::{ErrorSummary, TaskStatus};
+    for engine in &facts.actual_engines {
+        diagnostic.tracker.record_engine(engine);
+    }
+    diagnostic.record_stages(&facts.stages);
+    diagnostic.tracker.set_existing_timing(started_at.to_rfc3339(), elapsed_ms);
+    diagnostic.set_business_metric(
+        "配置结果",
+        serde_json::json!(config_menu_summary(feature_id, &facts.metrics)),
+    );
+    if facts.status == "succeeded" {
+        for (label, key) in [
+            ("读取工作表数", "sheet_count"),
+            ("读取非空行数", "non_empty_rows"),
+            ("新建工作表数", "sheets"),
+        ] {
+            if let Some(value) = facts.metrics[key].as_u64() {
+                diagnostic.set_business_metric(label, serde_json::json!(value));
+            }
+        }
+    }
+    if facts.status == "failed" {
+        let (stage, message) = if feature_id == "PT-5-2" {
+            ("configuration_read", "配置读取失败")
+        } else {
+            ("configuration_repair", "配置操作失败")
         };
-        writeln!(
-            output,
-            "{label}{status}：{}",
-            config_menu_summary(feature_id, &facts.metrics)
-        )?;
+        diagnostic.set_error_summary(ErrorSummary {
+            stage: stage.to_owned(),
+            code: facts.error_type.unwrap_or("CONFIGURATION_FAILED").to_owned(),
+            message: message.to_owned(),
+            file_name: None,
+            sheet_name: None,
+        });
+    }
+    let status = config_unified_status(facts);
+    let summary = diagnostic.finish_as(status == TaskStatus::Failed, None, &[], &[], Some(status));
+    if log_view == "user" {
+        write_unified_terminal_summary(output, &summary, &[])?;
     } else if log_view == "developer" {
         let history_result = write_config_menu_run_history(
             global, feature_id, action, started_at, elapsed_ms, facts,
@@ -1474,7 +1499,7 @@ where
         };
         match action_id {
             "config.initialize_or_repair" => {
-                let mut diagnostic =
+                let diagnostic =
                     ConfiguredRunLog::new(global, "7-1", "初始化或修复配置", log_view);
                 writeln!(
                     output,
@@ -1485,23 +1510,29 @@ where
                 writeln!(output, "  0  取消，不修改配置")?;
                 let Some(confirmation) = read_menu_choice(input, output, "确认执行 7-1> ")?
                 else {
-                    diagnostic.finish_as(
+                    let summary = diagnostic.finish_as(
                         false,
                         None,
                         &[],
                         &[],
                         Some(pytools_core::run_logging::TaskStatus::Cancelled),
                     );
+                    if log_view != "off" {
+                        write_unified_terminal_summary(output, &summary, &[])?;
+                    }
                     return Ok(());
                 };
                 if confirmation != "1" {
-                    diagnostic.finish_as(
+                    let summary = diagnostic.finish_as(
                         false,
                         None,
                         &[],
                         &[],
                         Some(pytools_core::run_logging::TaskStatus::Cancelled),
                     );
+                    if log_view != "off" {
+                        write_unified_terminal_summary(output, &summary, &[])?;
+                    }
                     writeln!(output, "[已取消] 配置文件未修改。")?;
                     continue;
                 }
@@ -1538,11 +1569,9 @@ where
                         )?;
                     }
                 }
-                diagnostic.record_stages(&facts.stages);
-                let status = config_unified_status(&facts);
-                diagnostic.finish_as(facts.status == "failed", None, &[], &[], Some(status));
                 finish_config_menu_action(
                     output,
+                    diagnostic,
                     global,
                     log_view,
                     "PT-5-1",
@@ -1823,11 +1852,9 @@ where
                     }
                 }
                 facts.add_stage("configuration_read_and_summary", view_started.elapsed());
-                diagnostic.record_stages(&facts.stages);
-                let status = config_unified_status(&facts);
-                diagnostic.finish_as(facts.status == "failed", None, &[], &[], Some(status));
                 finish_config_menu_action(
                     output,
+                    diagnostic,
                     global,
                     log_view,
                     "PT-5-2",
@@ -1844,7 +1871,7 @@ where
                 log_view,
                 "QUICK-OPEN-CONFIG",
                 "打开配置文件",
-                open_config(config_path).map(|()| Some(config_path.to_path_buf())),
+                || open_config(config_path).map(|()| Some(config_path.to_path_buf())),
                 "没有可打开的配置文件".to_owned(),
             )?,
             "quick.open_latest_output" => log_quick_menu_action(
@@ -1853,7 +1880,7 @@ where
                 log_view,
                 "QUICK-OPEN-LATEST",
                 "打开最近输出文件",
-                open_latest_output(&global.output_dir),
+                || open_latest_output(&global.output_dir),
                 format!(
                     "输出目录中没有可打开的文件：{}",
                     display_path_for_user(&global.output_dir)
@@ -1865,7 +1892,7 @@ where
                 log_view,
                 "QUICK-OPEN-OUTPUT",
                 "打开输出目录",
-                open_output_directory(&global.output_dir).map(|()| Some(global.output_dir.clone())),
+                || open_output_directory(&global.output_dir).map(|()| Some(global.output_dir.clone())),
                 "输出目录没有打开".to_owned(),
             )?,
             _ => unreachable!("resolved PyTools V2 configuration action ID"),
@@ -2014,12 +2041,14 @@ where
         &plan,
         pytools_core::inplace_edit::InPlaceEngine::Openpyxl,
     )?;
+    facts.add_engine(match execution.engine {
+        excel_editor::EngineId::OpenpyxlWorker => "openpyxl".to_owned(),
+        engine => engine.to_string(),
+    });
     if execution.engine == excel_editor::EngineId::AsposeWorker {
         facts.add_component("excel_aspose::AsposeWorkerBackend");
-        facts.add_engine("aspose_worker");
     } else {
         facts.add_component("excel_editor::OpenpyxlXlsxBackend");
-        facts.add_engine("openpyxl");
     }
     let _candidate_view = view_config(&candidate_path)?;
     facts.add_component("pytools_core::config::view_config");
@@ -2490,25 +2519,45 @@ where
         .and_then(|index| arguments.get(index + 1))
         .map(|value| value == "developer")
         .unwrap_or(false);
-    let report = run_wide_summary_cli_report(arguments, row_suffix)?;
+    let report = run_wide_summary_cli_report(arguments, row_suffix, true)?;
     if developer_view {
         writeln!(output, "{}", serde_json::to_string(&report)?)?;
         return Ok(());
     }
-    let (status, level) = match report["overall_status"]
+    use pytools_core::run_logging::TaskStatus;
+    let (status, level, task_status) = match report["overall_status"]
         .as_str()
         .unwrap_or_default()
         .to_ascii_uppercase()
         .as_str()
     {
-        "SUCCESS" => ("完成", pytools_core::run_logging::Level::Info),
-        "PARTIAL_SUCCESS" => ("部分完成", pytools_core::run_logging::Level::Warn),
-        "NO_OP" => ("未生成汇总", pytools_core::run_logging::Level::Info),
-        "FAILED" => ("失败", pytools_core::run_logging::Level::Error),
-        "CANCELLED" => ("已取消", pytools_core::run_logging::Level::Warn),
-        _ => ("状态记录缺失", pytools_core::run_logging::Level::Warn),
+        "SUCCESS" => ("完成", Level::Info, TaskStatus::Success),
+        "PARTIAL_SUCCESS" => ("部分完成", Level::Warn, TaskStatus::PartialSuccess),
+        "NO_OP" => ("未生成汇总", Level::Info, TaskStatus::NoOp),
+        "FAILED" => ("失败", Level::Error, TaskStatus::Failed),
+        "CANCELLED" => ("已取消", Level::Warn, TaskStatus::Cancelled),
+        _ => ("状态记录缺失", Level::Warn, TaskStatus::Failed),
     };
-    use pytools_core::run_logging::{summarize_error_message, terminal_line, Level};
+    use pytools_core::run_logging::{
+        summarize_error_message, terminal_batch_total, terminal_config_result, terminal_line,
+        terminal_reading_line, terminal_result_line, terminal_technology_line, Level,
+    };
+    let engines = report["actual_engines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str);
+    let reading = terminal_reading_line(report["input_stats"]["selected"].as_u64(), None, None);
+    writeln!(output, "{}", terminal_line(Level::Info, &reading))?;
+    writeln!(
+        output,
+        "{}",
+        terminal_line(Level::Info, &terminal_technology_line(engines))
+    )?;
+    if let Some(ms) = report["total_elapsed_ms"].as_u64() {
+        let result = terminal_result_line(task_status, u128::from(ms));
+        writeln!(output, "{}", terminal_line(level, &result))?;
+    }
     writeln!(
         output,
         "{}",
@@ -2563,13 +2612,34 @@ where
     let written = targets
         .into_iter()
         .flatten()
-        .filter(|item| item["status"] == "succeeded")
-        .filter_map(|item| item["written_rows"].as_u64())
+        .filter(|item| item["status"] == "succeeded" && item["conflict_notice"].is_null())
+        .filter_map(|item| item["written_data_rows"].as_u64())
         .sum::<u64>();
     if written > 0 {
         writeln!(output, "目标写入：{written} 行")?;
     }
     if let Some(items) = targets {
+        for item in items {
+            let (Some(row), Some(written), Some(batch), Some(existing)) = (
+                item["config_row"].as_u64(),
+                item["written_data_rows"].as_u64(),
+                item["batch_dedup_rows"].as_u64(),
+                item["existing_filtered_rows"].as_u64(),
+            ) else {
+                continue;
+            };
+            let (status, metric, level) = if item["conflict_notice"].is_null() {
+                ("ok", "written", Level::Info)
+            } else {
+                ("copy", "copy_written", Level::Warn)
+            };
+            let metrics = [
+                (metric, written as usize),
+                ("dedup_filtered", (batch + existing) as usize),
+            ];
+            let line = terminal_config_result(status, row as usize, &metrics, None);
+            writeln!(output, "{}", terminal_line(level, &line))?;
+        }
         for item in items
             .iter()
             .filter(|item| item["status"] == "failed" || item["status"] == "skipped")
@@ -2600,6 +2670,23 @@ where
             "{}",
             terminal_line(Level::Error, "汇总未完成，请检查异常文件及配置")
         )?;
+    }
+    if let Some(elapsed_ms) = report["total_elapsed_ms"].as_u64() {
+        let mut totals = [
+            ("文件成功", &report["input_stats"]["succeeded"]),
+            ("跳过", &report["input_stats"]["skipped"]),
+            ("失败", &report["input_stats"]["failed"]),
+            ("提取单元格数", &report["extracted_cells"]),
+            ("汇总写入行数", &report["output_rows"]),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value.as_u64()?)))
+        .collect::<Vec<_>>();
+        if targets.is_some_and(|items| !items.is_empty()) {
+            totals.push(("目标写入行数", written));
+        }
+        let line = terminal_batch_total("宽表汇总", &totals, u128::from(elapsed_ms));
+        writeln!(output, "{}", terminal_line(level, &line))?;
     }
 
     Ok(())
@@ -2717,7 +2804,9 @@ where
             }
             "3" | "4" => {
                 if choice == "3" {
-                    write_menu_edit_route(output, log_view, "2-1")?;
+                    if log_view == "developer" {
+                        write_menu_edit_route(output, log_view, "2-1")?;
+                    }
                     // 2-1 改为在源工作簿上就地标红标记重复行（对齐旧版 Python
                     // `dedup_311.py`），不再生成标记副本工作簿。
                     let label = "按配置检查重复（在源工作簿上标红标记重复行）";
@@ -2735,6 +2824,7 @@ where
                     let result = match load_dedup_tasks(config_path) {
                         Ok(tasks) => {
                             let enabled_count = tasks.iter().filter(|task| task.enabled).count();
+                            log.set_business_metric("启用配置项数", serde_json::json!(enabled_count));
                             if log_view == "developer" {
                                 writeln!(
                                     output,
@@ -2820,7 +2910,8 @@ where
                                 &report_tasks,
                                 &run.events,
                                 &run.saved_books,
-                                "标记重复行",
+                                "dedup_marked",
+                                log_view,
                             )?;
                             for event in run.events.iter().filter(|event| {
                                 matches!(
@@ -2840,7 +2931,9 @@ where
                     return Ok(());
                 }
                 if choice == "4" {
-                    write_menu_edit_route(output, log_view, "2-2")?;
+                    if log_view == "developer" {
+                        write_menu_edit_route(output, log_view, "2-2")?;
+                    }
                     // 2-2 改为在源工作簿上就地删除重复行（保留首次出现），
                     // 不再生成删除结果副本工作簿。
                     let label = "按配置删除重复（在源工作簿上就地删除重复行）";
@@ -2857,6 +2950,7 @@ where
                     let result = match load_dedup_tasks(config_path) {
                         Ok(tasks) => {
                             let enabled_count = tasks.iter().filter(|task| task.enabled).count();
+                            log.set_business_metric("启用配置项数", serde_json::json!(enabled_count));
                             if log_view == "developer" {
                                 writeln!(
                                     output,
@@ -2946,7 +3040,8 @@ where
                                 &report_tasks,
                                 &run.events,
                                 &run.saved_books,
-                                "删除重复行",
+                                "dedup_deleted",
+                                log_view,
                             )?;
                             for event in run.events.iter().filter(|event| {
                                 matches!(
@@ -3015,7 +3110,9 @@ where
         capabilities.is_some() == platform.is_some(),
         "--capabilities and --platform must be provided together"
     );
-    write_menu_edit_route(output, log_view, "2-3")?;
+    if log_view == "developer" {
+        write_menu_edit_route(output, log_view, "2-3")?;
+    }
     let mut diagnostic = ConfiguredRunLog::new(global, "2-3", "按配置去重追加", log_view);
     let started_at = Local::now();
     let started = Instant::now();
@@ -3106,18 +3203,6 @@ where
             report[index]["status"] = serde_json::Value::String("pending".to_owned());
             executable_indices.push(index);
         }
-        if log_view == "user" {
-            for issue in &plan.issues {
-                writeln!(
-                    output,
-                    "{}",
-                    pytools_core::run_logging::terminal_line(
-                        pytools_core::run_logging::Level::Warn,
-                        &format!("配置跳过：{}；{issue}", display_path_for_user(&plan.target))
-                    )
-                )?;
-            }
-        }
     }
 
     let mut modifier_invoked = false;
@@ -3140,6 +3225,7 @@ where
         }
         let mut executor_invoked = false;
         let direct_existing = plan.target_existed && capabilities.is_none();
+        let write_started = Instant::now();
         let execution = (|| -> Result<serde_json::Value> {
             if direct_existing {
                 executor_invoked = true;
@@ -3169,6 +3255,7 @@ where
             executor_invoked = true;
             run_dedup_append_execute_report(arguments)
         })();
+        report[index]["target_elapsed_ms"] = serde_json::json!(write_started.elapsed().as_millis());
         if executor_invoked {
             if plan.target_existed && !direct_existing {
                 modifier_invoked = true;
@@ -3252,7 +3339,9 @@ where
                 report[index]["execution"] = serde_json::Value::String("failed".to_owned());
                 report[index]["status"] = serde_json::Value::String("failed".to_owned());
                 report[index]["error"] = serde_json::Value::String(error_message);
-                break;
+                if global.error_policy == "fail_fast" {
+                    break;
+                }
             }
         }
     }
@@ -3263,70 +3352,9 @@ where
         }
     }
 
-    if log_view == "user" {
-        for (index, plan) in plans.iter().enumerate() {
-            let config_rows = append_tasks
-                .iter()
-                .filter(|task| task.enabled && task.target_wb.as_ref() == Some(&plan.target))
-                .map(|task| format!("第 {} 行「{}」", task.row_no, dedup_task_label(task)))
-                .collect::<Vec<_>>()
-                .join("、");
-            let status = report[index]["status"].as_str().unwrap_or("unknown");
-            if matches!(status, "succeeded" | "no_changes") {
-                continue;
-            }
-            let committed = status == "succeeded" && plan.appended_rows > 0;
-            let config_rows_label = if config_rows.is_empty() {
-                "未匹配到配置行"
-            } else {
-                config_rows.as_str()
-            };
-            writeln!(
-                output,
-                "{}",
-                pytools_core::run_logging::terminal_line(
-                    if status == "failed" {
-                        pytools_core::run_logging::Level::Error
-                    } else {
-                        pytools_core::run_logging::Level::Info
-                    },
-                    // 追加/过滤数量由统一摘要集中展示；这里只定位目标与保存状态。
-                    &format!(
-                        "目标工作簿：{}；关联配置 {}{}",
-                        display_path_for_user(&plan.target),
-                        config_rows_label,
-                        if committed {
-                            "；目标工作簿已保存"
-                        } else {
-                            "；目标工作簿未修改"
-                        }
-                    )
-                )
-            )?;
-        }
-        for task in append_tasks.iter().filter(|task| {
-            task.enabled
-                && task
-                    .target_wb
-                    .as_ref()
-                    .is_none_or(|target| !plans.iter().any(|plan| &plan.target == target))
-        }) {
-            writeln!(
-                output,
-                "{}",
-                pytools_core::run_logging::terminal_line(
-                    pytools_core::run_logging::Level::Warn,
-                    &format!(
-                        "配置结果：第 {} 行「{}」；未生成目标计划，未执行去重",
-                        task.row_no,
-                        dedup_task_label(task)
-                    )
-                )
-            )?;
-        }
-    }
-
     let elapsed_ms = started.elapsed().as_millis();
+    let (config_lines, task_counts) =
+        record_append_config_results(&append_tasks, &plans, &mut report, &mut diagnostic_events);
     let mut metrics = dedup_menu_metrics(&report);
     let failed_targets = report
         .as_array()
@@ -3379,7 +3407,11 @@ where
         })
         .map(|(_, plan)| plan.duplicate_rows_filtered)
         .sum();
-    let skipped_tasks: usize = plans.iter().map(|plan| plan.task_skipped).sum();
+    let skipped_tasks = plans.iter().map(|plan| plan.task_skipped).sum::<usize>()
+        + append_tasks.iter().filter(|task| {
+            task.enabled && (task.source_wb.is_none() || task.target_wb.is_none())
+        }).count();
+    let deduplicated_rows: usize = plans.iter().map(|plan| plan.duplicate_rows_filtered).sum();
     metrics["committed_appended_rows"] = serde_json::json!(committed_rows);
     metrics["conflict_copies"] = serde_json::json!(conflict_copies);
     metrics["conflict_copy_appended_rows"] = serde_json::json!(conflict_copy_rows);
@@ -3455,11 +3487,13 @@ where
         })
         .collect::<Vec<_>>();
     for (name, value) in [
+        ("启用配置项数", serde_json::json!(append_tasks.iter().filter(|task| task.enabled).count())),
+        ("读取与规划耗时毫秒", serde_json::json!(planning_elapsed_ms)),
         ("写入目标数", serde_json::json!(committed_targets)),
         ("冲突另存副本数", serde_json::json!(conflict_copies)),
         ("另存副本追加行数", serde_json::json!(conflict_copy_rows)),
         ("追加行数", serde_json::json!(committed_rows)),
-        ("过滤重复行数", serde_json::json!(filtered_rows)),
+        ("过滤重复行数", serde_json::json!(deduplicated_rows)),
         ("跳过配置数", serde_json::json!(skipped_tasks)),
         ("受阻目标数", serde_json::json!(blocked_targets)),
         ("失败目标数", serde_json::json!(failed_targets)),
@@ -3503,9 +3537,18 @@ where
             sheet_name: None,
         });
     }
+    if plans.iter().any(|plan| plan.config_results.iter().any(|row| {
+        matches!(row.outcome, pytools_core::dedup_ops::AppendConfigOutcome::Ready { .. })
+    })) {
+        diagnostic.tracker.record_engine("calamine");
+    }
     let summary = diagnostic.finish_as(
         failed || blocked_targets > 0,
-        None,
+        Some((
+            task_counts.succeeded,
+            task_counts.skipped,
+            task_counts.failed,
+        )),
         &diagnostic_events,
         &committed,
         Some(unified_status),
@@ -3513,34 +3556,34 @@ where
 
     match log_view {
         "user" => {
-            if plans.is_empty() {
+            if config_lines.is_empty() {
                 writeln!(
                     output,
                     "{}",
                     pytools_core::run_logging::terminal_line(
                         pytools_core::run_logging::Level::Warn,
-                        if append_tasks.iter().any(|task| task.enabled) {
-                            "启用配置未生成可处理的目标；请检查源工作簿和目标工作簿路径，目标未修改。"
-                        } else {
-                            "未找到启用配置，目标未修改。"
-                        }
+                        "未找到启用配置，目标未修改。"
                     )
                 )?;
             }
-            write_unified_terminal_summary(output, &summary, &committed)?;
-            for item in report.as_array().into_iter().flatten() {
-                if let Some(error) = item["error"].as_str() {
-                    writeln!(
-                        output,
-                        "{}",
-                        pytools_core::run_logging::terminal_line(
-                            pytools_core::run_logging::Level::Error,
-                            &format!(
-                                "写入失败：{}；错误：{error}",
-                                item["target"].as_str().unwrap_or("未知目标")
-                            )
-                        )
-                    )?;
+            // Configuration lines already identify the actual output and any
+            // failure. Keep the complete summary in the structured run log.
+            let mut terminal = summary;
+            terminal.output_paths.clear();
+            terminal.error_summary = None;
+            for name in ["成功配置任务", "跳过配置任务", "失败配置任务"] {
+                terminal.business_metrics.remove(name);
+            }
+            terminal
+                .business_metrics
+                .insert("过滤重复行数".to_owned(), serde_json::json!(filtered_rows));
+            write_unified_terminal_summary(output, &terminal, &[])?;
+            for (level, line) in config_lines.values() {
+                writeln!(output, "{}", pytools_core::run_logging::terminal_line(*level, line))?;
+            }
+            if failed || blocked_targets > 0 {
+                if let Some(path) = terminal.diagnostic_log_path {
+                    writeln!(output, "详细日志：{path}")?;
                 }
             }
         }
@@ -3583,12 +3626,222 @@ where
         }
         _ => {}
     }
+    if matches!(log_view, "user" | "developer") {
+        use pytools_core::run_logging::{terminal_batch_total, terminal_line, Level};
+
+        let level = match unified_status {
+            pytools_core::run_logging::TaskStatus::Failed => Level::Error,
+            pytools_core::run_logging::TaskStatus::PartialSuccess => Level::Warn,
+            _ => Level::Info,
+        };
+        let AppendTaskCounts {
+            succeeded,
+            skipped,
+            failed,
+        } = task_counts;
+        let totals = terminal_batch_total(
+            "去重追加",
+            &[
+                ("任务成功", succeeded as u64),
+                ("跳过", skipped as u64),
+                ("失败", failed as u64),
+                ("追加", committed_rows as u64),
+                ("去重过滤", filtered_rows as u64),
+            ],
+            elapsed_ms,
+        );
+        writeln!(output, "{}", terminal_line(level, &totals))?;
+    }
     // 菜单默认不打印 JSON（user 视图保持纯可读输出）；
     // developer 视图保留机器可读 JSON 以兼容排障与自动化。
     if log_view == "developer" {
         writeln!(output, "{}", serde_json::to_string_pretty(&report)?)?;
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct AppendTaskCounts {
+    succeeded: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+fn record_append_config_results(
+    tasks: &[pytools_core::config::DedupTask],
+    plans: &[AppendTargetPlan],
+    report: &mut serde_json::Value,
+    events: &mut Vec<pytools_core::engine_diag::DiagEvent>,
+) -> (
+    std::collections::BTreeMap<usize, (pytools_core::run_logging::Level, String)>,
+    AppendTaskCounts,
+) {
+    use pytools_core::dedup_ops::AppendConfigOutcome;
+    use pytools_core::engine_diag::{DiagEvent, DiagOutcome, DiagStage};
+    use pytools_core::run_logging::{
+        disambiguated_file_names, summarize_error_message, terminal_config_result, Level,
+    };
+    use std::collections::BTreeMap;
+
+    let mut lines = BTreeMap::new();
+    let mut counts = AppendTaskCounts::default();
+    let task_names = tasks
+        .iter()
+        .map(|task| (task.row_no, task.task_name.trim()))
+        .collect::<BTreeMap<_, _>>();
+    let targets = plans
+        .iter()
+        .map(|plan| plan.target.clone())
+        .collect::<Vec<_>>();
+    for (index, (plan, target_label)) in plans
+        .iter()
+        .zip(disambiguated_file_names(&targets))
+        .enumerate()
+    {
+        let target = &mut report[index];
+        let execution = target["execution"].as_str().unwrap_or("not_processed");
+        let target_error = target["error"].as_str().unwrap_or("保存未完成");
+        let (failure_stage, target_error) = target_error
+            .strip_prefix("stage=")
+            .and_then(|message| message.split_once(": "))
+            .unwrap_or(("target_write", target_error));
+        let target_reason = if target_error.contains("超时") || target_error.contains("timed out")
+        {
+            "目标写入超时，结果未提交".to_owned()
+        } else {
+            summarize_error_message(target_error)
+        };
+        let engine = target["execution_result"]["engine"]
+            .as_str()
+            .or_else(|| target["execution_result"]["candidate_engine"].as_str())
+            .unwrap_or("Rust append planning");
+        let mut results = Vec::new();
+        for row in &plan.config_results {
+            let (status, level, written, copied, message) = match &row.outcome {
+                AppendConfigOutcome::Ready { planned_appended_rows: 0, duplicate_rows_filtered } => (
+                    "no_changes", Level::Info, 0, 0, format!("无新增，去重 {duplicate_rows_filtered} 行"),
+                ),
+                AppendConfigOutcome::Ready { planned_appended_rows, duplicate_rows_filtered } => {
+                    match execution {
+                        "committed" => (
+                            "committed", Level::Info, *planned_appended_rows, 0,
+                            format!("追加 {planned_appended_rows} 行，去重 {duplicate_rows_filtered} 行"),
+                        ),
+                        "conflict_copy_created" => (
+                            "conflict_copy_created", Level::Warn, 0, *planned_appended_rows,
+                            format!("原目标已变化，副本追加 {planned_appended_rows} 行，去重 {duplicate_rows_filtered} 行，副本 {}",
+                                target["output_file"].as_str().unwrap_or("见详细日志")),
+                        ),
+                        "failed" => (
+                            "failed", Level::Error, 0, 0,
+                            format!("写入失败，未追加，已去重 {duplicate_rows_filtered} 行，{target_reason}"),
+                        ),
+                        _ => (
+                            "not_processed", Level::Warn, 0, 0,
+                            format!("未执行写入，已去重 {duplicate_rows_filtered} 行"),
+                        ),
+                    }
+                }
+                AppendConfigOutcome::Skipped { reason } => (
+                    "skipped", Level::Warn, 0, 0, format!("跳过，{reason}"),
+                ),
+                AppendConfigOutcome::Merged { original_row } => (
+                    "merged", Level::Info, 0, 0, format!("重复配置，已并入第 {original_row} 行"),
+                ),
+            };
+            let mut result = serde_json::json!(row);
+            result["status"] = serde_json::json!(status);
+            result["committed_appended_rows"] = serde_json::json!(written);
+            result["conflict_copy_appended_rows"] = serde_json::json!(copied);
+            if copied > 0 {
+                result["output_file"] = target["output_file"].clone();
+            }
+            let outcome = match status {
+                "failed" => DiagOutcome::Failed,
+                "skipped" | "merged" | "not_processed" => DiagOutcome::Skipped,
+                _ => DiagOutcome::Ok,
+            };
+            let stage = if matches!(status, "skipped" | "merged" | "no_changes") {
+                DiagStage::ReadConfig
+            } else {
+                DiagStage::SaveOutput
+            };
+            events.push(
+                DiagEvent::new(engine, stage, outcome)
+                    .with_row(row.row_no)
+                    .with_file(plan.target.to_string_lossy().into_owned())
+                    .with_sheet(row.target_sheet.clone())
+                    .with_message(message.clone())
+                    .with_details(result.clone()),
+            );
+            results.push(result);
+            let name = task_names
+                .get(&row.row_no)
+                .filter(|name| !name.is_empty())
+                .map_or_else(String::new, |name| format!("「{name}」"));
+            let metrics = match &row.outcome {
+                AppendConfigOutcome::Ready { duplicate_rows_filtered, .. } => vec![
+                    ("appended", written),
+                    ("dedup_filtered", *duplicate_rows_filtered),
+                ],
+                _ => Vec::new(),
+            };
+            let terminal_status = match status {
+                "committed" | "no_changes" => "ok",
+                "conflict_copy_created" => "copy",
+                "failed" => "failed",
+                "merged" => "merged",
+                _ => "skipped",
+            };
+            match terminal_status {
+                "ok" => counts.succeeded += 1,
+                "failed" => counts.failed += 1,
+                _ => counts.skipped += 1,
+            }
+            let mut metrics = metrics;
+            if copied > 0 {
+                metrics.push(("copy_appended", copied));
+            }
+            let result_line = terminal_config_result(
+                terminal_status,
+                row.row_no,
+                &metrics,
+                Some(("prepare_elapsed", row.planning_elapsed_ms)),
+            );
+            let location = format!("{name}{target_label} / {}", row.target_sheet);
+            let line = match status {
+                "committed" | "no_changes" => format!("{result_line} | {location}"),
+                "failed" => format!("{result_line} stage={failure_stage} | {location}：{target_reason}"),
+                _ => format!("{result_line} | {location}：{message}"),
+            };
+            lines.insert(row.row_no, (level, line));
+        }
+        target["config_results"] = serde_json::json!(results);
+    }
+    for task in tasks
+        .iter()
+        .filter(|task| task.enabled && (task.source_wb.is_none() || task.target_wb.is_none()))
+    {
+        let reason = if task.source_wb.is_none() {
+            "未配置源工作簿"
+        } else {
+            "未配置目标工作簿"
+        };
+        events.push(
+            DiagEvent::new(
+                "Rust append planning",
+                DiagStage::ReadConfig,
+                DiagOutcome::Skipped,
+            )
+            .with_row(task.row_no)
+            .with_sheet(task.target_ws.clone())
+            .with_message(reason),
+        );
+        let result = terminal_config_result("skipped", task.row_no, &[], None);
+        lines.insert(task.row_no, (Level::Warn, format!("{result} | {reason}")));
+        counts.skipped += 1;
+    }
+    (lines, counts)
 }
 
 fn write_dedup_append_menu_run_history(
@@ -3763,9 +4016,13 @@ fn write_dedup_task_results<W: Write>(
     tasks: &[pytools_core::config::DedupTask],
     events: &[pytools_core::engine_diag::DiagEvent],
     saved_books: &[PathBuf],
-    duplicate_label: &str,
+    committed_metric: &str,
+    log_view: &str,
 ) -> std::io::Result<()> {
     use pytools_core::engine_diag::DiagOutcome;
+    use pytools_core::run_logging::{
+        summarize_error_message, terminal_config_result, terminal_line, Level,
+    };
 
     for task in tasks.iter().filter(|task| task.enabled) {
         let task_event = events
@@ -3788,26 +4045,22 @@ fn write_dedup_task_results<W: Write>(
             })
         });
         let event = task_event.or(workbook_event);
-        let prefix = pytools_core::engine_diag::now_prefix();
         if let Some(event) = event
             .filter(|event| matches!(event.outcome, DiagOutcome::Skipped | DiagOutcome::Failed))
         {
-            let level = if event.outcome == DiagOutcome::Failed {
-                "ERROR"
+            let (level, status) = if event.outcome == DiagOutcome::Failed {
+                (Level::Error, "failed")
             } else {
-                "WARN"
+                (Level::Warn, "skipped")
             };
-            let event_message = event.message.clone();
+            let elapsed = event.elapsed_ms.map(|ms| ("prepare_elapsed", ms));
+            let result = terminal_config_result(status, task.row_no, &[], elapsed);
+            let stage = event.stage;
+            let reason = summarize_error_message(&event.message);
             writeln!(
                 output,
-                "{prefix} [{level}] 配置结果：第 {} 行「{}」；{}：{event_message}；源工作簿未修改",
-                task.row_no,
-                dedup_task_label(task),
-                if event.outcome == DiagOutcome::Failed {
-                    "失败"
-                } else {
-                    "已跳过"
-                },
+                "{}",
+                terminal_line(level, &format!("{result} | {stage} / {reason}")),
             )?;
             continue;
         }
@@ -3822,40 +4075,27 @@ fn write_dedup_task_results<W: Write>(
                 .and_then(|(count, _)| count.parse::<usize>().ok())
         });
         let Some(duplicate_count) = duplicate_count else {
-            writeln!(
-                output,
-                "{prefix} [WARN] 配置结果：第 {} 行「{}」；未找到对应的重复检查结果",
-                task.row_no,
-                dedup_task_label(task)
-            )?;
             continue;
         };
         let saved = task
             .source_wb
             .as_ref()
             .is_some_and(|source| saved_books.iter().any(|saved_path| saved_path == source));
-        // 有结果的行按功能语义给结论；无变化的行明确说明源工作簿未修改。
-        let (level, outcome_text) = if duplicate_count > 0 && saved {
-            (
-                "INFO",
-                format!("{duplicate_label} {duplicate_count} 行，已更新并保存源工作簿"),
-            )
-        } else if duplicate_count > 0 {
-            (
-                "WARN",
-                format!("{duplicate_label} {duplicate_count} 行；源工作簿未保存"),
-            )
-        } else {
-            ("INFO", "未发现重复数据，源工作簿未修改".to_owned())
-        };
-        if level == "INFO" {
+        let pending = duplicate_count > 0 && !saved;
+        if !pending && log_view == "off" {
             continue;
         }
+        let level = if pending { Level::Warn } else { Level::Info };
+        let status = if pending { "not_committed" } else { "ok" };
+        let metric = if pending { "dedup_found" } else { committed_metric };
+        let elapsed = task_event
+            .and_then(|event| event.elapsed_ms)
+            .map(|ms| ("prepare_elapsed", ms));
+        let result = terminal_config_result(status, task.row_no, &[(metric, duplicate_count)], elapsed);
         writeln!(
             output,
-            "{prefix} [{level}] 配置结果：第 {} 行「{}」；{outcome_text}",
-            task.row_no,
-            dedup_task_label(task)
+            "{}",
+            terminal_line(level, &format!("{result} | {} / {}", dedup_task_label(task), task.source_ws))
         )?;
     }
     Ok(())
@@ -3999,6 +4239,9 @@ impl ConfiguredRunLog {
         use pytools_core::engine_diag::DiagOutcome;
         use pytools_core::run_logging::{Level, TaskStatus};
         let developer_view = self.log_view == "developer";
+        for event in events {
+            self.tracker.record_engine(&event.engine);
+        }
         let path = self.writer.as_ref().map(|writer| {
             pytools_core::run_logging::diagnostic_path_for_log_view(writer.path(), developer_view)
         });
@@ -4601,6 +4844,14 @@ impl UnifiedRunSession {
         )
     }
 
+    fn finish_failure(self, interactive: bool) {
+        let show_summary = interactive && self.log_view == "user";
+        let (summary, _) = self.finish(true, false, false, &[], None, None, None);
+        if show_summary {
+            emit_unified_terminal_summary_with_outputs(&summary, &[]);
+        }
+    }
+
     fn finish_with_status(
         mut self,
         critical_failure: bool,
@@ -4677,6 +4928,9 @@ impl UnifiedRunSession {
     }
 
     fn write_event(&mut self, event: &pytools_core::run_logging::LogEvent) {
+        if let Some(engine) = event.engine.as_deref() {
+            self.tracker.record_engine(engine);
+        }
         let error = self
             .writer
             .as_mut()
@@ -4708,42 +4962,57 @@ fn log_quick_menu_action<W: Write>(
     log_view: &str,
     feature_id: &str,
     label: &str,
-    result: Result<Option<PathBuf>>,
+    action: impl FnOnce() -> Result<Option<PathBuf>>,
     no_result_message: String,
 ) -> Result<()> {
-    use pytools_core::run_logging::{terminal_line, Level, TaskStatus};
+    use pytools_core::run_logging::{terminal_line, ErrorSummary, Level, TaskStatus};
     let mut diagnostic = ConfiguredRunLog::new(global, feature_id, label, log_view);
-    match result {
+    diagnostic.tracker.record_engine("Rust 文件系统");
+    let (status, outputs, message, level) = match action() {
         Ok(Some(path)) => {
-            diagnostic.finish_as(
-                false,
-                Some((1, 0, 0)),
-                &[],
-                std::slice::from_ref(&path),
-                Some(TaskStatus::Success),
-            );
-            writeln!(
-                output,
-                "{}",
-                terminal_line(
-                    Level::Info,
-                    &format!("已执行：{label}；位置：{}", display_path_for_user(&path))
-                )
-            )?;
+            diagnostic.tracker.record_engine("系统默认程序");
+            let message = format!("已执行：{label}，位置 {}", display_path_for_user(&path));
+            (TaskStatus::Success, vec![path], message, Level::Info)
         }
-        Ok(None) => {
-            diagnostic.finish_as(false, Some((0, 1, 0)), &[], &[], Some(TaskStatus::NoOp));
-            writeln!(output, "{}", terminal_line(Level::Warn, &no_result_message))?;
-        }
+        Ok(None) => (TaskStatus::NoOp, Vec::new(), no_result_message, Level::Warn),
         Err(error) => {
-            diagnostic.finish_as(true, Some((0, 0, 1)), &[], &[], Some(TaskStatus::Failed));
             let message = if log_view == "developer" {
                 format!("{label}失败：{error:#}")
             } else {
                 format!("{label}失败；请检查文件是否存在以及系统是否允许打开")
             };
-            writeln!(output, "{}", terminal_line(Level::Error, &message))?;
+            diagnostic.set_error_summary(ErrorSummary {
+                stage: "open_resource".to_owned(),
+                code: "OPEN_RESOURCE_FAILED".to_owned(),
+                message: message.clone(),
+                file_name: None,
+                sheet_name: None,
+            });
+            (TaskStatus::Failed, Vec::new(), message, Level::Error)
         }
+    };
+    if status == TaskStatus::NoOp {
+        diagnostic.set_business_metric("提示", serde_json::json!(message));
+    }
+    let counts = match status {
+        TaskStatus::Success => (1, 0, 0),
+        TaskStatus::NoOp => (0, 1, 0),
+        _ => (0, 0, 1),
+    };
+    let mut summary = diagnostic.finish_as(
+        status == TaskStatus::Failed,
+        Some(counts),
+        &[],
+        &outputs,
+        Some(status),
+    );
+    if log_view != "off" {
+        for name in ["成功配置任务", "跳过配置任务", "失败配置任务"] {
+            summary.business_metrics.remove(name);
+        }
+        write_unified_terminal_summary(output, &summary, &outputs)?;
+    } else {
+        writeln!(output, "{}", terminal_line(level, &message))?;
     }
     Ok(())
 }
@@ -4823,6 +5092,9 @@ fn run_dedup_menu_action<W: Write>(
         && !components.contains(&"rust_xlsxwriter")
     {
         components.push("rust_xlsxwriter");
+    }
+    if action == "config_precheck" {
+        diagnostic.tracker.record_engine("calamine");
     }
     let error_type = if failed_outputs {
         Some("dedup_result_output_failures")
@@ -5311,6 +5583,7 @@ where
         // 非交互输出（管道/重定向）不打印占位行：最终摘要已包含结果与耗时。
         run_print()
     };
+    let mut config_rows = Vec::new();
     if let (Some(tasks), Ok(run)) = (print_tasks_for_display.as_ref(), result.as_ref()) {
         for task in tasks.iter().filter(|task| task.enabled) {
             let task_event = run
@@ -5322,7 +5595,9 @@ where
                 })
                 .or_else(|| {
                     run.events.iter().find(|event| {
-                        event.row_no == Some(task.row_no) && event.outcome == DiagOutcome::Ok
+                        event.row_no == Some(task.row_no)
+                            && event.outcome == DiagOutcome::Ok
+                            && event.stage == DiagStage::CopySheet
                     })
                 });
             let target_saved = task
@@ -5332,28 +5607,22 @@ where
             if let Some(event) = task_event
                 .filter(|event| matches!(event.outcome, DiagOutcome::Skipped | DiagOutcome::Failed))
             {
-                writeln!(
-                    output,
-                    "{} [{}] 打印配置执行结果：第 {} 行；状态：{}；原因：{}；保存：否",
-                    pytools_core::engine_diag::now_prefix(),
-                    if event.outcome == DiagOutcome::Failed {
-                        "ERROR"
-                    } else {
-                        "WARN"
-                    },
-                    task.row_no,
-                    event.outcome,
-                    pytools_core::run_logging::summarize_error_message(&event.message)
-                )?;
-            } else if log_view == "developer" {
-                writeln!(
-                    output,
-                    "{} [INFO] 打印配置执行结果：第 {} 行；重复行：不适用；修改：{}；保存：{}",
-                    pytools_core::engine_diag::now_prefix(),
-                    task.row_no,
-                    if target_saved { "是" } else { "否" },
-                    if target_saved { "是" } else { "否" }
-                )?;
+                let (level, status) = if event.outcome == DiagOutcome::Failed {
+                    (Level::Error, "failed")
+                } else {
+                    (Level::Warn, "skipped")
+                };
+                let line = pytools_core::run_logging::terminal_config_result(
+                    status, task.row_no, &[], None,
+                );
+                config_rows.push((level, format!("{line} | {} / {}", event.stage,
+                    pytools_core::run_logging::summarize_error_message(&event.message))));
+            } else if let Some(event) = task_event.filter(|_| target_saved) {
+                let line = pytools_core::run_logging::terminal_config_result(
+                    "ok", task.row_no, &[("saved", 1)],
+                    event.elapsed_ms.map(|ms| ("prepare_elapsed", ms)),
+                );
+                config_rows.push((Level::Info, line));
             }
         }
     }
@@ -5377,6 +5646,11 @@ where
     );
     summary.input_stats_available = false; // 配置任务数不等于源文件数。
     if let Ok(run) = &result {
+        summary.actual_engines.extend(run.events.iter().map(|event| event.engine.clone()));
+        if let Some(tasks) = &print_tasks_for_display {
+            let enabled = tasks.iter().filter(|task| task.enabled).count();
+            summary.business_metrics.insert("启用配置项数".to_owned(), serde_json::json!(enabled));
+        }
         summary.business_issues.extend(run.format_warnings.clone());
         let writers = run.events.iter()
             .filter(|event| event.stage == DiagStage::SaveOutput && event.outcome == DiagOutcome::Ok)
@@ -5588,19 +5862,9 @@ where
             )?,
         }
     }
-    if log_view == "user" {
-        let level = match summary.overall_status {
-            TaskStatus::Failed => Level::Error,
-            TaskStatus::PartialSuccess | TaskStatus::Cancelled => Level::Warn,
-            TaskStatus::Success if !summary.business_issues.is_empty() => Level::Warn,
-            TaskStatus::Success | TaskStatus::NoOp => Level::Info,
-        };
-        for line in pytools_core::run_logging::format_terminal_summary(&summary, 8) {
-            writeln!(
-                output,
-                "{}",
-                pytools_core::run_logging::terminal_line(level, &line)
-            )?;
+    for (level, line) in config_rows {
+        if log_view != "off" || level != Level::Info {
+            writeln!(output, "{}", pytools_core::run_logging::terminal_line(level, &line))?;
         }
     }
     match result {
@@ -5657,6 +5921,9 @@ where
         )?,
         Err(_) => {}
     }
+    if log_view == "user" {
+        write_unified_terminal_summary(output, &summary, &[])?;
+    }
     output.flush()?;
     Ok(())
 }
@@ -5690,26 +5957,34 @@ where
         };
         match menu_choice.as_str() {
             "1" => {
-                use pytools_core::engine_reference::{hint, write_note};
+                use pytools_core::engine_reference::{menu_timing, write_note};
                 use pytools_core::static_print_engines::StaticPrintEngine;
                 writeln!(output, "打印执行模式（源格式 → 目标格式）：")?;
                 writeln!(
                     output,
-                    "  1 Openpyxl（XLSX/XLSM 源 → XLSX；参考耗时 {}）",
-                    hint("3-1", "openpyxl")
+                    "  1 Openpyxl（{}）  XLSX/XLSM 源 → XLSX",
+                    menu_timing("3-1", "openpyxl")
                 )?;
-                writeln!(output, "    含 XLS 源的目标自动由 Rust 生成 XLSX。")?;
+                writeln!(output, "    目标组内有 XLS 源时，整组自动由 Rust 生成 XLSX。")?;
                 writeln!(
                     output,
-                    "  2 Rust（XLS/XLSX → XLSX；参考耗时 {}）",
-                    hint("3-1", "rust")
+                    "  2 Rust（XLSX {}；XLS {}）  XLS/XLSX 源 → XLSX",
+                    menu_timing("3-1", "rust"),
+                    menu_timing("3-1-xls", "rust")
                 )?;
                 if cfg!(windows) {
-                    writeln!(output, "  3 Excel/WPS COM 补版式（仅 XLS 源 → XLSX；Windows；耗时待测）")?;
-                    writeln!(output, "    默认优先 Excel COM，再尝试 WPS COM；WPS 业务样本尚未验收。")?;
+                    writeln!(
+                        output,
+                        "  3 Excel/WPS COM 补版式（XLS {}）  仅 XLS 源 → XLSX",
+                        menu_timing("3-1-xls", "com")
+                    )?;
+                    writeln!(output, "    默认优先 Excel COM，再尝试 WPS COM。COM 读取版式，Rust 生成 XLSX。WPS 业务样本尚未验收。")?;
                 }
                 writeln!(output, "  0 返回")?;
                 write_note(output, "3-1")?;
+                if cfg!(windows) {
+                    write_note(output, "3-1-xls")?;
+                }
                 writeln!(output, "使用配置中的输出名，已有目标会拒绝写入。公式只取已保存的缓存。")?;
                 let engine = match read_menu_choice(input, output, "打印模式> ")?.as_deref() {
                     Some("1") => StaticPrintEngine::Openpyxl,
@@ -5863,6 +6138,10 @@ where
         .map(PathBuf::from)
         .chain(report["plan_file"].as_str().map(PathBuf::from))
         .collect::<Vec<_>>();
+    let actual_engines = print_menu_actual_engines(&report);
+    for engine in &actual_engines {
+        diagnostic.tracker.record_engine(engine);
+    }
     let summary = diagnostic.finish_as(
         false,
         None,
@@ -5870,7 +6149,6 @@ where
         &summary_outputs,
         Some(pytools_core::run_logging::TaskStatus::Success),
     );
-    let actual_engines = print_menu_actual_engines(&report);
     let writer_invoked = actual_engines
         .iter()
         .any(|engine| engine == "rust_xlsxwriter");
@@ -6156,10 +6434,11 @@ where
             "  2  文件排序前缀管理（添加 / 清理）  【文件排序配置：是否启用/排序前缀/匹配关键词】"
         )?;
         writeln!(output, "  3  工作簿内容命名前缀（添加 / 清理）  【重命名配置：内容重命名启用/内容重命名取值规则】")?;
-        writeln!(
-            output,
-            "  4  Office 格式转换（Excel 工作簿 → XLSX；支持 .xlsx 规范另存，DOC/WPS/WPT → DOCX）  【全局配置：excel目的格式/word目的格式】"
-        )?;
+        if cfg!(windows) {
+            writeln!(output, "  4  Office 格式转换（Excel 工作簿 → XLSX；支持 .xlsx 规范另存，DOC/WPS/WPT → DOCX）  【全局配置：excel目的格式/word目的格式】")?;
+        } else {
+            writeln!(output, "  4  Office 格式转换（BIFF8 XLS → XLSX/XLSM）")?;
+        }
         writeln!(
             output,
             "  5  按配置修改 Sheet 名  【重命名配置：原表名/新表名（默认 J:K）】"
@@ -6213,17 +6492,21 @@ where
             }
             "4" => {
                 writeln!(output, "选择格式转换：")?;
-                writeln!(output, "  1  Excel 格式转换或 .xlsx 规范另存为 XLSX")?;
-                writeln!(output, "  2  Word 格式转换（DOC / WPS / WPT → DOCX）")?;
+                if cfg!(windows) {
+                    writeln!(output, "  1  Excel 格式转换或 .xlsx 规范另存为 XLSX")?;
+                    writeln!(output, "  2  Word 格式转换（DOC / WPS / WPT → DOCX，Windows COM）")?;
+                } else {
+                    writeln!(output, "  1  Excel 格式转换（BIFF8 XLS → XLSX/XLSM）")?;
+                }
                 let Some(format_choice) = read_menu_choice(input, output, "选择格式> ")? else {
                     return Ok(());
                 };
                 match format_choice.as_str() {
                     "1" => "files.office_conversion.excel",
-                    "2" => "files.office_conversion.word",
+                    "2" if cfg!(windows) => "files.office_conversion.word",
                     "0" => continue,
                     _ => {
-                        writeln!(output, "仅接受 1、2 或 0")?;
+                        writeln!(output, "请选择列表中的格式，或输入 0 返回")?;
                         continue;
                     }
                 }
@@ -6258,7 +6541,13 @@ where
                 ("清理工作簿内容命名前缀", NativeFileFilter::ExcelWorkbooks)
             }
             "files.office_conversion.excel" => {
-                let filter = if conversion_engine == "aspose" || cfg!(target_os = "linux") {
+                let filter = if matches!(
+                    conversion_engine,
+                    "aspose"
+                        | pytools_core::conversion::XLS_SIMPLE_FULL_ENGINE
+                        | pytools_core::conversion::XLS_INDEPENDENT_ENGINE
+                ) || cfg!(target_os = "linux")
+                {
                     NativeFileFilter::XlsOnly
                 } else {
                     NativeFileFilter::ExcelConversion
@@ -6293,10 +6582,16 @@ where
                 write_menu_route(
                     output,
                     log_view,
-                    if conversion_engine == "aspose" {
-                        "Aspose .NET（仅 XLS → XLSX）"
-                    } else {
-                        pytools_core::engine_reference::default_conversion_hint(operation_id)
+                    match conversion_engine {
+                        "aspose" => "Aspose .NET（XLS → XLSX 或 XLSM）",
+                        "com" if operation_id == "files.office_conversion.excel" => "Excel/WPS COM（Windows）",
+                        pytools_core::conversion::XLS_SIMPLE_FULL_ENGINE => {
+                            pytools_core::conversion::XLS_SIMPLE_FULL_LABEL
+                        }
+                        pytools_core::conversion::XLS_INDEPENDENT_ENGINE => {
+                            pytools_core::conversion::XLS_INDEPENDENT_LABEL
+                        }
+                        _ => pytools_core::engine_reference::default_conversion_hint(operation_id),
                     },
                 )?;
                 arguments.extend(["--engine".to_owned(), conversion_engine.to_owned()]);
@@ -6590,8 +6885,8 @@ where
 {
     loop {
         writeln!(output, "------ 专用报表处理 ------")?;
-        writeln!(output, "  1  拆分村镇银行数据（直接修改所选源工作簿）")?;
-        writeln!(output, "  2  机构名称规范化（直接修改所选源工作簿）  【机构映射表：原始机构名称/映射后机构名称】")?;
+        writeln!(output, "  1  拆分村镇银行数据")?;
+        writeln!(output, "  2  机构名称规范化  【机构映射表：原始机构名称/映射后机构名称】")?;
         writeln!(
             output,
             "  3  删除分机构表中的外资行（生成“金融局”副本，原文件不变）  【机构映射表：是否为外资行】"
@@ -8215,6 +8510,7 @@ fn dedup_append_plan_bundle_with_tasks(
             "duplicate_rows_filtered": report.duplicate_rows_filtered,
             "merged_tasks": report.merged_tasks,
             "issues": report.issues,
+            "config_results": report.config_results,
             "plan_file": plan_path,
             "execution": if report.target_existed { "requires apply-edit-plan capability evidence" } else { "run dedup-append-execute" },
         }));
@@ -8245,15 +8541,18 @@ fn run_dedup_append_direct_existing(plan: &AppendTargetPlan) -> Result<serde_jso
         .as_deref()
         .context("目标快照缺失，请重新读取配置后再追加")?;
     let candidate_started = Instant::now();
-    let candidate =
-        write_existing_append_candidate(plan).context("stage=direct_append_candidate")?;
+    let execution =
+        pytools_core::dedup_ops::write_existing_append_candidate_with_execution(plan)
+            .context("stage=direct_append_candidate")?;
+    let engine = execution.engine;
     let candidate_elapsed_ms = candidate_started.elapsed().as_millis();
-    let commit = replace_target_from_candidate(&candidate, &plan.target, expected_hash)
-        .context("stage=target_commit")?;
+    let commit =
+        pytools_core::file_commit::commit_edit_execution(&execution, &plan.target, expected_hash)
+            .context("stage=target_commit")?;
     Ok(serde_json::json!({
-        "engine": "openpyxl_worker",
+        "engine": engine,
         "route": "direct_append",
-        "candidate": candidate,
+        "candidate": execution.output,
         "target_commit": &commit,
         "execution_summary": {
             "function": "append_target_execute",
@@ -8267,7 +8566,7 @@ fn run_dedup_append_direct_existing(plan: &AppendTargetPlan) -> Result<serde_jso
                 {
                     "name": "existing_workbook_candidate_and_validation",
                     "status": "succeeded",
-                    "engine": "openpyxl",
+                    "engine": engine,
                     "elapsed_ms": candidate_elapsed_ms
                 },
                 {
@@ -8363,7 +8662,12 @@ fn run_dedup_append_execute_report(arguments: Vec<String>) -> Result<serde_json:
         };
         let candidate_preexisted = plan.candidate.exists();
         let edit_started = Instant::now();
-        let execution = match pytools_core::inplace_edit::execute_candidate(
+        let execute = if plan.replacement_workbook.is_none() {
+            pytools_core::inplace_edit::execute_append_candidate
+        } else {
+            pytools_core::inplace_edit::execute_candidate
+        };
+        let execution = match execute(
             edit_plan,
             pytools_core::inplace_edit::InPlaceEngine::Openpyxl,
         ) {
@@ -8419,9 +8723,16 @@ fn run_dedup_append_execute_report(arguments: Vec<String>) -> Result<serde_json:
             }
         }
         if let Some(expected_target_hash) = expected_target_hash {
-            let commit =
-                replace_target_from_candidate(&plan.candidate, &plan.target, &expected_target_hash)
-                    .context("stage=target_commit")?;
+            anyhow::ensure!(
+                execution.output == plan.candidate,
+                "追加执行的候选路径与计划不一致"
+            );
+            let commit = pytools_core::file_commit::commit_edit_execution(
+                &execution,
+                &plan.target,
+                &expected_target_hash,
+            )
+            .context("stage=target_commit")?;
             stages.push(serde_json::json!({
                 "name": "target_commit",
                 "status": "succeeded",
@@ -8899,6 +9210,9 @@ fn attach_legacy_batch_diagnostics(
         diagnostic_path_for_log_view(diagnostic.as_ref(), log_view),
     );
     summary.input_stats_available = !incomplete;
+    summary.actual_engines.extend(
+        items.iter().filter_map(|item| item["execution"]["engine"].as_str()).map(str::to_owned)
+    );
     if report["status"] == "partial" {
         summary.overall_status = TaskStatus::PartialSuccess;
     }
@@ -8924,20 +9238,38 @@ fn attach_legacy_batch_diagnostics(
             .filter(|item| item["status"] == "committed")
             .count()),
     );
-    let committed_cells: u64 = items
-        .iter()
-        .filter(|item| {
-            matches!(
-                item["status"].as_str(),
-                Some("committed" | "copy_created" | "created" | "written")
-            )
-        })
-        .filter_map(|item| item["changed_cells"].as_u64())
-        .sum();
-    summary.business_metrics.insert(
-        "已更新单元格数".to_owned(),
-        serde_json::json!(committed_cells),
-    );
+    let committed_items = items.iter().filter(|item| {
+        matches!(
+            item["status"].as_str(),
+            Some("committed" | "copy_created" | "created" | "written")
+        )
+    });
+    if tracker.feature_id == "PT-7-3" {
+        if let Some(deleted_rows) = report["deleted_rows"].as_u64() {
+            summary
+                .business_metrics
+                .insert("已删除行数".to_owned(), serde_json::json!(deleted_rows));
+        }
+    } else {
+        if tracker.feature_id == "PT-7-1" {
+            // Both the edit plan and the COM operation write two bank rows per matched sheet.
+            let written_rows: u64 = committed_items
+                .clone()
+                .filter_map(|item| item["matched_sheets"].as_u64())
+                .map(|sheets| sheets * 2)
+                .sum();
+            summary
+                .business_metrics
+                .insert("已写入行数".to_owned(), serde_json::json!(written_rows));
+        }
+        let committed_cells: u64 = committed_items
+            .filter_map(|item| item["changed_cells"].as_u64())
+            .sum();
+        summary.business_metrics.insert(
+            "已更新单元格数".to_owned(),
+            serde_json::json!(committed_cells),
+        );
+    }
     if let Some(item) = items.iter().find(|item| item["status"] == "failed") {
         summary.error_summary = Some(pytools_core::run_logging::ErrorSummary {
             stage: item["error_stage"]
@@ -9550,7 +9882,7 @@ fn run_village_split_batch(arguments: Vec<String>, interactive: bool) -> Result<
                 } else {
                     "candidate_created"
                 },
-                "matched_sheets": matched_sheets,
+                "matched_sheets": report.matched_sheets,
                 "changed_cells": report.changed_cells,
                 "warnings": report.warnings,
                 "execution": execution,
@@ -12366,6 +12698,7 @@ fn write_normalize_unified_log(
         outputs,
         diagnostic_path_for_log_view(writer.as_ref(), log_view),
     );
+    summary.actual_engines.extend(report.files.iter().filter_map(|file| file.actual_engine.clone()));
     summary.business_metrics.insert(
         "已修改工作簿数".to_owned(),
         serde_json::json!(report
@@ -13753,7 +14086,7 @@ fn run_rename_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
                 "工作表重命名失败",
                 &error,
             );
-            let _ = unified.finish(true, false, false, &[], None, None, None);
+            unified.finish_failure(interactive);
             return Err(error);
         }
     };
@@ -13775,6 +14108,9 @@ fn run_rename_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
             "unchanged" | "skipped" => pytools_core::run_logging::FileStatus::Skipped,
             _ => pytools_core::run_logging::FileStatus::Failed,
         };
+        if let Some(engine) = item.engine.as_deref() {
+            unified.tracker.record_engine(engine);
+        }
         let code = (status == pytools_core::run_logging::FileStatus::Failed)
             .then_some("SHEET_RENAME_FAILED");
         let detail = item
@@ -13861,7 +14197,7 @@ fn run_excel_open_repair_cli(arguments: Vec<String>, interactive: bool) -> Resul
     );
     anyhow::ensure!(
         !options.values.get("engine").is_some_and(|e| e == "lo"),
-        "LibreOffice 不用于打开修复；XLS 请先用 4-4 的 Aspose .NET 转换"
+        "LibreOffice 不用于打开修复；XLS 请先用 4-4 的纯 Rust 转换"
     );
     let result = pytools_core::excel_open_repair_batch::run_excel_open_repair_batch_with_legacy_conversion(
         &options.positional,
@@ -13878,7 +14214,7 @@ fn run_excel_open_repair_cli(arguments: Vec<String>, interactive: bool) -> Resul
                 "Excel 打开修复失败",
                 &error,
             );
-            let _ = unified.finish(true, false, false, &[], None, None, None);
+            unified.finish_failure(interactive);
             return Err(error);
         }
     };
@@ -13928,6 +14264,9 @@ fn run_excel_open_repair_cli(arguments: Vec<String>, interactive: bool) -> Resul
             saved: Some(true),
         });
     let has_failure = report.files.iter().any(|item| item.status == "failed");
+    for engine in &report.actual_engines {
+        unified.tracker.record_engine(engine);
+    }
     unified.set_business_metric("已修复工作簿数", serde_json::json!(report.repaired));
     unified.set_business_metric("引用修正数", serde_json::json!(report.quoted_total));
     unified.set_business_metric("冻结窗格修正数", serde_json::json!(report.pane_fixed_total));
@@ -14048,7 +14387,7 @@ fn run_submission_check_cli(arguments: Vec<String>, interactive: bool) -> Result
                 _ => "SUBMISSION_CHECK_FAILED",
             };
             unified.operation_failure(stage, error_code, "提交完整性检查失败", &error);
-            let _ = unified.finish(true, false, false, &[], None, None, None);
+            unified.finish_failure(interactive);
             if let Some(Ok(path)) = &history_result {
                 eprintln!(
                     "{}",
@@ -14225,6 +14564,10 @@ fn write_submission_check_run_history(
 }
 
 fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool) -> Result<()> {
+    anyhow::ensure!(
+        excel || cfg!(windows),
+        "Word 格式转换仅支持 Windows Office/WPS COM"
+    );
     let options = parse_cli_arguments(arguments)?;
     let config = required_path(&options, "config")?;
     if options.positional.is_empty() {
@@ -14235,7 +14578,15 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
         .get("engine")
         .map(String::as_str)
         .unwrap_or("auto");
+    anyhow::ensure!(
+        excel || matches!(engine, "auto" | "com" | "pywin32"),
+        "Word 格式转换仅支持 Windows Office/WPS COM"
+    );
+    let full_probe = excel && pytools_core::conversion::uses_xls_output_probe(engine);
     let target = options.values.get("to").cloned().unwrap_or_else(|| {
+        if full_probe {
+            return "auto".into();
+        }
         pytools_core::config::load_global_value(
             &config,
             if excel {
@@ -14317,6 +14668,9 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
         }
     }
     let mut on_event = |event: &ConversionProgressEvent| {
+        if let Some(engine) = event.actual_engine.as_deref() {
+            tracker.record_engine(engine);
+        }
         let value = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
         emit_conversion_event_view(log_view, event, &value);
         if log_view == "developer" {
@@ -14432,7 +14786,7 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
         if let Some(writer) = diagnostic.as_mut() {
             let level = if state == FileStatus::Failed {
                 Level::Error
-            } else if state == FileStatus::Skipped {
+            } else if state == FileStatus::Skipped || full_probe && !item.notices.is_empty() {
                 Level::Warn
             } else {
                 Level::Info
@@ -14455,6 +14809,15 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
             if state == FileStatus::Failed {
                 event.error_code = Some("FILE_CONVERT_FAILED".to_owned());
                 event.message = format!("转换失败：{}", item.detail);
+            }
+            if full_probe && !item.notices.is_empty() {
+                event.engine = Some(engine.to_owned());
+                event.file_path = Some(item.input.to_string_lossy().into_owned());
+                event.message = "格式转换完成，存在转换提示".to_owned();
+                event.details = Some(serde_json::json!({
+                    "output": item.output,
+                    "conversion_notices": item.notices,
+                }));
             }
             if let Err(error) = writer.write(&event) {
                 if !diagnostic_failed {
@@ -14517,9 +14880,50 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
         }
     }
     let mut unified_report_path = None;
+    let conversion_notices: Vec<_> = result
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !item.notices.is_empty())
+        .collect();
     if log_view != "off" {
         let mut report = serde_json::to_value(&unified)?;
         report["selected_path_count"] = serde_json::json!(options.positional.len());
+        if excel && engine == "auto" {
+            let routes: Vec<_> = result
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let detail: serde_json::Value = serde_json::from_str(&item.detail).ok()?;
+                    Some(serde_json::json!({
+                        "file_index": index + 1, "attempts": detail.get("route_attempts")?
+                    }))
+                })
+                .collect();
+            if !routes.is_empty() {
+                report["conversion_routes"] = serde_json::json!(routes);
+            }
+        }
+        if !conversion_notices.is_empty() {
+            report["conversion_notices"] = serde_json::json!(conversion_notices
+                .iter()
+                .map(|(index, item)| {
+                    let mut notice = serde_json::json!({
+                        "file_name": pytools_core::run_logging::portable_file_name(&item.input),
+                        "notices": item.notices,
+                    });
+                    if full_probe {
+                        notice["file_index"] = serde_json::json!(*index + 1);
+                        if let Some(output) = &item.output {
+                            notice["output"] =
+                                serde_json::json!(path_for_log_view(output, log_view));
+                        }
+                    }
+                    notice
+                })
+                .collect::<Vec<_>>());
+        }
         report["conversion_errors"] = serde_json::json!(result
             .items
             .iter()
@@ -14595,7 +14999,7 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
             || item.detail.contains("该功能需要外部引擎")
         {
             "需要可用的转换引擎"
-        } else if item.detail.contains("unsupported") {
+        } else if item.detail.contains("unsupported") || item.detail.contains("UNSUPPORTED:") {
             "文件格式不受支持"
         } else if item.detail.contains("does not exist") {
             "源文件不存在"
@@ -14612,6 +15016,24 @@ fn run_convert_batch_cli(arguments: Vec<String>, excel: bool, interactive: bool)
                 )
             )
         );
+    }
+    if log_view != "off" {
+        for (_, item) in conversion_notices {
+            let name = pytools_core::run_logging::portable_file_name(&item.input);
+            let output = item
+                .output
+                .as_ref()
+                .filter(|_| full_probe)
+                .map(|path| format!(" → {}", path_for_log_view(path, log_view)))
+                .unwrap_or_default();
+            eprintln!(
+                "{}",
+                pytools_core::run_logging::terminal_line(
+                    Level::Warn,
+                    &format!("已转换：{name}{output}；{}", item.notices.join("；"))
+                )
+            );
+        }
     }
     if !interactive || log_view == "developer" {
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -14727,19 +15149,49 @@ fn write_conversion_run_history(
 fn run_convert_file_cli(arguments: Vec<String>) -> Result<()> {
     let options = parse_cli_arguments(arguments)?;
     let input = required_path(&options, "input")?;
-    let target = options.values.get("to").context("--to is required")?;
-    let output = if let Some(value) = options.values.get("output") {
-        PathBuf::from(value)
-    } else {
-        input.with_extension(target)
-    };
     let engine = options
         .values
         .get("engine")
         .map(String::as_str)
         .unwrap_or("auto");
-    let validation = convert_one(&input, &output, target, engine)?;
-    println!("{validation}");
+    let probe = pytools_core::conversion::is_xls_input(&input)
+        && pytools_core::conversion::uses_xls_output_probe(engine);
+    let target = if probe {
+        let target = options
+            .values
+            .get("to")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        let target = target.trim().trim_start_matches('.');
+        if target.eq_ignore_ascii_case("auto") {
+            excel_xls_simple::extended_output_extension(&input)?.to_owned()
+        } else {
+            target.to_ascii_lowercase()
+        }
+    } else {
+        options
+            .values
+            .get("to")
+            .context("--to is required")?
+            .to_owned()
+    };
+    anyhow::ensure!(
+        cfg!(windows) || !target.trim().trim_start_matches('.').eq_ignore_ascii_case("docx"),
+        "Word 格式转换仅支持 Windows Office/WPS COM"
+    );
+    let output = if let Some(value) = options.values.get("output") {
+        PathBuf::from(value)
+    } else {
+        input.with_extension(&target)
+    };
+    let validation = convert_one(&input, &output, &target, engine)?;
+    if probe {
+        let mut report: serde_json::Value = serde_json::from_str(&validation)?;
+        report["output"] = serde_json::json!(output);
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        println!("{validation}");
+    }
     Ok(())
 }
 
@@ -15524,18 +15976,9 @@ where
     let mut diagnostic =
         UnifiedRunSession::new(&global.log_dir, "PT-1-5", "时序配置预校验", log_view, None);
     diagnostic.set_inputs(std::slice::from_ref(&config_path.to_path_buf()), Some(1));
-    writeln!(output, "\n=== 预校验报告 ===")?;
-    writeln!(
-        output,
-        "{}",
-        pytools_core::run_logging::terminal_line(
-            pytools_core::run_logging::Level::Info,
-            &format!(
-                "开始预校验配置文件 {}",
-                pytools_core::run_logging::portable_file_name(config_path)
-            )
-        )
-    )?;
+    if config_path.is_file() {
+        diagnostic.tracker.record_engine("calamine");
+    }
     let report = match run_timeline_precheck(config_path) {
         Ok(report) => report,
         Err(error) => {
@@ -15546,7 +15989,10 @@ where
                 "时序配置预校验读取失败",
                 &error,
             );
-            let _ = diagnostic.finish(true, false, false, &[], None, None, None);
+            let (summary, _) = diagnostic.finish(true, false, false, &[], None, None, None);
+            if log_view != "off" {
+                write_unified_terminal_summary(output, &summary, &[])?;
+            }
             return Err(error);
         }
     };
@@ -15572,30 +16018,13 @@ where
         );
     }
     for issue in &report.issues {
-        let level = if issue.level == "error" {
-            "错误"
-        } else {
-            "警告"
-        };
         let log_level = if issue.level == "error" {
             pytools_core::run_logging::Level::Error
         } else {
             pytools_core::run_logging::Level::Warn
         };
-        writeln!(
-            output,
-            "{}",
-            pytools_core::run_logging::terminal_line(
-                log_level,
-                &format!("[{level}] {}: {}", issue.location, issue.message)
-            )
-        )?;
         diagnostic.progress(
-            if issue.level == "error" {
-                pytools_core::run_logging::Level::Error
-            } else {
-                pytools_core::run_logging::Level::Warn
-            },
+            log_level,
             "configuration_issue",
             "configuration_validation",
             &issue.level,
@@ -15607,6 +16036,15 @@ where
     }
     let (summary, summary_path) =
         diagnostic.finish(report.errors > 0, false, false, &[], None, None, None);
+    if log_view != "off" {
+        write_unified_terminal_summary(output, &summary, &[])?;
+    }
+    for issue in &report.issues {
+        use pytools_core::run_logging::{terminal_line, Level};
+        let level = if issue.level == "error" { Level::Error } else { Level::Warn };
+        let text = format!("{}：{}", issue.location, issue.message);
+        writeln!(output, "{}", terminal_line(level, &text))?;
+    }
     writeln!(
         output,
         "{}",
@@ -15875,6 +16313,9 @@ fn run_timeline_compare_cli(arguments: Vec<String>, interactive: bool) -> Result
             event.sequence = events.len() + 1;
             event.total_elapsed_ms = run_started.elapsed().as_millis();
             progress = event.progress.clone();
+            if let Some(engine) = event.actual_engine.as_deref() {
+                tracker.record_engine(engine);
+            }
             if let Some(writer) = diagnostic.as_mut() {
                 let level = if event.status == "failed" {
                     Level::Error
@@ -16254,7 +16695,7 @@ fn header_path_compare_run_id() -> String {
 }
 
 fn run_wide_summary_cli(arguments: Vec<String>, row_suffix: bool) -> Result<()> {
-    let report = run_wide_summary_cli_report(arguments, row_suffix)?;
+    let report = run_wide_summary_cli_report(arguments, row_suffix, false)?;
     println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
@@ -16262,6 +16703,7 @@ fn run_wide_summary_cli(arguments: Vec<String>, row_suffix: bool) -> Result<()> 
 fn run_wide_summary_cli_report(
     arguments: Vec<String>,
     row_suffix: bool,
+    interactive: bool,
 ) -> Result<serde_json::Value> {
     let options = parse_cli_arguments(arguments)?;
     let run_started = Instant::now();
@@ -16598,6 +17040,9 @@ fn run_wide_summary_cli_report(
         output_paths,
         diagnostic_path,
     );
+    unified.actual_engines.extend(
+        events.iter().filter_map(|event| event.actual_engine.clone())
+    );
     if target_write_status == "partial" {
         unified.overall_status = TaskStatus::PartialSuccess;
     }
@@ -16905,6 +17350,7 @@ fn run_wide_summary_cli_report(
                 .map(display_path_for_user)
                 .map(serde_json::Value::String)
                 .unwrap_or(serde_json::Value::Null);
+            result["actual_engines"] = serde_json::json!(unified.actual_engines);
             result["target_write_status"] = serde_json::Value::String(target_write_status);
             result["target_writes"] = serde_json::Value::Array(target_writes);
             result["status"] = serde_json::json!(status);
@@ -16934,6 +17380,9 @@ fn run_wide_summary_cli_report(
         }
         Err(error) => {
             if log_view == "user" {
+                if interactive {
+                    emit_unified_terminal_summary_with_outputs(&unified, &[]);
+                }
                 Err(anyhow::anyhow!(
                     "宽表汇总失败，请检查文件和配置；运行编号 {run_id}"
                 ))
@@ -17041,6 +17490,7 @@ struct WideColumnMapping {
 /// 重建每条规则自己的成功/失败事件与结果（消息语义与逐表执行一致）。
 struct PendingWideTargetAppend {
     spec: WideTargetSheetAppend,
+    config_row: usize,
     mode: String,
     append_to_existing: bool,
     copied: usize,
@@ -17056,7 +17506,7 @@ fn commit_wide_summary_existing_target_openpyxl(
     target: &Path,
     expected_hash: &str,
     appends: &[WideTargetSheetAppend],
-) -> Result<pytools_core::file_commit::TargetCommitReport> {
+) -> Result<(pytools_core::file_commit::TargetCommitReport, excel_editor::EngineId)> {
     use excel_editor::{
         EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode, WorkbookFormat,
     };
@@ -17259,13 +17709,14 @@ fn commit_wide_summary_existing_target_openpyxl(
     plan.input = snapshot.path().to_path_buf();
     plan.output = candidate.path().to_path_buf();
     plan.validate().context("校验 1-1 目标候选路径失败")?;
-    pytools_core::inplace_edit::execute_candidate(
+    let execution = pytools_core::inplace_edit::execute_append_candidate(
         &plan,
         pytools_core::inplace_edit::InPlaceEngine::Openpyxl,
     )
     .context("修改引擎生成并校验目标候选文件失败")?;
-    replace_target_from_candidate(candidate.path(), target, expected_hash)
-        .context("校验并安全替换目标工作簿失败")
+    let commit = pytools_core::file_commit::commit_edit_execution(&execution, target, expected_hash)
+        .context("校验并安全替换目标工作簿失败")?;
+    Ok((commit, execution.engine))
 }
 
 fn wide_target_candidate_path(target: &Path) -> Result<TemporaryFile> {
@@ -17290,7 +17741,7 @@ fn wide_target_candidate_path(target: &Path) -> Result<TemporaryFile> {
 fn execute_wide_summary_target_writes(
     summary_path: &Path,
     rules: &[pytools_core::config::TimelineRule],
-    _global: &GlobalConfig,
+    global: &GlobalConfig,
     _capabilities: Option<&Path>,
     _platform: Option<&str>,
     _log_view: &str,
@@ -17298,6 +17749,15 @@ fn execute_wide_summary_target_writes(
     feature_id: &str,
     events: &mut Vec<WideSummaryRunEvent>,
 ) -> (Vec<serde_json::Value>, String) {
+    // Header compatibility and deduplication are evaluated before appending.
+    // Saving the candidate only requires the product's lightweight validation.
+    let _validation = pytools_core::result_validation::ResultValidationScope::enter(
+        if global.result_validation == pytools_core::result_validation::ResultValidation::Off {
+            pytools_core::result_validation::ResultValidation::Off
+        } else {
+            pytools_core::result_validation::ResultValidation::Sheets
+        },
+    );
     // Calamine reads source/target values; Openpyxl edits existing targets;
     // Rust XlsxWriter creates new targets.
     let stage_started = Instant::now();
@@ -17341,7 +17801,13 @@ fn execute_wide_summary_target_writes(
         emit_wide_summary_event(_log_view, events, event);
         return (Vec::new(), "not_configured".to_owned());
     }
-    let summary_book = match excel_reader::read_workbook(summary_path) {
+    let summary_sheets = targets
+        .iter()
+        .map(|rule| pytools_core::sheet_extract::sanitize_sheet_name(&rule.name))
+        .collect::<std::collections::BTreeSet<_>>();
+    let selected_summary = summary_sheets.iter().map(String::as_str).collect();
+    let summary_read = excel_reader::read_selected_workbook_cells(summary_path, &selected_summary);
+    let summary_book = match summary_read {
         Ok(book) => book,
         Err(error) => {
             let mut event = new_wide_summary_cli_event(
@@ -17462,7 +17928,8 @@ fn execute_wide_summary_target_writes(
             None
         };
         let target_book = if existed {
-            match excel_reader::read_workbook(target) {
+            let selected = std::collections::BTreeSet::from([target_sheet_name.as_str()]);
+            match excel_reader::read_selected_workbook_cells(target, &selected) {
                 Ok(book) => Some(book),
                 Err(error) => {
                     any_failed = true;
@@ -17920,6 +18387,7 @@ fn execute_wide_summary_target_writes(
                 "status": "skipped",
                 "mode": mode,
                 "input_rows": input_rows,
+                "config_row": rule.row_no,
                 "batch_dedup_rows": batch_dedup_rows,
                 "existing_filtered_rows": existing_filtered_rows,
                 "target_duplicate_rows": existing_filtered_rows,
@@ -17970,6 +18438,7 @@ fn execute_wide_summary_target_writes(
                         kept_rows: kept_rows.clone(),
                         column_plan: column_plan.clone(),
                     },
+                    config_row: rule.row_no,
                     mode: mode.to_owned(),
                     append_to_existing,
                     copied,
@@ -18039,6 +18508,7 @@ fn execute_wide_summary_target_writes(
                     "mode": mode,
                     "cells": copied,
                     "input_rows": input_rows,
+                    "config_row": rule.row_no,
                     "batch_dedup_rows": batch_dedup_rows,
                     "existing_filtered_rows": existing_filtered_rows,
                     "target_duplicate_rows": existing_filtered_rows,
@@ -18108,8 +18578,9 @@ fn execute_wide_summary_target_writes(
                 &specs,
             );
             match publish {
-                Ok(commit) => {
+                Ok((commit, engine)) => {
                     any_ok = true;
+                    let engine = engine.to_string();
                     for append in chunk {
                         let written_data_rows = append.spec.kept_rows.len();
                         let written_rows = if append.append_to_existing {
@@ -18144,8 +18615,8 @@ fn execute_wide_summary_target_writes(
                             message.clone(),
                             stage_elapsed_ms,
                             0,
-                            &["pytools-core", "openpyxl"],
-                            Some("openpyxl"),
+                            &["pytools-core", engine.as_str()],
+                            Some(&engine),
                             None,
                         );
                         event.workbook_name = Some(commit.target.to_string_lossy().into_owned());
@@ -18161,6 +18632,7 @@ fn execute_wide_summary_target_writes(
                             "mode": append.mode,
                             "cells": append.copied,
                             "input_rows": append.input_rows,
+                            "config_row": append.config_row,
                             "batch_dedup_rows": append.batch_dedup_rows,
                             "existing_filtered_rows": append.existing_filtered_rows,
                             "target_duplicate_rows": append.existing_filtered_rows,
@@ -18519,6 +18991,9 @@ fn run_summary_used_range_cli(arguments: Vec<String>, interactive: bool) -> Resu
         };
         record.file_name = event.file_name.clone();
         record.sheet_name = event.progress.current_sheet.clone();
+        if let Some(engine) = event.actual_engine.as_deref() {
+            tracker.record_engine(engine);
+        }
         record.engine = event.actual_engine.clone();
         record.elapsed_ms = event.stage_elapsed_ms;
         record.error_code = event.error_type.as_ref().map(|_| {
@@ -18999,6 +19474,9 @@ fn run_summary_named_ranges_cli(arguments: Vec<String>, interactive: bool) -> Re
             };
             record.file_name = event.file_name.clone();
             record.sheet_name = event.progress.current_sheet.clone();
+            if let Some(engine) = event.actual_engine.as_deref() {
+                tracker.record_engine(engine);
+            }
             record.engine = event.actual_engine.clone();
             record.elapsed_ms = event.stage_elapsed_ms;
             if event.status == "failed" {
@@ -19365,41 +19843,66 @@ fn choose_conversion_mode<R: BufRead, W: Write>(
     output: &mut W,
     operation_id: &str,
 ) -> Result<Option<&'static str>> {
-    use pytools_core::engine_reference::{default_conversion_hint, hint, write_note};
+    use pytools_core::conversion::{
+        XLS_INDEPENDENT_ENGINE, XLS_INDEPENDENT_LABEL, XLS_SIMPLE_FULL_ENGINE, XLS_SIMPLE_FULL_LABEL,
+    };
+    use pytools_core::engine_reference::{default_conversion_hint, hint, menu_timing, write_note};
     let excel = operation_id == "files.office_conversion.excel";
     loop {
         writeln!(output, "执行模式：")?;
-        writeln!(
-            output,
-            "  1 自动路由（{}）",
-            default_conversion_hint(operation_id)
-        )?;
         if excel {
+            writeln!(output, "  1 自动路由（{}）", default_conversion_hint(operation_id))?;
             if cfg!(windows) {
                 writeln!(
                     output,
-                    "    XLS → XLSX（{}）；XLSX → XLSX（{}）。",
-                    hint("4-4-xls", "auto"),
+                    "    XLSX → XLSX 继续使用 COM（{}）。",
                     hint("4-4-xlsx", "auto"),
                 )?;
             }
+            if cfg!(any(windows, target_os = "linux")) {
+                writeln!(
+                    output,
+                    "  2 {XLS_INDEPENDENT_LABEL}（BIFF8；自动输出 XLSX / XLSM，转换后用 BetterOffice 重算）"
+                )?;
+            }
+            writeln!(output, "  3 Aspose .NET（{}；XLS → XLSX 或 XLSM）", menu_timing("4-4-xls", "aspose"))?;
+            if cfg!(windows) {
+                writeln!(output, "  4 Excel/WPS COM（{}；Windows）", menu_timing("4-4-xls", "com"))?;
+            }
             writeln!(
                 output,
-                "  2 Aspose .NET（仅 XLS → XLSX，不回退；参考耗时 {}）",
-                hint("4-4-xls", "aspose")
+                "  5 {XLS_SIMPLE_FULL_LABEL}（{}；BIFF8，含 VBA 输出 XLSM）",
+                menu_timing("4-4-xls", XLS_SIMPLE_FULL_ENGINE)
             )?;
-            write_note(output, "4-4-excel")?;
+            write_note(output, "4-4-xls")?;
+            writeln!(output, "    手动选择不回退。复杂报表触发校验或自动回退时，耗时会变化。")?;
+            writeln!(
+                output,
+                "    Rust 转换（全）保留数据、公式缓存、结构和常用打印设置；完整共享公式展开并保留缓存。"
+            )?;
+            writeln!(
+                output,
+                "    单项内容无法迁移时仍生成副本并在运行记录中说明；源文件保持不变。"
+            )?;
+        } else {
+            writeln!(output, "  1 {}", default_conversion_hint(operation_id))?;
         }
         writeln!(output, "  0 返回")?;
         match read_menu_choice(input, output, "执行模式> ")?.as_deref() {
-            Some("1") => return Ok(Some("auto")),
-            Some("2") if excel => {
+            Some("1") if excel => return Ok(Some("auto")),
+            Some("1") => return Ok(Some("com")),
+            Some("2") if excel && cfg!(any(windows, target_os = "linux")) => {
+                return Ok(Some(XLS_INDEPENDENT_ENGINE));
+            }
+            Some("3") if excel => {
                 if let Err(error) = pytools_core::aspose_edit::ModifyMode::Aspose.preflight() {
                     writeln!(output, "Aspose 模式不可用：{error}")?;
                     continue;
                 }
                 return Ok(Some("aspose"));
             }
+            Some("4") if excel && cfg!(windows) => return Ok(Some("com")),
+            Some("5") if excel => return Ok(Some(XLS_SIMPLE_FULL_ENGINE)),
             Some("0") | None => return Ok(None),
             _ => writeln!(output, "请选择列表中的模式，或输入 0 返回")?,
         }
@@ -19409,27 +19912,31 @@ fn choose_conversion_mode<R: BufRead, W: Write>(
 fn choose_validation_calc_mode<R: BufRead, W: Write>(
     input: &mut R,
     output: &mut W,
+    config_path: &Path,
 ) -> Result<Option<pytools_core::aspose_integration::ValidationCalcMode>> {
     use pytools_core::aspose_integration::ValidationCalcMode;
-    use pytools_core::engine_reference::{hint, write_note};
+    use pytools_core::engine_reference::{menu_timing, validation_auto_route_hint, write_note};
     loop {
         writeln!(output, "选择本次计算模式：")?;
-        writeln!(output, "  1 自动（按校验计算配置；未配置时优先 BetterOffice）")?;
+        writeln!(
+            output,
+            "  1 自动路由（{}）",
+            validation_auto_route_hint(config_path)
+        )?;
         if cfg!(windows) {
             writeln!(
                 output,
-                "  2 Excel/WPS COM（Windows；参考耗时 {}，基准使用 Excel）",
-                hint("1-5", "com")
+                "  2 Excel/WPS COM（{}）  Windows",
+                menu_timing("1-5", "com")
             )?;
         }
         writeln!(
             output,
-            "  3 BetterOffice（不回退；参考耗时 {}）",
-            hint("1-5", "betteroffice")
+            "  3 BetterOffice（{}）  不回退",
+            menu_timing("1-5", "betteroffice")
         )?;
         if cfg!(target_os = "linux") {
-            writeln!(output, "模板和源支持 XLSX/XLSM；XLS 请先用 4-4 的 Aspose .NET 转换。")?;
-            writeln!(output, "自动模式只在「校验计算回退策略」设为 libreoffice 时启用 LO 回退。")?;
+            writeln!(output, "模板和源支持 XLSX/XLSM；XLS 请先用 4-4 的纯 Rust 转换。")?;
         } else {
             writeln!(output, "模板支持 XLSX/XLSM；XLS 源先按平台转换为 XLSX 副本，再按所选模式计算。")?;
         }
@@ -19630,6 +20137,9 @@ fn run_named_validation_extract_cli(arguments: Vec<String>, interactive: bool) -
             };
             record.file_name = event.file_name.clone();
             record.sheet_name = event.progress.current_sheet.clone();
+            if let Some(engine) = event.actual_engine.as_deref() {
+                tracker.record_engine(engine);
+            }
             record.engine = event.actual_engine.clone();
             record.elapsed_ms = event.stage_elapsed_ms;
             if event.status == "failed" {
@@ -20488,6 +20998,11 @@ fn run_archive_menu_operation(
             return Err(error);
         }
     };
+    tracker.record_engine("Rust 文件系统");
+    tracker.record_engine("rust_xlsxwriter");
+    if operation == "plan" || options.values.contains_key("config") {
+        tracker.record_engine("calamine");
+    }
 
     let discovered = result
         .rows
@@ -21396,6 +21911,9 @@ fn run_batch_rename(arguments: Vec<String>, interactive: bool) -> Result<()> {
     let mut failure_event = None::<BatchRenameProgressEvent>;
     let run_result = run_batch_rename_business(&config_path, &paths, |event| {
         emit_batch_rename_event_view(&log_view, event);
+        if let Some(engine) = event.actual_engine.as_deref() {
+            tracker.record_engine(engine);
+        }
         if let Some(writer) = diagnostic.as_mut() {
             let level = if event.status == "failed" {
                 Level::Error
@@ -21886,19 +22404,18 @@ fn run_content_prefix_cli(
                 "文件内容命名处理失败",
                 &error,
             );
-            let _ = unified.finish(
+            let (summary, _) = unified.finish(
                 true,
                 false,
                 false,
                 &[],
-                Some(pytools_core::run_logging::OutputStats {
-                    workbooks_saved: None,
-                    sheets_saved: None,
-                    saved: None,
-                }),
+                Some(pytools_core::run_logging::OutputStats::default()),
                 None,
                 None,
             );
+            if interactive && log_view == "user" {
+                emit_unified_terminal_summary_with_outputs(&summary, &[]);
+            }
             return Err(error);
         }
     };
@@ -22189,7 +22706,7 @@ fn run_file_sort_prefix(arguments: Vec<String>, interactive: bool) -> Result<()>
                 "文件排序前缀处理失败",
                 &error,
             );
-            let _ = unified.finish(true, false, false, &[], None, None, None);
+            unified.finish_failure(interactive);
             return Err(error);
         }
     };
@@ -22552,7 +23069,7 @@ fn run_remove_file_sort_prefix(arguments: Vec<String>, interactive: bool) -> Res
                 "取消文件排序前缀处理失败",
                 &error,
             );
-            let _ = unified.finish(true, false, false, &[], None, None, None);
+            unified.finish_failure(interactive);
             return Err(error);
         }
     };
@@ -22576,6 +23093,7 @@ fn run_remove_file_sort_prefix(arguments: Vec<String>, interactive: bool) -> Res
             None,
         );
     }
+    unified.set_business_metric("实际改名数", serde_json::json!(result.renamed));
     let (unified_summary, unified_path) = unified.finish(
         false,
         false,
@@ -22598,7 +23116,7 @@ fn run_remove_file_sort_prefix(arguments: Vec<String>, interactive: bool) -> Res
         eprintln!("pytools: warning: could not write complete operation log: {error:#}");
     }
     if interactive && log_view == "user" {
-        println!("{}", pytools_core::run_logging::terminal_line(if result.failed > 0 { pytools_core::run_logging::Level::Warn } else { pytools_core::run_logging::Level::Info }, &format!("文件排序前缀取消结束：重命名 {} 个，跳过 {} 个，失败 {} 个；报告 {}；运行编号 {}{}", result.renamed, result.skipped, result.failed, display_path_for_user(&result.output), unified_summary.run_id, unified_path.as_ref().map(|path| format!("；运行记录 {}", display_path_for_user(&path))).unwrap_or_default())));
+        emit_unified_terminal_summary_with_outputs(&unified_summary, &[]);
         return Ok(());
     }
     let mut output = serde_json::to_value(result)?;
@@ -23154,6 +23672,9 @@ fn record_summary_progress_event(
 ) {
     use pytools_core::run_logging::{FileStatus, Level};
 
+    if let Some(engine) = event.actual_engine.as_deref() {
+        tracker.record_engine(engine);
+    }
     tracker.set_discovered(event.progress.total_files);
     sheet_stats.discovered = sheet_stats.discovered.max(event.progress.sheets_discovered);
     sheet_stats.attempted = sheet_stats.attempted.max(event.progress.sheets_attempted);
@@ -23716,6 +24237,9 @@ fn record_region_sum_progress_event(
     log_write_warning_emitted: &mut bool,
 ) {
     use pytools_core::run_logging::{FileStatus, Level};
+    if let Some(engine) = event.actual_engine.as_deref() {
+        tracker.record_engine(engine);
+    }
     tracker.set_discovered(event.progress.total_files);
     sheet_stats.discovered = sheet_stats.discovered.max(event.progress.matched_sheets);
     sheet_stats.attempted = sheet_stats.attempted.max(event.progress.matched_sheets);
@@ -23961,10 +24485,12 @@ fn print_usage() {
          archive-date-copy --target-root <dir> [--config <config.xlsx>] [--output-dir <dir>] <file-or-directory>...\n\
          archive-type-copy --config <config.xlsx> --target-root <dir> [--output-dir <dir>] <file-or-directory>...\n\
          archive-execute-plan --plan <archive-plan.xlsx> [--output-dir <dir>]\n\
-         convert-excel --config <config.xlsx> [--to xlsx] [--engine auto|com|pywin32|aspose] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
+         convert-excel --config <config.xlsx> [--to xlsx|xlsm|auto] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
          convert-word --config <config.xlsx> [--to docx] [--engine auto|com|pywin32] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
-         convert-file --input <file> --to <extension> [--output <file>] [--engine auto|com|pywin32|native]\n\
-         Office 自动转换使用 Windows pywin32 + Microsoft Excel/WPS COM；可显式选择 Aspose 执行 XLS → XLSX，Linux 不使用 LibreOffice 转换\n\
+         convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full|native]\n\
+         ASPOSE RUST（xls-independent，Windows/Linux）和 Aspose .NET（aspose）接受 XLS，默认自动选格式。ASPOSE RUST 使用报告 475 的平台对应 CLI（RUSTTOOLS_XLS_CONVERTER_EXE 可指定绝对路径）；含 VBA 时两种引擎均校验宏项目后输出 XLSM。\n\
+         xls-simple-full 只接受 BIFF8 XLS。默认按每个源文件选格式（含 VBA 用 XLSM，其余用 XLSX）；此路径接受 --to auto 或 --to xlsm。非 BIFF8 探针路径的 convert-file 必须指定 --to\n\
+         Windows BIFF8 XLS → XLSX 自动路由：ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全）。Linux 跳过 COM。含 VBA 的 XLSM 路由在两端均为 ASPOSE RUST → Aspose .NET → Rust 转换（全）。Word 仅支持 Windows COM\n\
          native = 按值重建（C01，丢弃样式/公式缓存）；Excel 公式文本保留但不重算，CSV 按文本写入\n\
                    ISO 日期/时长、错误值、空文本和检测到的 1904 epoch XLS/XLSM/XLSB 会拒绝转换\n\
          pytools extract-sheets --config <workbook.xlsx> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] [--append-existing] <source.xlsx>...\n\

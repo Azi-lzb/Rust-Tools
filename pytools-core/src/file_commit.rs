@@ -1,6 +1,7 @@
 //! Safe publication of validated workbook candidates to configured targets.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+use excel_editor::EditExecutionReport;
 use excel_reader::verify_readable_workbook;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -138,7 +139,8 @@ mod target_access_tests {
         let candidate_hash = sha256_file(&candidate).unwrap();
         let rejected =
             create_target_from_candidate_with_validator(&candidate, &target, |path, hash, role| {
-                verify_workbook_file(path, hash, role)?;
+                verify_file_bytes(path, hash, role)?;
+                validate_staged_workbook(path, hash, None)?;
                 ensure!(
                     role != "published target",
                     "injected post-publication validation failure"
@@ -213,7 +215,10 @@ struct TargetSnapshotConflict {
 
 impl std::fmt::Display for TargetSnapshotConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "configured target changed after planning or during candidate preparation; refusing to replace")
+        write!(
+            f,
+            "configured target changed after planning or during candidate preparation; refusing to replace"
+        )
     }
 }
 
@@ -278,7 +283,7 @@ pub fn verify_planning_snapshot(path: &Path, expected_sha256: Option<&str>) -> R
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("inspect target snapshot {}", path.display()))
+                    .with_context(|| format!("inspect target snapshot {}", path.display()));
             }
         },
     }
@@ -288,19 +293,22 @@ pub fn verify_planning_snapshot(path: &Path, expected_sha256: Option<&str>) -> R
 /// Publish a validated candidate as a new target without replacing a path
 /// which appeared after planning.
 pub fn create_target_from_candidate(candidate: &Path, target: &Path) -> Result<TargetCommitReport> {
-    create_target_from_candidate_with_validator(candidate, target, |path, hash, role| {
-        if role == "published target" {
-            // These are the same bytes already reopened as the candidate.
-            verify_file_bytes(path, hash, role)
-        } else {
-            verify_workbook_file(path, hash, role)
-        }
+    create_workbook_target(candidate, target, None)
+}
+
+fn create_workbook_target(
+    candidate: &Path,
+    target: &Path,
+    validated_sha256: Option<&str>,
+) -> Result<TargetCommitReport> {
+    create_target_from_candidate_with_validator(candidate, target, |path, hash, role| match role {
+        "published target" => verify_file_bytes(path, hash, role),
+        _ => validate_staged_workbook(path, hash, validated_sha256),
     })
 }
 
 /// Same snapshot/no-overwrite/durability protocol for separately validated
-/// document containers. Callers must validate the actual container at each
-/// stage; workbook publication keeps its original fixed validator above.
+/// document containers. The validator sees the staged copy and published path.
 pub(crate) fn create_target_from_candidate_with_validator(
     candidate: &Path,
     target: &Path,
@@ -310,15 +318,16 @@ pub(crate) fn create_target_from_candidate_with_validator(
     ensure_distinct_paths(candidate, target)?;
     ensure_regular_nonsymlink(candidate, "candidate")?;
     ensure_target_absent(target)?;
-    let candidate_hash = sha256_file(candidate)?;
-    validate(candidate, &candidate_hash, "candidate")
-        .context("validate candidate workbook before publication")?;
     let parent = target_parent(target);
     fs::create_dir_all(parent)
         .with_context(|| format!("create target directory {}", parent.display()))?;
     ensure_target_absent(target)?;
 
-    let staging = copy_to_sibling(candidate, target, "stage", &candidate_hash)?;
+    let (staging, candidate_hash) = stage_candidate(candidate, target)?;
+    if let Err(error) = validate(&staging, &candidate_hash, "candidate") {
+        let _ = fs::remove_file(&staging);
+        return Err(error).context("validate candidate workbook before publication");
+    }
     if let Err(error) = publish_new_file(&staging, target) {
         let _ = fs::remove_file(&staging);
         return Err(error).with_context(|| {
@@ -367,43 +376,28 @@ pub(crate) fn create_target_from_candidate_with_validator(
 }
 
 /// Copy a validated workbook to a new path without overwriting an existing target.
-/// The copy is first staged beside the target, reopened, and published atomically.
+/// The copy is staged beside the target, reopened, and published atomically.
 pub fn copy_workbook_to_new_target(source: &Path, target: &Path) -> Result<TargetCommitReport> {
     let started = Instant::now();
     ensure_regular_nonsymlink(source, "source")?;
     ensure_target_absent(target)?;
     let source_hash = sha256_file(source)?;
-    verify_workbook_file(source, &source_hash, "source")?;
-    fs::create_dir_all(target_parent(target)).with_context(|| {
-        format!(
-            "create target directory {}",
-            target_parent(target).display()
-        )
-    })?;
-    ensure_target_absent(target)?;
-
-    let candidate = copy_to_sibling(source, target, "copy-candidate", &source_hash)?;
-    let commit = create_target_from_candidate(&candidate, target);
-    let cleanup_warning = remove_sibling_warning(&candidate);
-    match commit {
-        Ok(mut report) => {
-            report.operation = "copied".to_owned();
-            report.elapsed_ms = started.elapsed().as_millis();
-            if let Some(warning) = cleanup_warning {
-                report.cleanup_warning = Some(match report.cleanup_warning {
-                    Some(existing) => format!("{existing}; {warning}"),
-                    None => warning,
-                });
+    let mut report =
+        create_target_from_candidate_with_validator(source, target, |path, hash, role| {
+            if role == "published target" {
+                verify_file_bytes(path, hash, role)
+            } else {
+                ensure!(
+                    hash == source_hash,
+                    "source changed while copying: {}",
+                    source.display()
+                );
+                validate_staged_workbook(path, hash, None)
             }
-            Ok(report)
-        }
-        Err(error) => match cleanup_warning {
-            Some(warning) => {
-                Err(error.context(format!("copy candidate cleanup also failed: {warning}")))
-            }
-            None => Err(error),
-        },
-    }
+        })?;
+    report.operation = "copied".to_owned();
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok(report)
 }
 
 /// Replace an existing target only if it still has the hash captured when its
@@ -414,32 +408,40 @@ pub fn replace_target_from_candidate(
     target: &Path,
     expected_sha256: &str,
 ) -> Result<TargetCommitReport> {
+    replace_workbook_target(candidate, target, expected_sha256, None)
+}
+
+fn replace_workbook_target(
+    candidate: &Path,
+    target: &Path,
+    expected_sha256: &str,
+    validated_sha256: Option<&str>,
+) -> Result<TargetCommitReport> {
     let started = Instant::now();
     ensure_distinct_paths(candidate, target)?;
     ensure_regular_nonsymlink(candidate, "candidate")?;
     ensure_regular_nonsymlink(target, "existing target")?;
 
-    let original_hash = sha256_file(target)?;
-    check_replacement_snapshot(expected_sha256, &original_hash)?;
-    let candidate_hash = sha256_file(candidate)?;
-    verify_workbook_file(candidate, &candidate_hash, "candidate")
-        .context("validate candidate workbook before replacement")?;
-    let staging = copy_to_sibling(candidate, target, "stage", &candidate_hash)?;
     let permissions = fs::metadata(target)
         .with_context(|| format!("read permissions for {}", target.display()))?
         .permissions();
+    let (staging, candidate_hash) = stage_candidate(candidate, target)?;
+    if let Err(error) = validate_staged_workbook(&staging, &candidate_hash, validated_sha256) {
+        let _ = fs::remove_file(&staging);
+        return Err(error).context("validate candidate workbook before replacement");
+    }
     if let Err(error) = fs::set_permissions(&staging, permissions.clone()) {
         let _ = fs::remove_file(&staging);
         return Err(error)
             .with_context(|| format!("preserve target permissions on {}", staging.display()));
     }
 
-    let backup = match copy_to_sibling(target, target, "backup", &original_hash) {
+    let backup = match copy_to_sibling(target, target, "backup", expected_sha256) {
         Ok(path) => path,
         Err(error) => {
             let _ = fs::remove_file(&staging);
             if let Ok(current) = sha256_file(target) {
-                check_replacement_snapshot(&original_hash, &current)?;
+                check_replacement_snapshot(expected_sha256, &current)?;
             }
             return Err(error).context("create verified backup before target replacement");
         }
@@ -451,7 +453,9 @@ pub fn replace_target_from_candidate(
             format!("preserve target permissions on backup {}", backup.display())
         });
     }
-    let current_hash = match sha256_file(target) {
+    let current_hash = match ensure_regular_nonsymlink(target, "existing target")
+        .and_then(|()| sha256_file(target))
+    {
         Ok(hash) => hash,
         Err(error) => {
             let _ = fs::remove_file(&staging);
@@ -459,10 +463,10 @@ pub fn replace_target_from_candidate(
             return Err(error).context("recheck configured target before replacement");
         }
     };
-    if current_hash != original_hash {
+    if current_hash != expected_sha256 {
         let _ = fs::remove_file(&staging);
         let _ = fs::remove_file(&backup);
-        check_replacement_snapshot(&original_hash, &current_hash)?;
+        check_replacement_snapshot(expected_sha256, &current_hash)?;
     }
 
     if let Err(error) = replace_file(&staging, target) {
@@ -473,7 +477,7 @@ pub fn replace_target_from_candidate(
     let committed_hash = match verify_file_bytes(target, &candidate_hash, "published target") {
         Ok(()) => candidate_hash.clone(),
         Err(error) => {
-            return match rollback_if_candidate(target, &backup, &candidate_hash, &original_hash) {
+            return match rollback_if_candidate(target, &backup, &candidate_hash, expected_sha256) {
                 Ok(()) => Err(error).context("replacement validation failed; original target restored"),
                 Err(rollback_error) => Err(error).context(format!(
                     "replacement validation and rollback failed ({rollback_error}); inspect backup {}",
@@ -483,7 +487,7 @@ pub fn replace_target_from_candidate(
         }
     };
     if let Err(error) = sync_parent(target) {
-        return match rollback_if_candidate(target, &backup, &candidate_hash, &original_hash) {
+        return match rollback_if_candidate(target, &backup, &candidate_hash, expected_sha256) {
             Ok(()) => Err(error).context("directory sync failed; original target restored"),
             Err(rollback_error) => Err(error).context(format!(
                 "directory sync and rollback failed ({rollback_error}); inspect backup {}",
@@ -508,7 +512,7 @@ pub fn replace_target_from_candidate(
     Ok(TargetCommitReport {
         operation: "replaced".to_owned(),
         target: target.to_path_buf(),
-        sha256_before: Some(original_hash),
+        sha256_before: Some(current_hash),
         sha256_after: committed_hash,
         backup_path,
         cleanup_warning,
@@ -526,8 +530,32 @@ pub fn commit_validated_candidate(
     target: &Path,
     expected_sha256: &str,
 ) -> Result<TargetCommitReport> {
+    commit_workbook_candidate(candidate, target, expected_sha256, None)
+}
+
+/// Reuse integrity evidence produced by the engine for this exact output.
+#[doc(hidden)]
+pub fn commit_edit_execution(
+    execution: &EditExecutionReport,
+    target: &Path,
+    expected_sha256: &str,
+) -> Result<TargetCommitReport> {
+    commit_workbook_candidate(
+        &execution.output,
+        target,
+        expected_sha256,
+        execution.validated_output_sha256(),
+    )
+}
+
+fn commit_workbook_candidate(
+    candidate: &Path,
+    target: &Path,
+    expected_sha256: &str,
+    validated_sha256: Option<&str>,
+) -> Result<TargetCommitReport> {
     let started = Instant::now();
-    match replace_target_from_candidate(candidate, target, expected_sha256) {
+    match replace_workbook_target(candidate, target, expected_sha256, validated_sha256) {
         Ok(report) => Ok(report),
         Err(error) => {
             let Some(conflict) = error.downcast_ref::<TargetSnapshotConflict>() else {
@@ -535,7 +563,15 @@ pub fn commit_validated_candidate(
             };
             let expected = conflict.expected.clone();
             let observed = conflict.observed.clone();
-            publish_conflict_copy(candidate, target, None, &expected, &observed, started)
+            publish_conflict_copy(
+                candidate,
+                target,
+                None,
+                &expected,
+                &observed,
+                started,
+                validated_sha256,
+            )
         }
     }
 }
@@ -562,6 +598,7 @@ pub fn create_target_from_source_snapshot(
         expected_source_hash,
         &observed,
         started,
+        None,
     )
 }
 
@@ -603,6 +640,7 @@ fn publish_conflict_copy(
     expected: &str,
     observed: &str,
     started: Instant,
+    validated_sha256: Option<&str>,
 ) -> Result<TargetCommitReport> {
     for _ in 0..256 {
         let copy = conflict_copy_path(target, SIBLING_SEQUENCE.fetch_add(1, Ordering::Relaxed));
@@ -612,7 +650,7 @@ fn publish_conflict_copy(
             Err(error) => return Err(error).context("inspect conflict-copy destination"),
         }
         let mut report =
-            match create_target_from_candidate(candidate, &copy) {
+            match create_workbook_target(candidate, &copy, validated_sha256) {
                 Ok(report) => report,
                 Err(error)
                     if error
@@ -620,7 +658,7 @@ fn publish_conflict_copy(
                         .downcast_ref::<io::Error>()
                         .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) =>
                 {
-                    continue
+                    continue;
                 }
                 Err(error) => return Err(error).context(
                     "save validated result after target conflict; current target was not replaced",
@@ -687,10 +725,21 @@ fn publish_conflict_copy(
     )
 }
 
-fn verify_workbook_file(path: &Path, expected_hash: &str, role: &str) -> Result<()> {
-    verify_file_bytes(path, expected_hash, role)?;
-    verify_readable_workbook(path)
-        .with_context(|| format!("open {role} workbook {}", path.display()))?;
+fn validate_staged_workbook(
+    path: &Path,
+    staged_hash: &str,
+    validated_sha256: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = validated_sha256 {
+        ensure!(
+            staged_hash == expected,
+            "candidate SHA-256 changed after workbook validation: {}",
+            path.display()
+        );
+    } else {
+        verify_readable_workbook(path)
+            .with_context(|| format!("open candidate workbook {}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -732,17 +781,54 @@ fn rollback_if_candidate(
     sync_parent(target)
 }
 
+fn workbook_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("xlsx")
+}
+
+fn stage_candidate(candidate: &Path, target: &Path) -> Result<(PathBuf, String)> {
+    copy_sibling(
+        candidate,
+        target,
+        "stage",
+        workbook_extension(candidate),
+        |input, output| {
+            let mut digest = Sha256::new();
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..count])?;
+                digest.update(&buffer[..count]);
+            }
+            Ok(format!("{:x}", digest.finalize()))
+        },
+    )
+}
+
 fn copy_to_sibling(
     source: &Path,
     target: &Path,
     role: &str,
     expected_hash: &str,
 ) -> Result<PathBuf> {
-    let extension = source
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("xlsx");
-    copy_to_sibling_as(source, target, role, expected_hash, extension)
+    let (path, ()) = copy_sibling(
+        source,
+        target,
+        role,
+        workbook_extension(source),
+        |input, output| io::copy(input, output).map(|_| ()),
+    )?;
+    let check = verify_file_bytes(&path, expected_hash, role);
+    if let Err(error) = check {
+        let _ = fs::remove_file(&path);
+        return Err(error)
+            .with_context(|| format!("copy verification failed for {}", path.display()));
+    }
+    Ok(path)
 }
 
 pub struct InputWorkbookSnapshot {
@@ -764,12 +850,8 @@ impl Drop for InputWorkbookSnapshot {
 
 pub fn snapshot_workbook(source: &Path, expected_hash: &str) -> Result<InputWorkbookSnapshot> {
     ensure_regular_nonsymlink(source, "processing source")?;
-    let extension = source
-        .extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or("xlsx");
     let placeholder = source.with_file_name("rusttools-snapshot.xlsx");
-    copy_to_sibling_as(source, &placeholder, "input", expected_hash, extension).map(|path| {
+    copy_to_sibling(source, &placeholder, "input", expected_hash).map(|path| {
         InputWorkbookSnapshot {
             path,
             _review_scope: crate::review_output::ReviewOriginScope::enter(source, expected_hash),
@@ -777,13 +859,13 @@ pub fn snapshot_workbook(source: &Path, expected_hash: &str) -> Result<InputWork
     })
 }
 
-fn copy_to_sibling_as(
+fn copy_sibling<T>(
     source: &Path,
     target: &Path,
     role: &str,
-    expected_hash: &str,
     extension: &str,
-) -> Result<PathBuf> {
+    copy_bytes: impl FnOnce(&mut File, &mut File) -> io::Result<T>,
+) -> Result<(PathBuf, T)> {
     let parent = target_parent(target);
     let stem = target.file_stem().unwrap_or_default().to_string_lossy();
     for _ in 0..256 {
@@ -797,10 +879,10 @@ fn copy_to_sibling_as(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error).with_context(|| format!("reserve {}", path.display())),
         };
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<T> {
             let mut input = File::open(source)
                 .with_context(|| format!("open candidate/source {}", source.display()))?;
-            io::copy(&mut input, &mut destination)
+            let receipt = copy_bytes(&mut input, &mut destination)
                 .with_context(|| format!("copy {} to {}", source.display(), path.display()))?;
             destination
                 .flush()
@@ -808,28 +890,16 @@ fn copy_to_sibling_as(
             destination
                 .sync_all()
                 .with_context(|| format!("sync {}", path.display()))?;
-            Ok(())
+            Ok(receipt)
         })();
         drop(destination);
-        if let Err(error) = result {
-            let _ = fs::remove_file(&path);
-            return Err(error);
-        }
-        let copied_hash = match sha256_file(&path) {
-            Ok(hash) => hash,
+        return match result {
+            Ok(receipt) => Ok((path, receipt)),
             Err(error) => {
                 let _ = fs::remove_file(&path);
-                return Err(error);
+                Err(error)
             }
         };
-        if copied_hash != expected_hash {
-            let _ = fs::remove_file(&path);
-            bail!(
-                "copy verification failed for {}; expected SHA-256 {expected_hash}, found {copied_hash}",
-                path.display()
-            );
-        }
-        return Ok(path);
     }
     bail!(
         "could not reserve a unique {role} file beside {}",
@@ -918,7 +988,7 @@ fn publish_new_file(source: &Path, target: &Path) -> Result<()> {
 #[cfg(windows)]
 fn publish_new_file(source: &Path, target: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
     let source = excel_editor::path_for_external_io(source)?
         .as_os_str()
@@ -947,7 +1017,7 @@ fn replace_file(source: &Path, target: &Path) -> Result<()> {
 fn replace_file(source: &Path, target: &Path) -> Result<()> {
     use std::{io, os::windows::ffi::OsStrExt};
     use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
 
     let source = excel_editor::path_for_external_io(source)?

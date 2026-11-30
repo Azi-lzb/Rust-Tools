@@ -626,11 +626,23 @@ pub struct OpenpyxlXlsxBackend {
     config: Option<OpenpyxlWorkerConfig>,
     unavailable_reason: Option<String>,
     verify_sheet_names: bool,
+    normalize_default_cell_styles: bool,
+    preserve_formula_caches: bool,
 }
 
 impl OpenpyxlXlsxBackend {
     pub fn with_sheet_verification(mut self, verify_sheet_names: bool) -> Self {
         self.verify_sheet_names = verify_sheet_names;
+        self
+    }
+
+    pub fn with_default_cell_style_normalization(mut self, enabled: bool) -> Self {
+        self.normalize_default_cell_styles = enabled;
+        self
+    }
+
+    pub fn without_formula_cache_preservation(mut self) -> Self {
+        self.preserve_formula_caches = false;
         self
     }
 
@@ -728,6 +740,8 @@ impl OpenpyxlXlsxBackend {
             config,
             unavailable_reason,
             verify_sheet_names: true,
+            normalize_default_cell_styles: true,
+            preserve_formula_caches: true,
         })
     }
 }
@@ -738,6 +752,13 @@ impl EditBackend for OpenpyxlXlsxBackend {
     }
 
     fn apply(&self, plan: &ExcelEditPlan) -> std::result::Result<(), BackendFailure> {
+        self.apply_with_validated_output_sha256(plan).map(|_| ())
+    }
+
+    fn apply_with_validated_output_sha256(
+        &self,
+        plan: &ExcelEditPlan,
+    ) -> std::result::Result<Option<String>, BackendFailure> {
         let Some(config) = self.config.as_ref().filter(|config| config.available()) else {
             return Err(BackendFailure::unsupported_before_write(
                 self.unavailable_reason
@@ -796,6 +817,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
                 "openpyxl worker does not support the complete operation batch",
             ));
         }
+        let mut inspected_imports = BTreeSet::new();
         for operation in &plan.operations {
             if let EditOperation::ImportRange {
                 source_workbook,
@@ -804,13 +826,16 @@ impl EditBackend for OpenpyxlXlsxBackend {
                 ..
             } = operation
             {
-                let profile = crate::inspect_xlsx_profile(source_workbook).map_err(|error| {
-                    BackendFailure::failed(format!("inspect ImportRange source: {error:#}"))
-                })?;
-                if !profile.inventory_complete {
-                    return Err(BackendFailure::unsupported_before_write(
-                        "ImportRange source has an incomplete OOXML package inventory",
-                    ));
+                if inspected_imports.insert(source_workbook) {
+                    let profile =
+                        crate::inspect_xlsx_profile(source_workbook).map_err(|error| {
+                            BackendFailure::failed(format!("inspect ImportRange source: {error:#}"))
+                        })?;
+                    if !profile.inventory_complete {
+                        return Err(BackendFailure::unsupported_before_write(
+                            "ImportRange source has an incomplete OOXML package inventory",
+                        ));
+                    }
                 }
                 match merged_non_anchor_payloads(
                     source_workbook,
@@ -895,6 +920,8 @@ impl EditBackend for OpenpyxlXlsxBackend {
             "output": worker_plan.output,
             "plan": worker_plan,
             "verify_sheet_names": self.verify_sheet_names,
+            "normalize_default_cell_styles": self.normalize_default_cell_styles,
+            "preserve_formula_caches": self.preserve_formula_caches,
             // Older packaged workers only recognize the legacy flag.
             "verify_content": self.verify_sheet_names,
         });
@@ -1085,7 +1112,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
                 "openpyxl worker integrity diagnostics are incomplete or inconsistent",
             ));
         }
-        Ok(())
+        Ok(response.output_sha256.map(|hash| hash.to_ascii_lowercase()))
     }
 }
 

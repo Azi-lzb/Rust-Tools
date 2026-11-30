@@ -385,10 +385,12 @@ mod tests {
         assert!(!user.contains("rust_xlsxwriter"));
         let details = event.diagnostic_details();
         assert_eq!(details["stage_timings"]["source_read_ms"], 12);
-        assert!(details["diagnostic"]
-            .as_str()
-            .unwrap()
-            .contains("XML parse error"));
+        assert!(
+            details["diagnostic"]
+                .as_str()
+                .unwrap()
+                .contains("XML parse error")
+        );
     }
 
     #[test]

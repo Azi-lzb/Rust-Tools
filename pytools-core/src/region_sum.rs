@@ -4,9 +4,9 @@
 //! workbook. It does not modify the input workbooks. The Rust implementation
 //! is available through the `pytools region-sum-check` CLI.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Local;
-use excel_reader::{read_value_columns, CellValue, SheetValues};
+use excel_reader::{CellValue, SheetValues, read_value_columns};
 use excel_writer::{Color, Format, FormatAlign, Workbook};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -1213,8 +1213,10 @@ mod tests {
         let result = check_one_sheet(&input);
         assert_eq!(result.error_count, 1);
         assert!(result.detail.starts_with("金额: 10.00 ≠ 3.00 (差7.00)"));
-        assert!(result
-            .detail
-            .contains("未找到: 博罗县, 惠东县, 龙门县, 惠州市本部, 大亚湾"));
+        assert!(
+            result
+                .detail
+                .contains("未找到: 博罗县, 惠东县, 龙门县, 惠州市本部, 大亚湾")
+        );
     }
 }

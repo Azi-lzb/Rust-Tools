@@ -1,20 +1,28 @@
-//! Explicit same-category conversion requests. Excel workbook fidelity
-//! conversions use Office/WPS COM through pywin32 on Windows. LibreOffice
-//! conversion is paused for Office files; Linux conversion is unavailable.
+//! Same-category Office conversion. Automatic BIFF8 XLS conversion can fall
+//! back per file; Windows keeps COM for its other Office formats.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use encoding_rs::GBK;
-use excel_reader::{read_workbook, CellValue};
+use excel_reader::{CellValue, read_workbook};
 use excel_writer::Workbook;
 use serde::Serialize;
 use std::{
     collections::HashSet,
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::Instant,
 };
+
+pub const XLS_SIMPLE_FULL_ENGINE: &str = "xls-simple-full";
+pub const XLS_SIMPLE_FULL_LABEL: &str = "Rust 转换（全）";
+pub const XLS_INDEPENDENT_ENGINE: &str = "xls-independent";
+pub const XLS_INDEPENDENT_LABEL: &str = "ASPOSE RUST";
+
+pub fn uses_xls_output_probe(engine: &str) -> bool {
+    matches!(engine, "auto" | "aspose" | XLS_SIMPLE_FULL_ENGINE | XLS_INDEPENDENT_ENGINE)
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionItem {
@@ -22,6 +30,8 @@ pub struct ConversionItem {
     pub output: Option<PathBuf>,
     pub status: String,
     pub detail: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionRun {
@@ -83,10 +93,19 @@ where
     F: FnMut(&ConversionProgressEvent),
 {
     anyhow::ensure!(
-        target
-            .trim()
-            .trim_start_matches('.')
-            .eq_ignore_ascii_case("xlsx"),
+        (uses_xls_output_probe(engine)
+            && matches!(
+                target
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "auto" | "xlsm"
+            ))
+            || target
+                .trim()
+                .trim_start_matches('.')
+                .eq_ignore_ascii_case("xlsx"),
         "Excel conversion currently targets .xlsx only"
     );
     convert_files(
@@ -156,7 +175,117 @@ pub fn convert_word_files_in_source_folders(
 }
 pub fn convert_one(input: &Path, output: &Path, target: &str, engine: &str) -> Result<String> {
     let mut runtime = crate::conversion_engine::ConversionRuntime::default();
-    convert_one_with_runtime(input, output, target, engine, &mut runtime)
+    let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
+    if engine == "auto" && is_xls_input(input) && matches!(target.as_str(), "xlsx" | "xlsm") {
+        return convert_xls_automatically(input, output, &target, &mut runtime);
+    }
+    convert_one_with_runtime(input, output, &target, engine, &mut runtime)
+}
+
+pub fn is_xls_input(input: &Path) -> bool {
+    input
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
+}
+
+fn convert_xls_automatically(
+    input: &Path,
+    output: &Path,
+    target: &str,
+    runtime: &mut crate::conversion_engine::ConversionRuntime,
+) -> Result<String> {
+    let source_hash = crate::file_commit::sha256_file(input)?;
+    let required = excel_xls_simple::extended_output_extension(input)?;
+    anyhow::ensure!(
+        required != "xlsm" || target == "xlsm",
+        "源 XLS 含 VBA，请选择自动输出格式或 XLSM"
+    );
+    anyhow::ensure!(
+        output
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(target)),
+        "输出文件扩展名必须与目标格式 .{target} 一致"
+    );
+    match fs::symlink_metadata(output) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "refusing to overwrite existing file",
+            )
+            .into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    // Aspose rejects a truncated scalar RK. Automatic fallback must not
+    // silently publish a recovery copy with that cell missing.
+    excel_xls_simple::reject_truncated_rk(input)?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let scratch = unique_conversion_input_temp_dir(parent)?;
+    let _cleanup = TempDirGuard(scratch.clone());
+    let _review = crate::review_output::ReviewDestinationScope::enter_if_unset(output);
+    let engines: &[&str] = match (target, cfg!(windows), cfg!(target_os = "linux")) {
+        ("xlsm", true, _) | ("xlsm", _, true) =>
+            &[XLS_INDEPENDENT_ENGINE, "aspose", XLS_SIMPLE_FULL_ENGINE],
+        ("xlsm", false, false) => &[XLS_SIMPLE_FULL_ENGINE],
+        (_, true, _) => &[
+            XLS_INDEPENDENT_ENGINE,
+            "aspose",
+            "com",
+            XLS_SIMPLE_FULL_ENGINE,
+        ],
+        (_, false, true) => &[XLS_INDEPENDENT_ENGINE, "aspose", XLS_SIMPLE_FULL_ENGINE],
+        (_, false, false) => &["aspose", XLS_SIMPLE_FULL_ENGINE],
+    };
+    let mut attempts = Vec::new();
+    let mut errors = Vec::new();
+    for engine in engines {
+        let candidate = scratch.join(format!("{engine}.{target}"));
+        let start = Instant::now();
+        let result = convert_one_with_runtime(input, &candidate, target, engine, runtime)
+            .and_then(|detail| {
+                if target == "xlsm" && *engine == XLS_SIMPLE_FULL_ENGINE {
+                    // The explicit recovery route can produce a static XLSM
+                    // shell. Automatic conversion must preserve the VBA project.
+                    let mut book = zip::ZipArchive::new(fs::File::open(&candidate)?)?;
+                    anyhow::ensure!(
+                        book.by_name("xl/vbaProject.bin")
+                            .is_ok_and(|project| project.size() != 0),
+                        "静态恢复副本未保留 VBA"
+                    );
+                }
+                Ok(detail)
+            });
+        let elapsed_ms = start.elapsed().as_millis();
+        crate::file_commit::verify_planning_snapshot(input, Some(&source_hash))?;
+        match result {
+            Ok(detail) => {
+                let mut report: serde_json::Value = serde_json::from_str(&detail)?;
+                crate::file_commit::create_target_from_candidate(&candidate, output)?;
+                attempts.push(serde_json::json!({
+                    "engine": engine, "status": "succeeded", "elapsed_ms": elapsed_ms
+                }));
+                report["route_attempts"] = serde_json::json!(attempts);
+                report["output"] = serde_json::json!(output);
+                return Ok(report.to_string());
+            }
+            Err(error) => {
+                let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
+                attempts.push(serde_json::json!({
+                    "engine": engine, "status": "failed", "elapsed_ms": elapsed_ms, "reason": reason
+                }));
+                errors.push(format!("{engine}: {reason}"));
+            }
+        }
+    }
+    if target == "xlsm" {
+        bail!("无法安全保留 VBA，已停止 XLSM 自动转换（{}）", errors.join("；"));
+    }
+    bail!("XLS 自动转换失败（{}）", errors.join("；"))
 }
 
 /// Convert one file on an existing runtime.
@@ -177,17 +306,88 @@ pub(crate) fn convert_one_with_runtime(
         "input file does not exist: {}",
         input.display()
     );
-    anyhow::ensure!(
-        !output.exists(),
-        "refusing to overwrite existing file: {}",
-        output.display()
-    );
-    let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
     let source_ext = input
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if matches!(engine, XLS_SIMPLE_FULL_ENGINE | XLS_INDEPENDENT_ENGINE) {
+        match fs::symlink_metadata(output) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("refusing to overwrite existing file: {}", output.display()),
+                )
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(error).with_context(|| format!("check output {}", output.display()));
+            }
+        }
+    } else {
+        anyhow::ensure!(
+            !output.exists(),
+            "refusing to overwrite existing file: {}",
+            output.display()
+        );
+    }
+    let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
+    if engine == XLS_INDEPENDENT_ENGINE {
+        return crate::independent_xls::convert(input, output, &source_ext, &target, runtime);
+    }
+    if engine == XLS_SIMPLE_FULL_ENGINE {
+        anyhow::ensure!(
+            source_ext == "xls" && matches!(target.as_str(), "xlsx" | "xlsm"),
+            "UNSUPPORTED: {XLS_SIMPLE_FULL_LABEL}仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
+        );
+        anyhow::ensure!(
+            output
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(&target)),
+            "输出文件扩展名必须与目标格式 .{target} 一致"
+        );
+        let mut notices = excel_xls_simple::convert_extended_file(input, output)?;
+        match crate::xls_simple_recalc::recalculate_external_formula_caches(output) {
+            Ok(report) if !report.recalculated.is_empty() || !report.skipped.is_empty() => {
+                let mut detail = format!(
+                    "{XLS_SIMPLE_FULL_LABEL}公式缓存重算：更新 {} 个，未重算 {} 个",
+                    report.recalculated.len(),
+                    report.skipped.len()
+                );
+                for item in report.skipped.iter().take(5) {
+                    detail.push_str("；");
+                    detail.push_str(item);
+                }
+                if report.skipped.len() > 5 {
+                    detail.push_str(&format!("；另有 {} 个未重算项", report.skipped.len() - 5));
+                }
+                notices.push(detail);
+            }
+            Ok(_) => {}
+            Err(error) => notices.push(format!(
+                "{XLS_SIMPLE_FULL_LABEL}公式缓存重算未完成，保留转换结果中的原缓存：{error:#}"
+            )),
+        }
+        return Ok(serde_json::json!({
+            "engine": XLS_SIMPLE_FULL_ENGINE,
+            "status": "converted",
+            "notices": notices,
+        })
+        .to_string());
+    }
+    if engine == "aspose" {
+        anyhow::ensure!(
+            source_ext == "xls" && matches!(target.as_str(), "xlsx" | "xlsm"),
+            "Aspose 仅支持 XLS→XLSX 或 XLSM 转换"
+        );
+        anyhow::ensure!(
+            std::env::var_os("PYTOOLS_CONVERT_ENGINES_DISABLED").is_none(),
+            "该功能需要外部引擎: Aspose .NET 不可用（当前环境禁用了转换引擎）"
+        );
+        return crate::aspose_conversion::convert(input, output, &target, runtime);
+    }
     anyhow::ensure!(
         is_same_category(&source_ext, &target),
         "cross-category conversion is not supported: .{source_ext} -> .{target}"
@@ -204,13 +404,13 @@ pub(crate) fn convert_one_with_runtime(
     anyhow::ensure!(
         matches!(
             engine,
-            "auto" | "lo" | "com" | "pywin32" | "native" | "aspose"
+            "auto" | "lo" | "com" | "pywin32" | "native"
         ),
-        "--engine must be auto, lo, com, pywin32, native or aspose"
+        "--engine must be auto, com, pywin32, native, aspose, {XLS_INDEPENDENT_ENGINE} or {XLS_SIMPLE_FULL_ENGINE}"
     );
     anyhow::ensure!(
         engine != "lo",
-        "LibreOffice 不用于格式转换；XLS→XLSX 请使用 4-4 的 Aspose .NET"
+        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的纯 Rust 转换"
     );
     anyhow::ensure!(
         !xlsx_save_as_normalization || engine != "native",
@@ -218,22 +418,12 @@ pub(crate) fn convert_one_with_runtime(
     );
     anyhow::ensure!(
         engine != "native"
-            || !matches!(source_ext.as_str(), "xls" | "xlsb" | "xlsm" | "xlsx" | "et" | "ett"),
+            || !matches!(
+                source_ext.as_str(),
+                "xls" | "xlsb" | "xlsm" | "xlsx" | "et" | "ett"
+            ),
         "Excel workbook format conversion requires pywin32 with Microsoft Excel or WPS COM; native value-only conversion is not allowed for workbook formats"
     );
-    if engine == "aspose"
-        || (cfg!(target_os = "linux") && engine == "auto" && source_ext == "xls" && target == "xlsx")
-    {
-        anyhow::ensure!(
-            source_ext == "xls" && target == "xlsx",
-            "Aspose 仅保留用于 XLS→XLSX 转换，其他格式请使用自动或原 Office 路径"
-        );
-        anyhow::ensure!(
-            std::env::var_os("PYTOOLS_CONVERT_ENGINES_DISABLED").is_none(),
-            "该功能需要外部引擎: Aspose .NET 不可用（当前环境禁用了转换引擎）"
-        );
-        return crate::aspose_conversion::convert(input, output, runtime);
-    }
     if is_wps_native_spreadsheet(&source_ext) {
         anyhow::ensure!(
             !is_ooxml_spreadsheet_package(input)?,
@@ -254,7 +444,7 @@ pub(crate) fn convert_one_with_runtime(
         );
         anyhow::ensure!(
             !cfg!(target_os = "linux"),
-            "文件后缀为 XLSX、内容为旧版 OLE；确认是 XLS 后将副本扩展名改为 .xls，再用 4-4 的 Aspose .NET 转换"
+            "文件后缀为 XLSX、内容为旧版 OLE；确认是 XLS 后将副本扩展名改为 .xls，再用 4-4 的纯 Rust 转换"
         );
     }
     if engine == "native" {
@@ -269,7 +459,7 @@ pub(crate) fn convert_one_with_runtime(
     }
     anyhow::ensure!(
         !(cfg!(target_os = "linux") && target == "xlsx"),
-        "Linux 4-4 的工作簿转换仅支持 XLS→XLSX（Aspose .NET）；当前格式 .{source_ext} 请在 Windows 用 Excel/WPS 另存"
+        "Linux 4-4 的自动转换支持 BIFF8 XLS；当前格式 .{source_ext} 请在 Windows 用 Excel/WPS 另存"
     );
     let (staged_input, _staging_guard) = if renamed_legacy_xls {
         stage_input_with_extension(input, output, "xls")?
@@ -306,7 +496,9 @@ fn is_wps_native_spreadsheet(source_ext: &str) -> bool {
 /// explicit native-format evidence for the exact source extension.
 fn ensure_wps_source_format_verified(detail: &str, source_ext: &str) -> Result<()> {
     let Ok(report) = serde_json::from_str::<serde_json::Value>(detail) else {
-        bail!("unsupported format: conversion engine did not provide WPS-native source-format evidence");
+        bail!(
+            "unsupported format: conversion engine did not provide WPS-native source-format evidence"
+        );
     };
     let validation = report.get("validation");
     let reported_format = validation
@@ -338,8 +530,7 @@ fn ensure_wps_source_format_verified(detail: &str, source_ext: &str) -> Result<(
                 .and_then(|value| value.get("source_extension"))
                 .and_then(serde_json::Value::as_str)
                 == Some(source_ext)
-            && (native_format
-                || (biff_format && matches!(content_kind, Some("biff"))))
+            && (native_format || (biff_format && matches!(content_kind, Some("biff"))))
             && (native_format
                 || validation
                     .and_then(|value| value.get("source_format_verified"))
@@ -551,13 +742,30 @@ where
 {
     let run_started = Instant::now();
     let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
+    let extended_probe = engine == XLS_SIMPLE_FULL_ENGINE;
+    let independent = engine == XLS_INDEPENDENT_ENGINE;
+    let excel_auto = matches!(category, ConversionCategory::Excel) && engine == "auto";
     anyhow::ensure!(
-        matches!(target.as_str(), "xlsx" | "docx"),
-        "conversion target must be xlsx or docx"
+        matches!(target.as_str(), "xlsx" | "docx")
+            || ((extended_probe || independent || excel_auto || engine == "aspose")
+                && matches!(target.as_str(), "auto" | "xlsm")),
+        "conversion target must be xlsx or docx; BIFF8 output detection accepts auto or xlsm"
     );
     anyhow::ensure!(
         engine != "lo",
-        "LibreOffice 不用于格式转换；XLS→XLSX 请使用 4-4 的 Aspose .NET"
+        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的纯 Rust 转换"
+    );
+    anyhow::ensure!(
+        !extended_probe
+            || (matches!(category, ConversionCategory::Excel)
+                && matches!(target.as_str(), "auto" | "xlsx" | "xlsm")),
+        "UNSUPPORTED: {XLS_SIMPLE_FULL_LABEL}仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
+    );
+    anyhow::ensure!(
+        !independent
+            || (matches!(category, ConversionCategory::Excel)
+                && matches!(target.as_str(), "auto" | "xlsx" | "xlsm")),
+        "UNSUPPORTED: {XLS_INDEPENDENT_LABEL}仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
     );
     if let Some(output_dir) = output_dir {
         fs::create_dir_all(output_dir)?;
@@ -593,41 +801,17 @@ where
         None,
         format!("已发现 {} 个待处理文件。", inputs.len()),
     );
-    let mut runtime = crate::conversion_engine::ConversionRuntime::default();
-    for (index, input) in inputs.iter().enumerate() {
+    let batch = ConversionBatch {
+        inputs: &inputs,
+        output_dir,
+        target: &target,
+        engine,
+        category,
+    };
+    let mut items = vec![None; inputs.len()];
+    batch.execute(|index, outcome| {
         let input_index = index + 1;
-        let item_started = Instant::now();
-        let initial_components = vec!["Rust".to_owned(), "pytools-core::conversion".to_owned()];
-        emit_conversion_event(
-            &mut on_event,
-            &mut sequence,
-            run_started,
-            feature_id,
-            function,
-            "convert_file",
-            "started",
-            index,
-            inputs.len(),
-            &run,
-            Some(input_index),
-            None,
-            initial_components.clone(),
-            None,
-            None,
-            format!(
-                "正在检查第 {input_index}/{} 个待转换文件{}。",
-                inputs.len(),
-                conversion_file_suffix(input)
-            ),
-        );
-        if !input.is_file() {
-            run.failed += 1;
-            run.items.push(ConversionItem {
-                input: input.clone(),
-                output: None,
-                status: "failed".into(),
-                detail: "input file does not exist".into(),
-            });
+        let Some(outcome) = outcome else {
             emit_conversion_event(
                 &mut on_event,
                 &mut sequence,
@@ -635,176 +819,32 @@ where
                 feature_id,
                 function,
                 "convert_file",
-                "failed",
-                input_index,
+                "started",
+                run.converted + run.failed,
                 inputs.len(),
                 &run,
                 Some(input_index),
-                Some(item_started.elapsed().as_millis()),
-                initial_components,
                 None,
-                Some("input_not_found".to_owned()),
+                vec!["Rust".to_owned(), "pytools-core::conversion".to_owned()],
+                None,
+                None,
                 format!(
-                    "第 {input_index}/{} 个文件{}失败：输入文件不存在。",
+                    "正在检查第 {}/{} 个待转换文件{}。",
+                    input_index,
                     inputs.len(),
-                    conversion_file_suffix(input)
+                    conversion_file_suffix(&inputs[index])
                 ),
             );
-            continue;
-        }
-        let ext = input
-            .extension()
-            .and_then(|x| x.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let category_ok = match category {
-            ConversionCategory::Excel => matches!(
-                ext.as_str(),
-                "csv" | "et" | "ett" | "xls" | "xlsx" | "xlsm" | "xlsb"
-            ),
-            ConversionCategory::Word => matches!(ext.as_str(), "doc" | "docx" | "wps" | "wpt"),
+            return;
         };
-        if !category_ok {
+        let status = if outcome.item.status == "failed" {
             run.failed += 1;
-            run.items.push(ConversionItem {
-                input: input.clone(),
-                output: None,
-                status: "failed".into(),
-                detail: format!("unsupported same-category conversion source: .{ext}"),
-            });
-            emit_conversion_event(
-                &mut on_event,
-                &mut sequence,
-                run_started,
-                feature_id,
-                function,
-                "convert_file",
-                "failed",
-                input_index,
-                inputs.len(),
-                &run,
-                Some(input_index),
-                Some(item_started.elapsed().as_millis()),
-                initial_components,
-                None,
-                Some("unsupported_format".to_owned()),
-                format!(
-                    "第 {input_index}/{} 个文件失败：不支持的文件格式。",
-                    inputs.len()
-                ),
-            );
-            continue;
-        }
-        let stem = input
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "converted".into());
-        let file_output_dir = if let Some(output_dir) = output_dir {
-            output_dir.to_path_buf()
+            "failed"
         } else {
-            let parent = input
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            parent.join(&target)
+            run.converted += 1;
+            "completed"
         };
-        fs::create_dir_all(&file_output_dir)?;
-        let mut output = file_output_dir.join(format!("{stem}.{target}"));
-        let mut i = 1;
-        while output.exists() {
-            output = file_output_dir.join(format!("{stem}_{i}.{target}"));
-            i += 1;
-        }
-        let components = conversion_components(&ext, &target, engine);
-        let same_format_copy =
-            ext == target && !(ext == "xlsx" && target == "xlsx") && engine != "aspose";
-        let xlsx_save_as_normalization = ext == "xlsx" && target == "xlsx";
-        let result = if same_format_copy {
-            fs::copy(input, &output)
-                .map(|_| "same-format copy; source bytes retained".to_owned())
-                .map_err(anyhow::Error::from)
-        } else {
-            convert_one_with_runtime(input, &output, &target, engine, &mut runtime)
-        };
-        let (actual_engine, error_type, user_message, event_status) = match result {
-            Ok(detail) => {
-                run.converted += 1;
-                let actual_engine = if same_format_copy {
-                    Some("Rust std::fs::copy".to_owned())
-                } else if engine == "native" {
-                    Some(if ext == "csv" {
-                        "csv + rust_xlsxwriter".to_owned()
-                    } else {
-                        "calamine + rust_xlsxwriter".to_owned()
-                    })
-                } else {
-                    fidelity_engine(&detail)
-                };
-                run.items.push(ConversionItem {
-                    input: input.clone(),
-                    output: Some(output),
-                    status: if same_format_copy {
-                        "copied".into()
-                    } else {
-                        "converted".into()
-                    },
-                    detail,
-                });
-                (
-                    actual_engine,
-                    None,
-                    if same_format_copy {
-                        format!(
-                            "第 {input_index}/{} 个文件{}格式相同，已复制到目标目录。",
-                            inputs.len(),
-                            conversion_file_suffix(input)
-                        )
-                    } else if xlsx_save_as_normalization {
-                        format!(
-                            "第 {input_index}/{} 个文件{}已通过 Office/WPS 另存为 .xlsx，以校正实际文件格式。",
-                            inputs.len(),
-                            conversion_file_suffix(input)
-                        )
-                    } else {
-                        format!(
-                            "第 {input_index}/{} 个文件{}已转换为 .{target}。",
-                            inputs.len(),
-                            conversion_file_suffix(input)
-                        )
-                    },
-                    "completed",
-                )
-            }
-            Err(error) => {
-                run.failed += 1;
-                let detail = format!("{error:#}");
-                let error_type = conversion_error_type(&detail);
-                let message = match error_type {
-                    "external_engine_required" => "需要外部引擎",
-                    "unsupported_format" => "不支持的文件格式",
-                    "output_exists" => "输出文件已存在",
-                    _ => "转换失败",
-                };
-                let failure_message = format!(
-                    "第 {input_index}/{} 个文件{}失败：{}；原因：{detail}",
-                    inputs.len(),
-                    conversion_file_suffix(input),
-                    message
-                );
-                run.items.push(ConversionItem {
-                    input: input.clone(),
-                    output: None,
-                    status: "failed".into(),
-                    detail,
-                });
-                (
-                    native_engine_for_attempt(&ext, &target, engine),
-                    Some(error_type.to_owned()),
-                    failure_message,
-                    "failed",
-                )
-            }
-        };
+        items[index] = Some(outcome.item);
         emit_conversion_event(
             &mut on_event,
             &mut sequence,
@@ -812,18 +852,22 @@ where
             feature_id,
             function,
             "convert_file",
-            event_status,
-            input_index,
+            status,
+            run.converted + run.failed,
             inputs.len(),
             &run,
             Some(input_index),
-            Some(item_started.elapsed().as_millis()),
-            components,
-            actual_engine,
-            error_type,
-            user_message,
+            Some(outcome.elapsed_ms),
+            outcome.components,
+            outcome.actual_engine,
+            outcome.error_type.map(str::to_owned),
+            outcome.message,
         );
-    }
+    })?;
+    run.items = items
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .context("转换结果缺少文件状态")?;
     emit_conversion_event(
         &mut on_event,
         &mut sequence,
@@ -851,6 +895,344 @@ where
         format!("转换结束：成功 {}，失败 {}。", run.converted, run.failed),
     );
     Ok(run)
+}
+
+struct ConversionBatch<'a> {
+    inputs: &'a [PathBuf],
+    output_dir: Option<&'a Path>,
+    target: &'a str,
+    engine: &'a str,
+    category: ConversionCategory,
+}
+
+struct FileOutcome {
+    item: ConversionItem,
+    components: Vec<String>,
+    actual_engine: Option<String>,
+    error_type: Option<&'static str>,
+    message: String,
+    elapsed_ms: u128,
+}
+
+impl ConversionBatch<'_> {
+    fn execute(&self, mut report: impl FnMut(usize, Option<FileOutcome>)) -> Result<()> {
+        let mut runtime = crate::conversion_engine::ConversionRuntime::default();
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.engine == XLS_INDEPENDENT_ENGINE && self.inputs.len() > 1 {
+            let converter = runtime.independent_xls.clone();
+            return execute_independent_batch(
+                self.inputs,
+                |index| {
+                    let mut runtime = crate::conversion_engine::ConversionRuntime::default();
+                    runtime.independent_xls = converter.clone();
+                    self.convert_item(index, &mut runtime)
+                },
+                report,
+            );
+        }
+        for index in 0..self.inputs.len() {
+            report(index, None);
+            report(index, Some(self.convert_item(index, &mut runtime)?));
+        }
+        Ok(())
+    }
+
+    fn convert_item(
+        &self,
+        index: usize,
+        runtime: &mut crate::conversion_engine::ConversionRuntime,
+    ) -> Result<FileOutcome> {
+        let item_started = Instant::now();
+        let input = &self.inputs[index];
+        let input_index = index + 1;
+        let total = self.inputs.len();
+        let output_dir = self.output_dir;
+        let target = self.target;
+        let engine = self.engine;
+        let category = self.category;
+        let extended_probe = engine == XLS_SIMPLE_FULL_ENGINE;
+        let independent = engine == XLS_INDEPENDENT_ENGINE;
+        let excel_auto = matches!(category, ConversionCategory::Excel) && engine == "auto";
+        let fail_before_conversion = |detail, error_type, reason: &str| FileOutcome {
+            item: ConversionItem {
+                input: input.clone(),
+                output: None,
+                status: "failed".into(),
+                detail,
+                notices: Vec::new(),
+            },
+            components: vec!["Rust".to_owned(), "pytools-core::conversion".to_owned()],
+            actual_engine: None,
+            error_type: Some(error_type),
+            message: format!(
+                "第 {input_index}/{total} 个文件{}失败：{reason}",
+                conversion_file_suffix(input),
+            ),
+            elapsed_ms: item_started.elapsed().as_millis(),
+        };
+        if !input.is_file() {
+            return Ok(fail_before_conversion(
+                "input file does not exist".into(),
+                "input_not_found",
+                "输入文件不存在。",
+            ));
+        }
+        let ext = input
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let category_ok = match category {
+            ConversionCategory::Excel
+                if independent
+                    || extended_probe
+                    || engine == "aspose"
+                    || (excel_auto && (cfg!(target_os = "linux") || target == "xlsm")) =>
+            {
+                ext == "xls"
+            }
+            ConversionCategory::Excel => matches!(
+                ext.as_str(),
+                "csv" | "et" | "ett" | "xls" | "xlsx" | "xlsm" | "xlsb"
+            ),
+            ConversionCategory::Word => matches!(ext.as_str(), "doc" | "docx" | "wps" | "wpt"),
+        };
+        if !category_ok {
+            return Ok(fail_before_conversion(
+                format!("unsupported same-category conversion source: .{ext}"),
+                "unsupported_format",
+                "不支持的文件格式。",
+            ));
+        }
+        let auto_xls = excel_auto && ext == "xls";
+        let safe_name = extended_probe || auto_xls;
+        let file_target = if (safe_name || independent || engine == "aspose") && target == "auto" {
+            excel_xls_simple::extended_output_extension(input)
+        } else if target == "auto" {
+            Ok("xlsx")
+        } else {
+            Ok(target)
+        };
+        // A failed format probe is reported through the per-file failure path.
+        let target = file_target.as_ref().copied().unwrap_or("xlsx");
+        let stem = conversion_stem(input);
+        let file_output_dir = if let Some(output_dir) = output_dir {
+            output_dir.to_path_buf()
+        } else {
+            let parent = input
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            parent.join(target)
+        };
+        if !safe_name && !independent {
+            fs::create_dir_all(&file_output_dir)?;
+        }
+        let output_ready = file_target.and_then(|_| {
+            if safe_name || independent {
+                fs::create_dir_all(&file_output_dir)
+                    .with_context(|| format!("无法创建输出目录：{}", file_output_dir.display()))?;
+            }
+            Ok(())
+        });
+        let mut output = file_output_dir.join(format!("{stem}.{target}"));
+        let mut i = 1;
+        while !safe_name && !independent && output.exists() {
+            output = file_output_dir.join(format!("{stem}_{i}.{target}"));
+            i += 1;
+        }
+        let components = conversion_components(&ext, target, engine);
+        let same_format_copy =
+            ext == target && !(ext == "xlsx" && target == "xlsx") && engine != "aspose";
+        let xlsx_save_as_normalization = ext == "xlsx" && target == "xlsx";
+        let result = if let Err(error) = output_ready {
+            Err(error)
+        } else if safe_name {
+            convert_probe_with_available_name(&file_output_dir, &stem, target, |candidate| {
+                if auto_xls {
+                    convert_xls_automatically(input, candidate, target, runtime)
+                } else {
+                    convert_one_with_runtime(input, candidate, target, engine, runtime)
+                }
+            })
+            .map(|(candidate, detail)| {
+                output = candidate;
+                detail
+            })
+        } else if same_format_copy {
+            fs::copy(input, &output)
+                .map(|_| "same-format copy; source bytes retained".to_owned())
+                .map_err(anyhow::Error::from)
+        } else {
+            convert_one_with_runtime(input, &output, target, engine, runtime)
+        };
+        let (item, actual_engine, error_type, message) = match result {
+            Ok(detail) => {
+                let actual_engine = if same_format_copy {
+                    Some("Rust std::fs::copy".to_owned())
+                } else if engine == "native" {
+                    Some(if ext == "csv" {
+                        "csv + rust_xlsxwriter".to_owned()
+                    } else {
+                        "calamine + rust_xlsxwriter".to_owned()
+                    })
+                } else {
+                    fidelity_engine(&detail)
+                };
+                let notices = if safe_name || independent || engine == "aspose" {
+                    serde_json::from_str::<serde_json::Value>(&detail)
+                        .ok()
+                        .and_then(|value| serde_json::from_value(value["notices"].clone()).ok())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let item = ConversionItem {
+                    input: input.clone(),
+                    output: Some(output),
+                    status: if same_format_copy {
+                        "copied".into()
+                    } else {
+                        "converted".into()
+                    },
+                    detail,
+                    notices,
+                };
+                let action = if same_format_copy {
+                    "格式相同，已复制到目标目录。".to_owned()
+                } else if xlsx_save_as_normalization {
+                    "已通过 Office/WPS 另存为 .xlsx，以校正实际文件格式。".to_owned()
+                } else {
+                    format!("已转换为 .{target}。")
+                };
+                let message = format!(
+                    "第 {input_index}/{total} 个文件{}{action}",
+                    conversion_file_suffix(input),
+                );
+                (item, actual_engine, None, message)
+            }
+            Err(error) => {
+                let detail = format!("{error:#}");
+                let error_type = conversion_error_type(&detail);
+                let reason = match error_type {
+                    "corrupt_xls" => "XLS 文件损坏",
+                    "external_engine_required" => "需要外部引擎",
+                    "unsupported_format" => "不支持的文件格式",
+                    "output_exists" => "输出文件已存在",
+                    "output_directory" => "输出目录不可用",
+                    _ => "转换失败",
+                };
+                let display_detail = detail.replace(
+                    input.to_string_lossy().as_ref(),
+                    &crate::run_logging::portable_file_name(input),
+                );
+                let message = format!(
+                    "第 {input_index}/{total} 个文件{}失败：{reason}；原因：{display_detail}",
+                    conversion_file_suffix(input),
+                );
+                let item = ConversionItem {
+                    input: input.clone(),
+                    output: None,
+                    status: "failed".into(),
+                    detail,
+                    notices: Vec::new(),
+                };
+                (item, native_engine_for_attempt(&ext, target, engine), Some(error_type), message)
+            }
+        };
+        Ok(FileOutcome {
+            item,
+            components,
+            actual_engine,
+            error_type,
+            message,
+            elapsed_ms: item_started.elapsed().as_millis(),
+        })
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn execute_independent_batch<T: Send>(
+    inputs: &[PathBuf],
+    convert: impl Fn(usize) -> Result<T> + Sync,
+    mut report: impl FnMut(usize, Option<T>),
+) -> Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc::channel;
+    #[cfg(windows)]
+    use windows_sys::Win32::Globalization::{
+        CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
+    };
+
+    let names: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            let stem = conversion_stem(input);
+            #[cfg(windows)]
+            let name = stem.encode_utf16().chain([0]).collect::<Vec<_>>();
+            #[cfg(target_os = "linux")]
+            let name = stem.to_uppercase();
+            (name, stem.contains('~'))
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let (finished, results) = channel();
+        let convert = &convert;
+        let mut active = Vec::<usize>::with_capacity(2);
+        let mut next = 0;
+        while next < names.len() || !active.is_empty() {
+            // Wait if the next destination conflicts with an active job or
+            // either filename could be a Windows short alias.
+            while active.len() < 2 {
+                let Some((name, possible_alias)) = names.get(next) else {
+                    break;
+                };
+                if active.iter().any(|&index| {
+                    let (running, running_alias) = &names[index];
+                    if *possible_alias || *running_alias {
+                        return true;
+                    }
+                    #[cfg(windows)]
+                    {
+                        // Both arrays are null-terminated and live for the call.
+                        let order = unsafe {
+                            CompareStringOrdinal(name.as_ptr(), -1, running.as_ptr(), -1, 1)
+                        };
+                        !matches!(order, CSTR_LESS_THAN | CSTR_GREATER_THAN)
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        name == running
+                    }
+                }) {
+                    break;
+                }
+                let index = next;
+                let finished = finished.clone();
+                report(index, None);
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let outcome = catch_unwind(AssertUnwindSafe(|| convert(index)))
+                            .unwrap_or_else(|_| Err(anyhow!("ASPOSE RUST 转换线程异常退出")));
+                        let _ = finished.send((index, outcome));
+                    })
+                    .context("启动 ASPOSE RUST 转换线程失败")?;
+                active.push(index);
+                next += 1;
+            }
+            let (index, outcome) = results.recv().context("读取 ASPOSE RUST 转换结果失败")?;
+            active.retain(|&running| running != index);
+            report(index, Some(outcome?));
+        }
+        Ok(())
+    })
+}
+
+fn conversion_stem(input: &Path) -> String {
+    input
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "converted".into())
 }
 
 /// File-name tail for a user-facing progress line.
@@ -907,6 +1289,16 @@ fn emit_conversion_event<F>(
 }
 
 fn conversion_components(ext: &str, target: &str, engine: &str) -> Vec<String> {
+    if engine == XLS_INDEPENDENT_ENGINE {
+        return ["Rust", "xlsx-research convert-xls", "excel-reader/calamine"]
+            .map(str::to_owned)
+            .to_vec();
+    }
+    if engine == XLS_SIMPLE_FULL_ENGINE {
+        return ["Rust", "excel-xls-simple", "calamine", "rust_xlsxwriter"]
+            .map(str::to_owned)
+            .to_vec();
+    }
     if ext == target && !(ext == "xlsx" && target == "xlsx") && engine != "aspose" {
         return vec!["Rust".to_owned(), "std::fs::copy".to_owned()];
     }
@@ -937,6 +1329,8 @@ fn fidelity_engine(detail: &str) -> Option<String> {
     let report = serde_json::from_str::<serde_json::Value>(detail).ok()?;
     let engine = report.get("engine")?.as_str()?;
     Some(match engine {
+        XLS_INDEPENDENT_ENGINE => XLS_INDEPENDENT_LABEL.to_owned(),
+        XLS_SIMPLE_FULL_ENGINE => XLS_SIMPLE_FULL_LABEL.to_owned(),
         "lo" => "LibreOffice".to_owned(),
         "pywin32"
             if report.get("com_bridge").and_then(serde_json::Value::as_str) == Some("pywin32") =>
@@ -980,6 +1374,12 @@ fn fidelity_engine(detail: &str) -> Option<String> {
 }
 
 fn native_engine_for_attempt(ext: &str, target: &str, engine: &str) -> Option<String> {
+    if engine == XLS_INDEPENDENT_ENGINE {
+        return Some(XLS_INDEPENDENT_LABEL.to_owned());
+    }
+    if engine == XLS_SIMPLE_FULL_ENGINE {
+        return Some(XLS_SIMPLE_FULL_LABEL.to_owned());
+    }
     if engine != "native" || target != "xlsx" {
         return None;
     }
@@ -990,11 +1390,46 @@ fn native_engine_for_attempt(ext: &str, target: &str, engine: &str) -> Option<St
     }
 }
 
+fn convert_probe_with_available_name(
+    directory: &Path,
+    stem: &str,
+    extension: &str,
+    mut convert: impl FnMut(&Path) -> Result<String>,
+) -> Result<(PathBuf, String)> {
+    for suffix in 0..=u64::MAX {
+        let name = if suffix == 0 {
+            format!("{stem}.{extension}")
+        } else {
+            format!("{stem}_{suffix}.{extension}")
+        };
+        let candidate = directory.join(name);
+        match convert(&candidate) {
+            Ok(detail) => return Ok((candidate, detail)),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|cause| cause.kind() == io::ErrorKind::AlreadyExists) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    bail!("找不到可用的转换副本文件名")
+}
+
 fn conversion_error_type(detail: &str) -> &'static str {
-    if detail.contains("该功能需要外部引擎") || detail.contains("external fidelity engine")
+    if detail.starts_with("无法创建输出目录：") {
+        "output_directory"
+    } else if detail.starts_with("XLS 文件损坏：") {
+        "corrupt_xls"
+    } else if detail.contains("该功能需要外部引擎") || detail.contains("external fidelity engine")
     {
         "external_engine_required"
-    } else if detail.contains("unsupported") || detail.contains("only .xlsx and .docx") {
+    } else if detail.contains("unsupported")
+        || detail.contains("UNSUPPORTED:")
+        || detail.contains("only .xlsx and .docx")
+    {
         "unsupported_format"
     } else if detail.contains("refusing to overwrite") {
         "output_exists"
@@ -1634,10 +2069,112 @@ mod tests {
         is_ole_compound_file, native_values_equal, stage_input_with_extension, stage_sidecar_input,
         validate_native_source_values,
     };
-    use excel_reader::{read_workbook, SheetDump, WorkbookDump};
+    use anyhow::Context;
+    use excel_reader::{SheetDump, WorkbookDump, read_workbook};
     use excel_writer::Workbook;
     use serde_json::json;
     use std::{collections::BTreeMap, fs, path::PathBuf, time::SystemTime};
+
+    #[cfg(windows)]
+    #[test]
+    fn independent_batch_refills_free_slot_and_waits_for_same_name_or_alias() -> anyhow::Result<()> {
+        use std::sync::{Mutex, mpsc::channel};
+        use std::time::Duration;
+
+        let inputs = [
+            "first/Report.xls",
+            "quick.xls",
+            "other.xls",
+            "last/report.xls",
+            "REPORT~1.xls",
+        ]
+        .map(PathBuf::from);
+        let (release_first, wait_for_third) = channel();
+        let (release_third, wait_for_fourth) = channel();
+        let wait_for_third = Mutex::new(wait_for_third);
+        let wait_for_fourth = Mutex::new(wait_for_fourth);
+        let mut events = Vec::new();
+        super::execute_independent_batch(
+            &inputs,
+            |index| {
+                let timeout = Duration::from_secs(5);
+                match index {
+                    0 => wait_for_third.lock().unwrap().recv_timeout(timeout)?,
+                    2 => wait_for_fourth.lock().unwrap().recv_timeout(timeout)?,
+                    _ => {}
+                }
+                Ok(())
+            },
+            |index, outcome| {
+                let event = (index, outcome.is_some());
+                events.push(event);
+                match event {
+                    (2, false) => release_first.send(()).unwrap(),
+                    (3, true) => release_third.send(()).unwrap(),
+                    _ => {}
+                }
+            },
+        )?;
+        assert_eq!(
+            events,
+            [
+                (0, false),
+                (1, false),
+                (1, true),
+                (2, false),
+                (0, true),
+                (3, false),
+                (3, true),
+                (2, true),
+                (4, false),
+                (4, true)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_probe_retries_occupied_batch_names_only() -> anyhow::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use std::path::Path;
+
+        let folder = Path::new("copies");
+        let mut tried = Vec::new();
+        let (output, detail) =
+            super::convert_probe_with_available_name(folder, "报表", "xlsm", |candidate| {
+                tried.push(candidate.to_owned());
+                if tried.len() <= 2 {
+                    return Err(anyhow::Error::new(Error::new(
+                        ErrorKind::AlreadyExists,
+                        "another output is present",
+                    ))
+                    .context("publish conversion output"));
+                }
+                Ok("converted".to_owned())
+            })?;
+        assert_eq!(
+            tried,
+            [
+                folder.join("报表.xlsm"),
+                folder.join("报表_1.xlsm"),
+                folder.join("报表_2.xlsm")
+            ]
+        );
+        assert_eq!(output, folder.join("报表_2.xlsm"));
+        assert_eq!(detail, "converted");
+        let mut attempts = 0;
+        let error = super::convert_probe_with_available_name(folder, "报表", "xlsx", |_| {
+            attempts += 1;
+            Err(Error::new(ErrorKind::PermissionDenied, "unwritable output").into())
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.downcast_ref::<Error>().map(Error::kind),
+            Some(ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
 
     struct TempDir(PathBuf);
 
@@ -1663,6 +2200,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual E02 route verification: set RUSTTOOLS_XLS_E02_BIFF8_SOURCE to the isolated synthetic .xls fixture"]
+    fn full_probe_refreshes_external_formula_caches_after_conversion() -> anyhow::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        use zip::ZipArchive;
+
+        let source_fixture = std::env::var_os("RUSTTOOLS_XLS_E02_BIFF8_SOURCE")
+            .context("set RUSTTOOLS_XLS_E02_BIFF8_SOURCE to the synthetic BIFF8 fixture")?;
+        let root = TempDir::new("e02-external-cache-route");
+        let input = root.0.join("external.xls");
+        let output = root.0.join("external.xlsx");
+        fs::copy(source_fixture, &input)?;
+        let source_before = fs::read(&input)?;
+        let detail = convert_one(&input, &output, "xlsx", super::XLS_SIMPLE_FULL_ENGINE)?;
+        assert_eq!(fs::read(&input)?, source_before, "source .xls changed");
+
+        let report: serde_json::Value = serde_json::from_str(&detail)?;
+        assert_eq!(report["status"], "converted");
+        assert!(
+            report["notices"].as_array().is_some_and(|notices| {
+                notices.iter().any(|notice| {
+                    notice
+                        .as_str()
+                        .is_some_and(|notice| notice.contains("公式缓存重算：更新 2 个"))
+                })
+            }),
+            "{report}"
+        );
+
+        let mut archive = ZipArchive::new(fs::File::open(&output)?)?;
+        let mut sheet = String::new();
+        archive
+            .by_name("xl/worksheets/sheet1.xml")?
+            .read_to_string(&mut sheet)?;
+        let document = roxmltree::Document::parse(&sheet)?;
+        for (address, formula, cache) in [
+            ("A1", "'[1]O''Brien data'!$A$1+2", "101.5"),
+            ("A2", "SUM(@'[1]O''Brien data'!$A$1:B1)", "99.5"),
+        ] {
+            let cell = document
+                .descendants()
+                .filter(|node| {
+                    node.has_tag_name((
+                        "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                        "c",
+                    ))
+                })
+                .find(|node| node.attribute("r") == Some(address))
+                .context("formula cell missing after full probe conversion")?;
+            assert_eq!(
+                cell.children()
+                    .find(|node| {
+                        node.has_tag_name((
+                            "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                            "f",
+                        ))
+                    })
+                    .and_then(|node| node.text()),
+                Some(formula)
+            );
+            assert_eq!(
+                cell.children()
+                    .find(|node| {
+                        node.has_tag_name((
+                            "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+                            "v",
+                        ))
+                    })
+                    .and_then(|node| node.text()),
+                Some(cache)
+            );
+        }
+        let source_hash = format!("{:x}", Sha256::digest(&source_before));
+        assert_eq!(
+            source_hash,
+            "de7619125975c08b2a0c745fdbfa934ef21e43bfe68fc5c670777203eb3235b9"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_engine_selection_is_rejected_before_touching_files() {
         let root = TempDir::new("bad-engine");
         let error = invoke_engine(
@@ -1672,9 +2290,11 @@ mod tests {
             "bogus",
         )
         .expect_err("unknown engine must be rejected");
-        assert!(error
-            .to_string()
-            .contains("engine must be auto, lo, com or pywin32"));
+        assert!(
+            error
+                .to_string()
+                .contains("engine must be auto, lo, com or pywin32")
+        );
     }
 
     #[test]
@@ -1940,9 +2560,11 @@ mod tests {
         let error = convert_one(&input, &output, "xlsx", "native")
             .expect_err("native value-only reader must reject ET");
         assert!(error.to_string().contains("requires pywin32"));
-        assert!(error
-            .to_string()
-            .contains("native value-only conversion is not allowed"));
+        assert!(
+            error
+                .to_string()
+                .contains("native value-only conversion is not allowed")
+        );
         assert!(!output.exists());
     }
 

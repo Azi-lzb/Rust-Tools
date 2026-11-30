@@ -1,5 +1,5 @@
-//! Explicit external conversion route; never selected automatically.
-use anyhow::{ensure, Context, Result};
+//! Aspose.Cells candidate conversion shared by explicit and automatic routes.
+use anyhow::{Context, Result, ensure};
 use excel_aspose::{AsposeWorkerBackend, WorkbookConverterEngine, WorkbookRequest, WorkerConfig};
 use std::{
     fs,
@@ -35,18 +35,32 @@ impl AsposeConversionSession {
             diagnostics,
         })
     }
-    fn convert(&mut self, input: &Path, output: &Path) -> Result<String> {
+    fn convert(&mut self, input: &Path, output: &Path, target: &str) -> Result<String> {
         let started = Instant::now();
         let input = fs::canonicalize(input)?;
         ensure!(
             input
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("xls")),
-            "Aspose 转换仅启用 XLS→XLSX"
+            "Aspose 转换仅支持 XLS 来源"
         );
+        ensure!(
+            matches!(target, "xlsx" | "xlsm")
+                && output
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(target)),
+            "Aspose 转换的输出必须是与目标格式一致的 XLSX 或 XLSM"
+        );
+        let has_vba = target == "xlsm";
+        if has_vba {
+            ensure!(
+                excel_xls_simple::extended_output_extension(&input)? == "xlsm",
+                "源 XLS 不含可保留的 VBA，请输出 XLSX"
+            );
+        }
         ensure!(!output.exists(), "拒绝覆盖转换目标");
         let hash = crate::file_commit::sha256_file(&input)?;
-        let source = excel_reader::read_workbook(&input)?;
+        let mut source = excel_reader::read_workbook(&input)?;
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -56,15 +70,8 @@ impl AsposeConversionSession {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let scratch = parent.join(format!(".aspose-convert-{}-{stamp}", std::process::id()));
         fs::create_dir(&scratch)?;
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(self.0.join("candidate.xlsx"));
-                let _ = fs::remove_dir(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(scratch.clone());
-        let candidate = scratch.join("candidate.xlsx");
+        let _cleanup = crate::conversion_engine::TempDirGuard(scratch.clone());
+        let candidate = scratch.join(format!("candidate.{target}"));
         let result = self
             .engine
             .convert(&WorkbookRequest {
@@ -72,14 +79,16 @@ impl AsposeConversionSession {
                 input: input.clone(),
                 candidate: candidate.clone(),
             })
-            .context("Aspose 转换失败，未回退其他引擎")?;
+            .context("Aspose 转换失败")?;
         let validation_started = Instant::now();
         // Archive Worker output unchanged. Rust verifies, never deletes sheets.
         let convert_inputs = vec![crate::aspose_post::trace_input_workbook(&input)];
         let convert_archive =
             crate::aspose_post::archive_raw_candidate(&candidate, &self.diagnostics)?;
-        let convert_post =
-            crate::aspose_post::verify_sanitized_business_sheets(&candidate, &result.output_sheets)?;
+        let convert_post = crate::aspose_post::verify_sanitized_business_sheets(
+            &candidate,
+            &result.output_sheets,
+        )?;
         if let Err(error) = crate::aspose_post::write_trace_record(
             &convert_archive,
             &self.run_id,
@@ -91,11 +100,48 @@ impl AsposeConversionSession {
         ) {
             eprintln!("Aspose 原始输出追溯记录写入失败：{error:#}");
         }
+        let (candidate, notices) = if has_vba {
+            let restored = scratch.join("verified.xlsm");
+            let legacy = excel_xls_simple::restore_saved_vba_project(&input, &candidate, &restored)
+                .context("Aspose XLSM 的 VBA 项目验证失败")?;
+            ensure!(
+                source
+                    .sheets
+                    .iter()
+                    .map(|sheet| &sheet.name)
+                    .eq(legacy.sheets.iter().map(|sheet| &sheet.name)),
+                "源 XLS 的工作表顺序校验不一致"
+            );
+            for (sheet, legacy_sheet) in source.sheets.iter_mut().zip(legacy.sheets) {
+                // Use the complete BIFF inventory, keeping the original reader's
+                // spelling when it already returned the formula.
+                sheet.formulas = legacy_sheet
+                    .formulas
+                    .into_iter()
+                    .map(|(address, decoded)| {
+                        let formula = sheet.formulas.get(&address).unwrap_or(&decoded);
+                        let formula = legacy_formula_spacing(formula);
+                        (address, formula)
+                    })
+                    .collect();
+                sheet.comments = legacy_sheet.comments;
+            }
+            (restored, legacy.notices)
+        } else {
+            (candidate, Vec::new())
+        };
         let _review_origin = crate::review_output::ReviewOriginScope::enter_if_unset(&input, &hash);
         let _review_destination =
             crate::review_output::ReviewDestinationScope::enter_if_unset(output);
         (|| -> Result<()> {
-            let saved = excel_reader::read_workbook(&candidate)?;
+            let mut saved = excel_reader::read_workbook(&candidate)?;
+            if has_vba {
+                for sheet in &mut saved.sheets {
+                    for formula in sheet.formulas.values_mut() {
+                        *formula = legacy_formula_spacing(formula);
+                    }
+                }
+            }
             let array_results = if input
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
@@ -147,8 +193,7 @@ impl AsposeConversionSession {
                     .collect(),
                     drop_allowed: Default::default(),
                 };
-                excel_editor::OpenpyxlXlsxValidator
-                    .validate_sanitized_aspose(&plan, &candidate)?;
+                excel_editor::OpenpyxlXlsxValidator.validate_sanitized_aspose(&plan, &candidate)?;
             }
             Ok(())
         })()
@@ -158,7 +203,7 @@ impl AsposeConversionSession {
         crate::file_commit::verify_planning_snapshot(&input, Some(&hash))?;
         let validation_ms = validation_started.elapsed().as_secs_f64() * 1000.0;
         let commit = crate::file_commit::create_target_from_candidate(&candidate, output)?;
-        let report = serde_json::json!({"status":"converted","engine":"aspose","run_id":self.run_id,"evaluation_output":true,"result":result,"raw_archive":convert_archive.path,"raw_archive_sha256":convert_archive.sha256,"raw_archive_stage":"worker_output_after_worker_preservation","sdk_save_archive":result.sdk_save_archive,"worker_input_trace":result.input_trace,"evaluation_sheet_post_processing":convert_post.as_str(),"validation":{"verified":true,"level":"source_values_types_formula_text_merges_comments_and_sheet_order","source_sha256":hash,"elapsed_ms":validation_ms},"commit":commit,"end_to_end_ms":started.elapsed().as_secs_f64()*1000.0});
+        let report = serde_json::json!({"status":"converted","engine":"aspose","run_id":self.run_id,"evaluation_output":result.evaluation_output,"vba_preserved":has_vba,"notices":notices,"result":result,"raw_archive":convert_archive.path,"raw_archive_sha256":convert_archive.sha256,"raw_archive_stage":"worker_output_after_worker_preservation","sdk_save_archive":result.sdk_save_archive,"worker_input_trace":result.input_trace,"evaluation_sheet_post_processing":convert_post.as_str(),"validation":{"verified":true,"level":"source_values_types_formula_text_merges_comments_and_sheet_order","source_sha256":hash,"elapsed_ms":validation_ms},"commit":commit,"end_to_end_ms":started.elapsed().as_secs_f64()*1000.0});
         fs::create_dir_all(&self.diagnostics)?;
         let mut log = fs::OpenOptions::new()
             .create(true)
@@ -168,9 +213,55 @@ impl AsposeConversionSession {
         Ok(serde_json::to_string(&report)?)
     }
 }
+
+// Aspose drops layout whitespace around operators and argument separators.
+// Keep whitespace between operands, where it may be the intersection operator,
+// and inside quoted values and names.
+fn legacy_formula_spacing(formula: &str) -> String {
+    let mut normalized = String::with_capacity(formula.len());
+    let mut characters = formula.chars().peekable();
+    let mut quoted = None;
+    while let Some(c) = characters.next() {
+        match quoted {
+            Some(end) if c == end => quoted = None,
+            None if matches!(c, '\'' | '"') => quoted = Some(c),
+            None if c.is_ascii_whitespace() => {
+                while characters
+                    .next_if(|next| next.is_ascii_whitespace())
+                    .is_some()
+                {}
+                let left = normalized.chars().next_back();
+                let right = characters.peek().copied();
+                if left.is_some_and(|ch| !"(,;=<>+-*/^&".contains(ch))
+                    && right.is_some_and(|ch| !"),;=<>+-*/^&".contains(ch))
+                {
+                    normalized.push(' ');
+                }
+                continue;
+            }
+            _ => {}
+        }
+        normalized.push(c);
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_formula_spacing;
+
+    #[test]
+    fn xlsm_comparison_preserves_intersections_and_quoted_whitespace() {
+        assert_eq!(
+            legacy_formula_spacing("IF( A1:B3 B2:C4, 'My  Sheet'!A1 & \"x  y\",\r 0 )"),
+            "IF(A1:B3 B2:C4,'My  Sheet'!A1&\"x  y\",0)"
+        );
+    }
+}
 pub(crate) fn convert(
     input: &Path,
     output: &Path,
+    target: &str,
     runtime: &mut crate::conversion_engine::ConversionRuntime,
 ) -> Result<String> {
     if runtime.aspose_converter.is_none() {
@@ -180,5 +271,5 @@ pub(crate) fn convert(
         .aspose_converter
         .as_mut()
         .context("missing conversion session")?
-        .convert(input, output)
+        .convert(input, output, target)
 }

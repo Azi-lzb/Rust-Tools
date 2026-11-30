@@ -1,6 +1,6 @@
 //! Explicit OS integration for the selected quick actions.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::{
     fs,
     path::{Path, PathBuf},

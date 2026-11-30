@@ -5,9 +5,9 @@
 //! handle file-sort prefixes and use the shared Excel reader/writer. No operation
 //! in this module invokes COM or Office.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
-use excel_reader::{read_workbook, SheetDump};
+use excel_reader::{SheetDump, read_workbook};
 use excel_writer::Workbook;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -2162,7 +2162,7 @@ pub(crate) fn move_to_available_path(source: &Path, desired: &Path) -> io::Resul
 #[cfg(windows)]
 fn move_file_no_replace(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     fn extended(path: &Path) -> io::Result<Vec<u16>> {
         let absolute = std::path::absolute(path)?;
         let raw: Vec<u16> = absolute.as_os_str().encode_wide().collect();
@@ -2373,7 +2373,7 @@ fn commit_report(temporary: &Path, base: &Path) -> Result<PathBuf> {
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("publish report without replacing {}", candidate.display())
-                })
+                });
             }
         }
     }

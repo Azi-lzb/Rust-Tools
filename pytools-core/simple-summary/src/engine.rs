@@ -111,17 +111,6 @@ fn read_rules(
             let coordinate = cell.coordinate().get_coordinate();
             let value = cell.value().into_owned();
             if cell.cell_value().is_formula() {
-                issues.push(
-                    Issue::new(
-                        Severity::Error,
-                        "template_formula_not_supported",
-                        format!(
-                            "模板含带等号的普通Excel公式“={}”。请使用不带等号的工具指令。",
-                            cell.cell_value().formula()
-                        ),
-                    )
-                    .at_template(sheet.name(), &coordinate),
-                );
                 continue;
             }
             if cell.cell_value().data_type() == "e" {
@@ -284,6 +273,22 @@ impl Aggregator {
         let mut workbook = umya_spreadsheet::reader::xlsx::read(&template)
             .map_err(|error| failure(format!("模板打开失败：{error}")))?;
         let rules = read_rules(&workbook, &config.bindings, &self.registry)?;
+        for sheet in workbook.sheet_collection() {
+            for cell in sheet
+                .cells_sorted()
+                .into_iter()
+                .filter(|cell| cell.cell_value().is_formula())
+            {
+                issues.push(
+                    Issue::new(
+                        Severity::Info,
+                        "template_formula_ignored",
+                        "模板中的普通Excel公式已保留，不作为工具指令执行；打开结果后由Excel重算。",
+                    )
+                    .at_template(sheet.name(), &cell.coordinate().get_coordinate()),
+                );
+            }
+        }
         let template_sheet_count = workbook
             .sheet_collection()
             .iter()
@@ -311,6 +316,7 @@ impl Aggregator {
             control.check()?;
             let issue_start = issues.len();
             let mut seen_errors = BTreeSet::new();
+            let mut seen_text = BTreeSet::new();
             let read = (|| -> Result<()> {
                 source_states.insert(source.clone(), fingerprint(source)?);
                 let mut reader = SourceWorkbook::open(source)?;
@@ -326,6 +332,25 @@ impl Aggregator {
                             .collect::<std::result::Result<Vec<_>, _>>();
                         match values {
                             Ok(values) => {
+                                for (reference, number) in references.iter().zip(&values) {
+                                    if number.coerced_text
+                                        && seen_text.insert((
+                                            fold(&reference.sheet),
+                                            reference.coordinate.clone(),
+                                        ))
+                                    {
+                                        let mut issue = Issue::new(
+                                            Severity::Warning,
+                                            "text_as_zero",
+                                            "非数值文字按空白0处理，COUNT不计数、MAX/MIN忽略。",
+                                        )
+                                        .at_template(&rule.sheet, &rule.coordinate);
+                                        issue.source_file = source.display().to_string();
+                                        issue.source_sheet = reference.sheet.clone();
+                                        issue.source_cell = reference.coordinate.clone();
+                                        issues.push(issue);
+                                    }
+                                }
                                 for notice in calculator.add(&values) {
                                     issues.push(notice_issue(
                                         notice,
@@ -435,19 +460,26 @@ impl Aggregator {
             for notice in calculated.notices.clone() {
                 issues.push(notice_issue(notice, rule, None, &rule.references)?);
             }
-            let value = excel_number(&calculated.value).map_err(|message| {
-                AggregationError::with_issues(
-                    "计算结果超出Excel数值范围。",
-                    vec![
-                        Issue::new(Severity::Error, "numeric_range", message)
-                            .at_template(&rule.sheet, &rule.coordinate),
-                    ],
-                )
-            })?;
+            let value = if calculated.is_blank {
+                None
+            } else {
+                Some(excel_number(&calculated.value).map_err(|message| {
+                    AggregationError::with_issues(
+                        "计算结果超出Excel数值范围。",
+                        vec![
+                            Issue::new(Severity::Error, "numeric_range", message)
+                                .at_template(&rule.sheet, &rule.coordinate),
+                        ],
+                    )
+                })?)
+            };
             let sheet = workbook.sheet_by_name_mut(&rule.sheet).map_err(failure)?;
-            sheet
-                .cell_mut(rule.coordinate.as_str())
-                .set_value_number(value);
+            let cell = sheet.cell_mut(rule.coordinate.as_str());
+            if let Some(number) = value {
+                cell.set_value_number(number);
+            } else {
+                cell.set_value_string("");
+            }
             values.insert((rule.sheet.clone(), rule.coordinate.clone()), value);
             let (notices, changed) = provenance::append(sheet, rule, &calculated, &sources)?;
             issues.extend(notices);
@@ -547,12 +579,20 @@ impl Aggregator {
                 let Some(value) = values.get(&(sheet.name.clone(), coordinate.to_owned())) else {
                     continue;
                 };
-                let expected = format!("{value:.15e}");
-                if cell.attribute("t") != Some("n")
-                    || children(cell, "v").next().and_then(|node| node.text())
-                        != Some(expected.as_str())
-                    || children(cell, "f").next().is_some()
-                {
+                let saved = children(cell, "v").next();
+                let expected = match value {
+                    Some(value) => {
+                        let expected = format!("{value:.15e}");
+                        cell.attribute("t") == Some("n")
+                            && saved.and_then(|node| node.text()) == Some(expected.as_str())
+                    }
+                    None => {
+                        cell.attribute("t").is_none()
+                            && saved.is_none()
+                            && children(cell, "is").next().is_none()
+                    }
+                };
+                if !expected || children(cell, "f").next().is_some() {
                     return Err(failure(format!(
                         "结果校验失败：{}!{coordinate} 的汇总值不一致。",
                         sheet.name

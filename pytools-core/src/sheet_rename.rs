@@ -3,16 +3,16 @@
 use crate::{
     conversion_engine::ConversionRuntime,
     file_commit::{
-        commit_validated_candidate, create_target_from_candidate, sha256_file,
-        verify_planning_snapshot, TargetCommitReport,
+        TargetCommitReport, commit_validated_candidate, create_target_from_candidate, sha256_file,
+        verify_planning_snapshot,
     },
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use excel_editor::{
-    inspect_xlsx_profile, EditExecutionReport, EditOperation, ExcelEditPlan,
-    PreservationRequirement, WorkbookFeature, WorkbookFormat,
+    EditExecutionReport, EditOperation, ExcelEditPlan, PreservationRequirement, WorkbookFeature,
+    WorkbookFormat, inspect_xlsx_profile,
 };
-use excel_reader::read_workbook;
+use excel_reader::{read_sheet_names, read_workbook, read_xlsx_sheet_names_ooxml};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,15 +86,19 @@ fn build_sheet_rename_plan_with_mapping(
     output: &Path,
 ) -> Result<SheetRenameReport> {
     anyhow::ensure!(!mapping.is_empty(), "重命名配置 缺少原表名/新表名映射。");
-    let dump = read_workbook(input)?;
-    let names = dump
-        .sheets
-        .iter()
-        .map(|sheet| sheet.name.clone())
-        .collect::<Vec<_>>();
+    let names = read_xlsx_sheet_names_ooxml(input)?;
     let (changes, skipped) = proposed_sheet_renames(mapping, &names);
+    build_sheet_rename_plan_for_changes(input, output, &changes, skipped)
+}
+
+fn build_sheet_rename_plan_for_changes(
+    input: &Path,
+    output: &Path,
+    changes: &[(String, String)],
+    skipped: usize,
+) -> Result<SheetRenameReport> {
     let mut operations = Vec::with_capacity(changes.len());
-    for (old_name, new_name) in changes {
+    for (old_name, new_name) in changes.iter().cloned() {
         operations.push(EditOperation::RenameSheet { old_name, new_name });
     }
     let renamed = operations.len();
@@ -262,40 +266,16 @@ fn run_batch_sheet_rename_impl(
         }
 
         let planning_started = Instant::now();
-        let input_hash = sha256_file(&input)?;
-        let output = sheet_rename_output_path(&input)?;
-        let _review_origin = crate::review_output::ReviewOriginScope::enter(&input, &input_hash);
-        let _review_destination = crate::review_output::ReviewDestinationScope::enter(&output);
-        let candidate = candidate_path(&input)?;
-        let (changes, skipped, plan) = if input_is_xls {
-            let dump = read_workbook(&input).with_context(|| {
-                format!("读取 .xls 工作簿的工作表名称失败：{}", input.display())
-            })?;
-            let names = dump
-                .sheets
-                .iter()
-                .map(|sheet| sheet.name.clone())
-                .collect::<Vec<_>>();
-            let (changes, skipped) = proposed_sheet_renames(&mapping, &names);
-            (changes, skipped, None)
-        } else {
-            let plan_report = build_sheet_rename_plan_with_mapping(&mapping, &input, &candidate)
-                .with_context(|| format!("build sheet-rename plan for {}", input.display()))?;
-            let changes = plan_report
-                .plan
-                .as_ref()
-                .into_iter()
-                .flat_map(|plan| plan.operations.iter())
-                .filter_map(|operation| match operation {
-                    EditOperation::RenameSheet { old_name, new_name } => {
-                        Some((old_name.clone(), new_name.clone()))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            (changes, plan_report.skipped, plan_report.plan)
+        let read_names = || {
+            if input_is_xls {
+                read_sheet_names(&input)
+            } else {
+                read_xlsx_sheet_names_ooxml(&input)
+            }
+            .with_context(|| format!("读取工作表名称失败：{}", input.display()))
         };
-        let planning_ms = planning_started.elapsed().as_millis();
+        let names = read_names()?;
+        let (changes, skipped) = proposed_sheet_renames(&mapping, &names);
         report.workbooks += 1;
         report.skip += skipped;
 
@@ -308,7 +288,7 @@ fn run_batch_sheet_rename_impl(
                 renamed: 0,
                 skipped,
                 reason: None,
-                planning_ms,
+                planning_ms: planning_started.elapsed().as_millis(),
                 editing_ms: 0,
                 commit_ms: 0,
                 elapsed_ms: file_started.elapsed().as_millis(),
@@ -318,6 +298,22 @@ fn run_batch_sheet_rename_impl(
             continue;
         }
 
+        let input_hash = sha256_file(&input)?;
+        anyhow::ensure!(
+            read_names()? == names,
+            "工作表名单在改名规划期间发生变化：{}",
+            input.display()
+        );
+        let output = sheet_rename_output_path(&input)?;
+        let _review_origin = crate::review_output::ReviewOriginScope::enter(&input, &input_hash);
+        let _review_destination = crate::review_output::ReviewDestinationScope::enter(&output);
+        let candidate = candidate_path(&input)?;
+        let plan = if input_is_xls {
+            None
+        } else {
+            build_sheet_rename_plan_for_changes(&input, &candidate, &changes, skipped)?.plan
+        };
+        let planning_ms = planning_started.elapsed().as_millis();
         let mut candidate_owned = false;
         let mut retain_saved_candidate = false;
         let result = (|| -> Result<(Option<EditExecutionReport>, TargetCommitReport, u128, String)> {

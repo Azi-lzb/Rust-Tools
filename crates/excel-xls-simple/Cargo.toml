@@ -1,0 +1,24 @@
+[package]
+name = "excel-xls-simple"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+calamine.workspace = true
+cfb = "=0.14.0"
+flate2 = { version = "=1.1.10", default-features = false, features = ["zlib-rs"] }
+roxmltree.workspace = true
+rust_xlsxwriter.workspace = true
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+betteroffice-xlsx = { version = "=0.5.1", default-features = false }

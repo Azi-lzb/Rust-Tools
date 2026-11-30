@@ -29,28 +29,32 @@ class PackageTests(unittest.TestCase):
             "-ArchiveDirectory", str(self.root / "archives"), *args,
         ], capture_output=True, text=True, encoding="utf-8", errors="replace")
 
-    def test_includes_optional_self_contained_worker_without_pdb(self):
-        worker = self.root / "dist/workers/aspose"
-        worker.mkdir(parents=True)
-        for name in ("AsposeWorker.exe", "AsposeWorker.dll", "AsposeWorker.runtimeconfig.json", "Aspose.Cells.dll", "coreclr.dll", "AsposeWorker.pdb"):
-            (worker / name).write_bytes(b"synthetic")
-        result = self.package()
+    def test_includes_cells_but_excludes_words_and_old_manifest(self):
+        for folder, names in (("aspose", ("AsposeWorker.exe", "AsposeWorker.dll", "AsposeWorker.runtimeconfig.json", "Aspose.Cells.dll", "coreclr.dll", "AsposeWorker.pdb")), ("aspose-words", ("Aspose.Words.dll",))):
+            worker = self.root / "dist/workers" / folder
+            worker.mkdir(parents=True)
+            for name in names:
+                (worker / name).write_bytes(b"synthetic")
+        (self.root / "dist/workers/MANIFEST.json").write_text("{}", encoding="utf-8")
+        converter = self.root / "dist/workers/xls-converter/xlsx-research.exe"
+        converter.parent.mkdir()
+        converter.write_bytes(b"resourced independent converter")
+        release = self.root / "built.exe"
+        release.write_bytes(b"new release binary fixture")
+        result = self.package("-ConfigWorkbook", str(self.root / "config.xlsx"),
+                              "-Executable", str(release))
         self.assertEqual(result.returncode, 0, result.stderr)
         archives = list((self.root / "archives").glob("*TEST-main*.zip"))
         self.assertEqual(len(archives), 1)
         with zipfile.ZipFile(archives[0]) as archive:
             names = {name.replace("\\", "/") for name in archive.namelist()}
-            self.assertIn("workers/aspose/AsposeWorker.exe", names)
+            self.assertEqual(archive.read("RustTools.exe"), release.read_bytes())
+            self.assertIn("workers/aspose/Aspose.Cells.dll", names)
+            self.assertIn("workers/xls-converter/xlsx-research.exe", names)
+            self.assertFalse(any(name.startswith("workers/aspose-words/") or name.endswith(".pdb") for name in names))
+            self.assertNotIn("workers/MANIFEST.json", names)
             self.assertIn("config/config.xlsx", names)
-            self.assertFalse(any(name.endswith(".pdb") for name in names))
-        self.assertEqual(list((self.root / "staging").iterdir()), [])
-
-    def test_incomplete_worker_refused_without_archive(self):
-        (self.root / "dist/workers/aspose").mkdir(parents=True)
-        result = self.package()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Incomplete self-contained worker", result.stderr)
-        self.assertEqual(list((self.root / "archives").iterdir()), [])
+            self.assertIn("python/runtime-marker.txt", names)
         self.assertEqual(list((self.root / "staging").iterdir()), [])
 
     def test_release_requires_acceptance_and_main(self):

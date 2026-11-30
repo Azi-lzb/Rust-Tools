@@ -15,6 +15,7 @@ param(
     [string]$ArchiveDirectory = '',
     [string]$WorkerDirectory = '',
     [string]$BuildDirectory = '',
+    [string]$Executable = '',
     [string]$ConfigWorkbook = '',
     [ValidateSet('test', 'release')][string]$PackageKind = 'test',
     [switch]$ReleaseAccepted
@@ -22,7 +23,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $dist = if ($BuildDirectory) { $BuildDirectory } else { Join-Path $ProjectRoot 'dist' }
-$exe = Join-Path $dist 'RustTools.exe'
+$exe = if ($Executable) { $Executable } else { Join-Path $dist 'RustTools.exe' }
 $pythonDir = Join-Path $dist 'python'
 $branch = (& git -C $ProjectRoot branch --show-current).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $branch) { throw 'Cannot identify packaging branch' }
@@ -73,32 +74,29 @@ try {
 
     Copy-Item -Path $pythonDir -Destination (Join-Path $stage 'python') -Recurse
 
-    # Optional self-contained workers. No SDK, licenses, PDB or evaluation
-    # samples are packaged; Auto never depends on these engines.
     $workers = if ($WorkerDirectory) { $WorkerDirectory } else { Join-Path $dist 'workers' }
-    if (Test-Path -LiteralPath $workers) {
-        foreach ($worker in @(@('aspose', 'AsposeWorker', 'Aspose.Cells'), @('aspose-words', 'AsposeWordsWorker', 'Aspose.Words'))) {
-            $source = Join-Path $workers $worker[0]
-            if (-not (Test-Path -LiteralPath $source)) { continue }
-            foreach ($required in @(($worker[1] + '.exe'), ($worker[1] + '.dll'), ($worker[1] + '.runtimeconfig.json'), ($worker[2] + '.dll'), 'coreclr.dll')) {
-                if (-not (Test-Path -LiteralPath (Join-Path $source $required) -PathType Leaf)) {
-                    throw "Incomplete self-contained worker $source : $required"
-                }
-            }
-            $destination = Join-Path (Join-Path $stage 'workers') $worker[0]
-            New-Item -ItemType Directory -Path $destination -Force | Out-Null
-            Get-ChildItem -LiteralPath $source -Force | Where-Object { $_.Extension -ne '.pdb' } | Copy-Item -Destination $destination -Recurse
-        }
-        $manifest = Join-Path $workers 'MANIFEST.json'
-        if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-            Copy-Item -LiteralPath $manifest -Destination (Join-Path $stage 'workers/MANIFEST.json')
+    $cells = Join-Path $workers 'aspose'
+    foreach ($required in @('AsposeWorker.exe', 'AsposeWorker.dll', 'AsposeWorker.runtimeconfig.json', 'Aspose.Cells.dll', 'coreclr.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $cells $required) -PathType Leaf)) {
+            throw "Incomplete self-contained Aspose.Cells worker: missing $required in $cells"
         }
     }
+    $cellsDestination = Join-Path $stage 'workers/aspose'
+    New-Item -ItemType Directory -Path $cellsDestination -Force | Out-Null
+    Get-ChildItem -LiteralPath $cells -File | Where-Object { $_.Extension -ne '.pdb' } |
+        Copy-Item -Destination $cellsDestination
+    $xlsConverter = Join-Path $workers 'xls-converter/xlsx-research.exe'
+    if (-not (Test-Path -LiteralPath $xlsConverter -PathType Leaf)) {
+        throw "Missing verified ASPOSE RUST worker: $xlsConverter"
+    }
+    $xlsDestination = Join-Path $stage 'workers/xls-converter'
+    New-Item -ItemType Directory -Path $xlsDestination | Out-Null
+    Copy-Item -LiteralPath $xlsConverter -Destination $xlsDestination
 
     $stageDoc = Join-Path $stage 'doc'
     New-Item -ItemType Directory -Path $stageDoc -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $ProjectRoot 'README.md') -Destination (Join-Path $stageDoc 'README.md')
-    foreach ($guide in @('TEST_PACKAGE_20261116.md', 'ASPOSE_FULL_MENU_TRIAL_20261115.md', 'MENU_ENGINE_REFERENCE_50FILES_20261115.md')) {
+    foreach ($guide in @('MENU_ENGINE_REFERENCE_50FILES_20261115.md')) {
         $guidePath = Join-Path (Join-Path $ProjectRoot 'docs') $guide
         if (Test-Path -LiteralPath $guidePath -PathType Leaf) { Copy-Item -LiteralPath $guidePath -Destination $stageDoc }
     }

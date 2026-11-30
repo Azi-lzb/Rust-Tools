@@ -212,10 +212,10 @@ pub fn preserve_failed_candidate(
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) =>
             {
-                continue
+                continue;
             }
             Err(error) => {
-                return Err(error).context("save review copy without replacing the source")
+                return Err(error).context("save review copy without replacing the source");
             }
         };
         let record_path = output.with_file_name(format!(
@@ -259,7 +259,10 @@ pub fn preserve_failed_candidate(
                 None
             }
         };
-        eprintln!("业务校验与预期不符，原文件未覆盖；待核对副本已保存：{}。此副本未通过业务校验，请自行核对。", output.display());
+        eprintln!(
+            "业务校验与预期不符，原文件未覆盖；待核对副本已保存：{}。此副本未通过业务校验，请自行核对。",
+            output.display()
+        );
         return Ok(Some(ValidationReviewOutput {
             path: output,
             validation_issue: issue.clone(),
@@ -370,12 +373,14 @@ mod tests {
             )?
             .unwrap();
             assert_eq!(review.path.parent(), target.parent());
-            assert!(review
-                .path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("converted_待核对"));
+            assert!(
+                review
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("converted_待核对")
+            );
             assert_eq!(review.path.extension().unwrap(), "xlsx");
             let record: serde_json::Value =
                 serde_json::from_slice(&fs::read(review.record_path.unwrap())?)?;

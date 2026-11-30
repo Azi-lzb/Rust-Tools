@@ -6,7 +6,7 @@ use excel_reader::read_workbook;
 use serde_json::Value;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -82,6 +82,120 @@ fn simple_summary_menu_uses_config_and_reports_only_published_inputs() -> Result
     Ok(())
 }
 
+#[test]
+fn simple_summary_menu_preserves_formulas_and_distinguishes_blank_results_from_zero() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = root.path().join("app/config/config.xlsx");
+    pytools_core::config_admin::initialize_new_config(&config)?;
+    let settings = read_workbook(&config)?;
+    let mapping = settings
+        .sheets
+        .iter()
+        .find(|sheet| sheet.name == "函数映射")
+        .context("配置缺少函数映射")?;
+    assert!(
+        mapping.values["E3"]["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("留空并加批注"))
+    );
+    assert!(
+        mapping.values["E9"]["value"]
+            .as_str()
+            .is_some_and(|text| text.contains("分子非0"))
+    );
+
+    let template = root.path().join("汇总模板.xlsx");
+    let source = root.path().join("源文件.xlsx");
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet().set_name("Data")?;
+    for (row, rule) in [
+        (1, "FUN_2(C2,D2)"),
+        (2, "FUN_8(C3,D3)"),
+        (3, "FUN_6(C4)"),
+        (4, "FUN_1(C4)"),
+        (6, "FUN_2(C7,D7)"),
+    ] {
+        sheet.write_string(row, 1, rule)?;
+    }
+    sheet.write_formula(
+        5,
+        1,
+        rust_xlsxwriter::Formula::new("=SUM(B4:B5)").set_result("999"),
+    )?;
+    workbook.save(&template)?;
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet().set_name("Data")?;
+    sheet.write_number(1, 2, 0)?;
+    sheet.write_number(1, 3, 0)?;
+    sheet.write_string(3, 2, "未填报")?;
+    sheet.write_number(6, 2, 0)?;
+    sheet.write_number(6, 3, 100)?;
+    workbook.save(&source)?;
+    let before = [&template, &source, &config].map(|p| fs::read(p).unwrap());
+
+    let output = run_menu_view(
+        &config,
+        &format!("1\n8\n{}\n1\n{}\n\n0\n", template.display(), source.display()),
+        "user",
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let terminal = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        terminal.matches("非数值文字按空白0处理").count(),
+        1,
+        "{terminal}"
+    );
+    let (_, history, history_json) = read_single_history(&root.path().join("app/logs"), "1-8_")?;
+    assert!(!terminal.contains("未填报"));
+    assert!(!history_json.contains("未填报"));
+    assert_eq!(history["input_stats"]["succeeded"], 1);
+    assert_eq!(history["output_stats"]["saved"], true);
+
+    let saved = fs::read_dir(root.path().join("app/output"))?
+        .next()
+        .context("汇总输出缺失")??
+        .path();
+    let result = read_workbook(&saved)?;
+    for coordinate in ["B4", "B5", "B7"] {
+        assert_eq!(result.sheets[0].values[coordinate]["value"].as_f64(), Some(0.0));
+    }
+    let mut archive = zip::ZipArchive::new(fs::File::open(saved)?)?;
+    let mut sheet_xml = String::new();
+    archive.by_name("xl/worksheets/sheet1.xml")?.read_to_string(&mut sheet_xml)?;
+    let document = roxmltree::Document::parse(&sheet_xml)?;
+    for coordinate in ["B2", "B3", "B6"] {
+        let cell = document
+            .descendants()
+            .find(|cell| cell.has_tag_name("c") && cell.attribute("r") == Some(coordinate))
+            .unwrap();
+        assert!(!cell.children().any(|node| node.has_tag_name("v") || node.has_tag_name("is")));
+        let formula = cell
+            .children()
+            .find(|node| node.has_tag_name("f"))
+            .and_then(|node| node.text());
+        assert_eq!(formula, (coordinate == "B6").then_some("SUM(B4:B5)"));
+    }
+    let mut workbook_xml = String::new();
+    archive.by_name("xl/workbook.xml")?.read_to_string(&mut workbook_xml)?;
+    let document = roxmltree::Document::parse(&workbook_xml)?;
+    let calc = document
+        .descendants()
+        .find(|node| node.has_tag_name("calcPr"))
+        .context("缺少重算设置")?;
+    assert_eq!(calc.attribute("calcMode"), Some("auto"));
+    assert_eq!(calc.attribute("fullCalcOnLoad"), Some("1"));
+    assert_eq!(calc.attribute("forceFullCalc"), Some("1"));
+    assert_eq!(
+        [&template, &source, &config].map(|p| fs::read(p).unwrap()),
+        before
+    );
+    Ok(())
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -128,6 +242,7 @@ fn user_corrupt_input_logging_keeps_file_identity_without_internal_errors() -> R
         assert!(!output.status.success());
         let terminal = String::from_utf8_lossy(&output.stderr);
         assert!(terminal.contains("damaged-source.xlsx"), "{terminal}");
+        assert!(terminal.contains("失败阶段：读取工作簿"), "{terminal}");
         for internal in [
             "Zip error",
             "XML parse",
@@ -171,7 +286,7 @@ fn user_named_summary_skip_keeps_business_reason_and_source_unchanged() -> Resul
     let terminal = String::from_utf8_lossy(&output.stderr);
     assert!(terminal.contains("structure-mismatch.xlsx"), "{terminal}");
     assert!(!terminal.contains("valid-source.xlsx"), "{terminal}");
-    assert!(!terminal.contains("calamine"), "{terminal}");
+    assert!(terminal.contains("技术路径 Calamine"), "{terminal}");
     let (_, history, _) = read_single_history(&root.path().join("app/logs"), "PT-6-2_")?;
     assert_eq!(history["input_stats"]["succeeded"], 1);
     assert_eq!(history["input_stats"]["skipped"], 1);
@@ -205,9 +320,9 @@ fn user_batch_logging_matches_saved_output_at_four_batch_sizes() -> Result<()> {
         let terminal = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{terminal}");
         assert!(!terminal.contains("private-source-"), "{terminal}");
+        assert!(terminal.contains("技术路径 Calamine / OOXML 结构读取 / rust_xlsxwriter"), "{terminal}");
+        assert!(terminal.contains("结果 总耗时=") && terminal.contains("status=ok"), "{terminal}");
         for internal in [
-            "calamine",
-            "rust_xlsxwriter",
             "openpyxl",
             "正在读取",
             "正在解析",

@@ -233,6 +233,7 @@ impl FromStr for CellErrorType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "#DIV/0!" => Ok(CellErrorType::Div0),
+            "#GETTING_DATA" => Ok(CellErrorType::GettingData),
             "#N/A" => Ok(CellErrorType::NA),
             "#NAME?" => Ok(CellErrorType::Name),
             "#NULL!" => Ok(CellErrorType::Null),

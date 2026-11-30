@@ -1,23 +1,24 @@
 //! Duplicate detection and edit-plan construction for menu 2.
 
 use crate::config::DedupTask;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use excel_editor::{
-    inspect_xlsx_profile, CellValue, EditOperation, EngineId, ExcelEditPlan, OutputValidator,
-    PreservationRequirement, WorkbookFeature, WorkbookFormat,
+    CellValue, EditExecutionReport, EditOperation, EngineId, ExcelEditPlan, OutputValidator,
+    PreservationRequirement, WorkbookFeature, WorkbookFormat, inspect_xlsx_profile,
 };
 use excel_reader::{
-    read_defined_names, read_ooxml_comments, read_value_columns_with_iso_dates, read_workbook,
-    read_xlsx_effective_cell_number_formats, uses_1904_date_system, CellNumberFormatRequest,
-    CellValue as ReaderCellValue, DefinedNameParseStatus, DefinedNameRecord, SheetDump,
-    WorkbookDump,
+    read_defined_names, read_ooxml_comments, read_selected_workbook_cells,
+    read_value_columns_with_iso_dates, read_workbook, read_xlsx_effective_cell_number_formats,
+    CellNumberFormatRequest, CellValue as ReaderCellValue, DefinedNameParseStatus,
+    DefinedNameRecord, SelectedWorkbookCells, SheetDump, WorkbookDump,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 type DateIsoMap = std::collections::HashMap<(String, String), String>;
@@ -67,6 +68,8 @@ pub struct AppendTargetPlan {
     pub duplicate_rows_filtered: usize,
     pub merged_tasks: usize,
     pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_results: Vec<AppendConfigResult>,
     pub edit_plan: Option<ExcelEditPlan>,
     pub new_workbook: Option<NewAppendWorkbook>,
     /// Replacement sheets for PT-1-3/PT-1-4. The workbook-level edit plan
@@ -77,6 +80,53 @@ pub struct AppendTargetPlan {
     /// .xlsx 目标为 None（走 edit_plan openpyxl 路径）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xls_operations: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppendConfigResult {
+    pub row_no: usize,
+    pub target_sheet: String,
+    pub planning_elapsed_ms: u128,
+    #[serde(flatten)]
+    pub outcome: AppendConfigOutcome,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "planning_status", rename_all = "snake_case")]
+pub enum AppendConfigOutcome {
+    Ready {
+        planned_appended_rows: usize,
+        duplicate_rows_filtered: usize,
+    },
+    Skipped {
+        reason: String,
+    },
+    Merged {
+        original_row: usize,
+    },
+}
+
+impl AppendTargetPlan {
+    fn record_config(&mut self, task: &DedupTask, started: Instant, outcome: AppendConfigOutcome) {
+        self.config_results.push(AppendConfigResult {
+            row_no: task.row_no,
+            target_sheet: task.target_ws.clone(),
+            planning_elapsed_ms: started.elapsed().as_millis(),
+            outcome,
+        });
+    }
+
+    fn skip_config(&mut self, task: &DedupTask, started: Instant, reason: &str, issue: String) {
+        self.task_skipped += 1;
+        self.issues.push(format!("row {}: {issue}", task.row_no));
+        self.record_config(
+            task,
+            started,
+            AppendConfigOutcome::Skipped {
+                reason: reason.to_owned(),
+            },
+        );
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -929,9 +979,9 @@ pub fn build_append_by_config_plans(
     tasks: &[DedupTask],
     output_dir: &Path,
 ) -> Result<Vec<AppendTargetPlan>> {
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut merged = 0usize;
-    let mut grouped = BTreeMap::<PathBuf, Vec<&DedupTask>>::new();
+    let mut grouped = BTreeMap::<PathBuf, Vec<(&DedupTask, Option<usize>)>>::new();
     for task in tasks.iter().filter(|task| task.enabled) {
         let (Some(source), Some(target)) = (&task.source_wb, &task.target_wb) else {
             continue;
@@ -947,11 +997,18 @@ pub fn build_append_by_config_plans(
             task.target_ws.clone(),
             task.key_cols.clone(),
         );
-        if !seen.insert(signature) {
-            merged += 1;
-            continue;
-        }
-        grouped.entry(target.clone()).or_default().push(task);
+        let duplicate_of = match seen.entry(signature) {
+            std::collections::hash_map::Entry::Occupied(entry) => Some(*entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(task.row_no);
+                None
+            }
+        };
+        merged += usize::from(duplicate_of.is_some());
+        grouped
+            .entry(target.clone())
+            .or_default()
+            .push((task, duplicate_of));
     }
 
     // A configured target must not also be a source for any enabled task:
@@ -974,6 +1031,7 @@ pub fn build_append_by_config_plans(
     }
 
     let mut reports = Vec::new();
+    let mut last_source: Option<(&Path, &str, SelectedWorkbookCells)> = None;
     for (target, target_tasks) in grouped {
         let target_ext = target
             .extension()
@@ -997,24 +1055,25 @@ pub fn build_append_by_config_plans(
         } else {
             None
         };
-        let target_dump = if target_existed {
+        let target_cells = if target_existed {
+            let selected = target_tasks
+                .iter()
+                .filter(|(_, duplicate_of)| duplicate_of.is_none())
+                .map(|(task, _)| task.target_ws.as_str())
+                .collect();
             Some(
-                read_workbook(&target)
+                read_selected_workbook_cells(&target, &selected)
                     .with_context(|| format!("read append target {}", target.display()))?,
             )
         } else {
             None
         };
         let is_xls_target = target_ext == "xls";
-        let target_date_values = match target_dump.as_ref() {
-            Some(dump) => date_iso_map(&target, &dump.sheets)?,
-            None => DateIsoMap::default(),
-        };
-        let target_1904 = if target_existed {
-            uses_1904_date_system(&target)?
-        } else {
-            false
-        };
+        let empty_dates = DateIsoMap::default();
+        let target_date_values = target_cells
+            .as_ref()
+            .map_or(&empty_dates, |cells| &cells.iso_dates);
+        let target_1904 = target_cells.as_ref().is_some_and(|cells| cells.date_1904);
         let candidate = append_candidate_path(&target, output_dir);
         let mut state = BTreeMap::<String, AppendSheetState>::new();
         let mut operations = Vec::new();
@@ -1030,58 +1089,82 @@ pub fn build_append_by_config_plans(
             duplicate_rows_filtered: 0,
             merged_tasks: merged,
             issues: Vec::new(),
+            config_results: Vec::new(),
             edit_plan: None,
             new_workbook: None,
             replacement_workbook: None,
             xls_operations: None,
         };
 
-        for task in target_tasks {
+        for (task, duplicate_of) in target_tasks {
+            let task_started = Instant::now();
+            if let Some(original_row) = duplicate_of {
+                report.record_config(
+                    task,
+                    task_started,
+                    AppendConfigOutcome::Merged { original_row },
+                );
+                continue;
+            }
             let Some(source_path) = task.source_wb.as_ref() else {
                 continue;
             };
             let target_sheet_name = &task.target_ws;
             if target_sheet_name.trim().is_empty() {
-                report.task_skipped += 1;
-                report
-                    .issues
-                    .push(format!("row {}: target worksheet is empty", task.row_no));
+                report.skip_config(
+                    task,
+                    task_started,
+                    "未配置目标工作表",
+                    "target worksheet is empty".into(),
+                );
                 continue;
             }
             if !source_path.is_file() || !is_append_source(source_path) {
-                report.task_skipped += 1;
-                report.issues.push(format!(
-                    "row {}: source workbook is missing or not xlsx/xlsm: {}",
-                    task.row_no,
-                    source_path.display()
-                ));
+                report.skip_config(
+                    task,
+                    task_started,
+                    "源工作簿不存在或格式不支持",
+                    format!(
+                        "source workbook is missing or unsupported: {}",
+                        source_path.display()
+                    ),
+                );
                 continue;
             }
-            let source = match read_workbook(source_path) {
-                Ok(workbook) => workbook,
-                Err(error) => {
-                    report.task_skipped += 1;
-                    report.issues.push(format!(
-                        "row {}: source read failed: {error:#}",
-                        task.row_no
-                    ));
-                    continue;
+            let source_name = task.source_ws.as_str();
+            if last_source
+                .as_ref()
+                .is_none_or(|(path, name, _)| *path != source_path || *name != source_name)
+            {
+                match read_selected_workbook_cells(source_path, &BTreeSet::from([source_name])) {
+                    Ok(cells) => last_source = Some((source_path, source_name, cells)),
+                    Err(error) => {
+                        report.skip_config(
+                            task,
+                            task_started,
+                            "源工作簿无法读取",
+                            format!("source read failed: {error:#}"),
+                        );
+                        continue;
+                    }
                 }
-            };
+            }
+            let (_, _, source) = last_source.as_ref().expect("selected source was read");
             let Some(source_sheet) = source
                 .sheets
                 .iter()
                 .find(|sheet| sheet.name == task.source_ws)
             else {
-                report.task_skipped += 1;
-                report.issues.push(format!(
-                    "row {}: source worksheet {:?} not found",
-                    task.row_no, task.source_ws
-                ));
+                report.skip_config(
+                    task,
+                    task_started,
+                    "找不到源工作表",
+                    format!("source worksheet {:?} not found", task.source_ws),
+                );
                 continue;
             };
-            let source_date_values = date_iso_map(source_path, &source.sheets)?;
-            let source_1904 = uses_1904_date_system(source_path)?;
+            let source_date_values = &source.iso_dates;
+            let source_1904 = source.date_1904;
             let source_cols = used_column_count(source_sheet);
             let key_cols = if task.key_cols.is_empty() {
                 (1..=source_cols).collect::<Vec<_>>()
@@ -1089,42 +1172,51 @@ pub fn build_append_by_config_plans(
                 task.key_cols.clone()
             };
             if key_cols.contains(&0) {
-                report.task_skipped += 1;
-                report.issues.push(format!(
-                    "row {}: key column numbers must be positive and one-based",
-                    task.row_no
-                ));
+                report.skip_config(
+                    task,
+                    task_started,
+                    "标识列必须从 1 开始",
+                    "key column numbers must be positive and one-based".into(),
+                );
                 continue;
             }
 
             if !state.contains_key(target_sheet_name) {
-                let target_sheet = target_dump.as_ref().and_then(|dump| {
+                let target_sheet = target_cells.as_ref().and_then(|dump| {
                     dump.sheets
                         .iter()
                         .find(|sheet| sheet.name == *target_sheet_name)
                 });
                 state.insert(
                     target_sheet_name.clone(),
-                    AppendSheetState::new(target_sheet, &target_date_values),
+                    AppendSheetState::new(target_sheet, target_date_values),
                 );
             }
             let sheet_state = state
                 .get_mut(target_sheet_name)
                 .expect("append target state was inserted");
-            // V2 requires exact header text and order; trimming here could
-            // silently accept a source/target schema mismatch.
+            // PyTools 2-5 compares the source columns by position and ignores
+            // trailing target columns. Keep the existing target headers intact.
             let source_headers = (1..=source_cols)
-                .map(|column| cell_text(source_sheet, 1, column, &source_date_values))
+                .map(|column| cell_text(source_sheet, 1, column, source_date_values))
                 .collect::<Vec<_>>();
             if !sheet_state.is_new_sheet
                 && !sheet_state.is_empty_sheet
-                && source_headers != sheet_state.headers
+                && !source_headers
+                    .iter()
+                    .map(|header| normalize(header))
+                    .eq(sheet_state
+                        .headers
+                        .iter()
+                        .take(source_cols)
+                        .map(|header| normalize(header)))
             {
-                report.task_skipped += 1;
-                report.issues.push(format!(
-                    "row {}: header_mismatch on target worksheet {:?}",
-                    task.row_no, target_sheet_name
-                ));
+                report.skip_config(
+                    task,
+                    task_started,
+                    "源与目标表头不一致",
+                    format!("header_mismatch on target worksheet {target_sheet_name:?}"),
+                );
                 continue;
             }
 
@@ -1158,17 +1250,16 @@ pub fn build_append_by_config_plans(
                 sheet_state.next_row = 2;
             }
 
-            let existing_sheet = target_dump.as_ref().and_then(|dump| {
+            let existing_sheet = target_cells.as_ref().and_then(|dump| {
                 dump.sheets
                     .iter()
                     .find(|sheet| sheet.name == *target_sheet_name)
             });
             let mut seen_keys = sheet_state
                 .keys_by_columns
-                .get(&key_cols)
-                .cloned()
+                .remove(&key_cols)
                 .unwrap_or_else(|| {
-                    let mut keys = BTreeSet::new();
+                    let mut keys = HashSet::new();
                     if let Some(existing_sheet) = existing_sheet {
                         for existing_row in 2..=used_row_count(existing_sheet) {
                             let key = key_cols
@@ -1178,7 +1269,7 @@ pub fn build_append_by_config_plans(
                                         existing_sheet,
                                         existing_row,
                                         *column,
-                                        &target_date_values,
+                                        target_date_values,
                                     ))
                                 })
                                 .collect::<Vec<_>>();
@@ -1206,11 +1297,12 @@ pub fn build_append_by_config_plans(
                 });
 
             let mut newly_appended_rows = Vec::<Vec<String>>::new();
+            let filtered_before = report.duplicate_rows_filtered;
             for row in 2..=used_row_count(source_sheet) {
                 let key = key_cols
                     .iter()
                     .map(|column| {
-                        normalize(&cell_text(source_sheet, row, *column, &source_date_values))
+                        normalize(&cell_text(source_sheet, row, *column, source_date_values))
                     })
                     .collect::<Vec<_>>();
                 if key.iter().all(String::is_empty) {
@@ -1225,7 +1317,7 @@ pub fn build_append_by_config_plans(
                 newly_appended_rows.push(
                     (1..=source_cols)
                         .map(|column| {
-                            normalize(&cell_text(source_sheet, row, column, &source_date_values))
+                            normalize(&cell_text(source_sheet, row, column, source_date_values))
                         })
                         .collect(),
                 );
@@ -1268,6 +1360,14 @@ pub fn build_append_by_config_plans(
                     }
                 }
             }
+            report.record_config(
+                task,
+                task_started,
+                AppendConfigOutcome::Ready {
+                    planned_appended_rows: newly_appended_rows.len(),
+                    duplicate_rows_filtered: report.duplicate_rows_filtered - filtered_before,
+                },
+            );
             sheet_state.appended_rows.extend(newly_appended_rows);
             report.task_ok += 1;
         }
@@ -1327,6 +1427,20 @@ pub fn build_append_by_config_plans(
 /// direct 2-3 append route. Existing XLSX workbooks are edited by openpyxl;
 /// the configured target is never modified until the caller publishes it.
 pub fn write_existing_append_candidate(plan: &AppendTargetPlan) -> Result<PathBuf> {
+    write_existing_append_candidate_with_engine(plan).map(|(candidate, _)| candidate)
+}
+
+pub fn write_existing_append_candidate_with_engine(
+    plan: &AppendTargetPlan,
+) -> Result<(PathBuf, EngineId)> {
+    let execution = write_existing_append_candidate_with_execution(plan)?;
+    Ok((execution.output, execution.engine))
+}
+
+#[doc(hidden)]
+pub fn write_existing_append_candidate_with_execution(
+    plan: &AppendTargetPlan,
+) -> Result<EditExecutionReport> {
     anyhow::ensure!(
         plan.target_existed,
         "direct append requires an existing target"
@@ -1361,8 +1475,18 @@ pub fn write_existing_append_candidate(plan: &AppendTargetPlan) -> Result<PathBu
     let mut stable_plan = edit_plan.clone();
     stable_plan.input = snapshot.path().to_path_buf();
     let edit_plan = &stable_plan;
-    let before = read_workbook(snapshot.path()).context("读取目标工作簿失败")?;
-    validate_append_scope(&edit_plan.operations, &before)?;
+    let selected_sheets = edit_plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            EditOperation::SetCellValue { sheet, .. }
+            | EditOperation::SetFormulaText { sheet, .. } => Some(sheet.as_str()),
+            _ => None,
+        })
+        .collect();
+    let selected = read_selected_workbook_cells(snapshot.path(), &selected_sheets)
+        .context("读取追加目标工作表失败")?;
+    validate_append_scope(&edit_plan.operations, &selected.sheets)?;
 
     if let Some(parent) = plan
         .candidate
@@ -1378,30 +1502,36 @@ pub fn write_existing_append_candidate(plan: &AppendTargetPlan) -> Result<PathBu
         plan.candidate.display()
     );
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<EditExecutionReport> {
         let scoped_route = crate::aspose_edit::route_override();
         let routed = scoped_route.is_some()
             || std::env::var_os(crate::excel_edit_router::ROUTE_ENV).is_some();
-        let execution = if routed {
-            let route_config = scoped_route
-                .map(Ok)
-                .unwrap_or_else(crate::excel_edit_router::RouteConfig::from_environment)?;
-            crate::excel_edit_router::execute_candidate_with_route_config(edit_plan, &route_config)
-                .context("按 ExcelEditPlan 路由生成目标追加候选文件失败")?
-        } else {
-            let capability = crate::inplace_edit::openpyxl_worker_capability_for_plan(edit_plan);
-            crate::edit_plan::apply_plan(
-                edit_plan,
-                &[capability],
-                &crate::inplace_edit::platform_id(),
-            )
-            .context("openpyxl 修改目标候选文件失败")?
-        };
+        let execution = crate::edit_plan::with_append_formula_policy(|| {
+            if routed {
+                let route_config = scoped_route
+                    .map(Ok)
+                    .unwrap_or_else(crate::excel_edit_router::RouteConfig::from_environment)?;
+                crate::excel_edit_router::execute_candidate_with_route_config(
+                    edit_plan,
+                    &route_config,
+                )
+                .context("按 ExcelEditPlan 路由生成目标追加候选文件失败")
+            } else {
+                let capability = crate::inplace_edit::openpyxl_worker_capability_for_plan(edit_plan);
+                crate::edit_plan::apply_plan(
+                    edit_plan,
+                    &[capability],
+                    &crate::inplace_edit::platform_id(),
+                )
+                .context("openpyxl 修改目标候选文件失败")
+            }
+        })?;
         if execution.engine == EngineId::OpenpyxlWorker
             || !crate::result_validation::check_content()
         {
-            return Ok(());
+            return Ok(execution);
         }
+        let before = read_workbook(snapshot.path()).context("读取目标工作簿失败")?;
         if routed {
             let after = read_workbook(&plan.candidate).context("重新读取目标候选文件失败")?;
             let array_results = excel_editor::ArrayFormulaResults::read(snapshot.path())?;
@@ -1446,26 +1576,29 @@ pub fn write_existing_append_candidate(plan: &AppendTargetPlan) -> Result<PathBu
         );
         // Candidate content has passed validation. Final publication checks the
         // snapshot and saves a conflict copy if the destination changed meanwhile.
-        Ok(())
+        Ok(execution)
     })();
-    if let Err(error) = result {
-        let error = crate::review_output::retain_validation_error(
-            &plan.target,
-            &plan.candidate,
-            &edit_plan.request_id,
-            error,
-        );
-        if plan.candidate.exists() {
-            if let Err(cleanup_error) = fs::remove_file(&plan.candidate) {
-                return Err(error.context(format!(
-                    "清理未通过校验的候选文件失败：{}；{cleanup_error}",
-                    plan.candidate.display()
-                )));
+    let execution = match result {
+        Ok(execution) => execution,
+        Err(error) => {
+            let error = crate::review_output::retain_validation_error(
+                &plan.target,
+                &plan.candidate,
+                &edit_plan.request_id,
+                error,
+            );
+            if plan.candidate.exists() {
+                if let Err(cleanup_error) = fs::remove_file(&plan.candidate) {
+                    return Err(error.context(format!(
+                        "清理未通过校验的候选文件失败：{}；{cleanup_error}",
+                        plan.candidate.display()
+                    )));
+                }
             }
+            return Err(error);
         }
-        return Err(error);
-    }
-    Ok(plan.candidate.clone())
+    };
+    Ok(execution)
 }
 
 pub fn write_existing_xls_append_candidate(
@@ -1510,7 +1643,7 @@ pub fn write_existing_xls_append_candidate(
     ensure!(!operations.is_empty(), "已有 XLS 目标缺少追加操作");
     let original = crate::file_commit::snapshot_workbook(&plan.target, expected_hash)?;
     let before = read_workbook(original.path()).context("读取既有 XLS 目标快照失败")?;
-    validate_append_scope(&operations, &before)?;
+    validate_append_scope(&operations, &before.sheets)?;
     validate_xls_append_scope(&operations, &before)?;
 
     let staging = crate::file_commit::snapshot_workbook(&plan.target, expected_hash)?;
@@ -1677,7 +1810,21 @@ fn validate_xls_append_scope(operations: &[EditOperation], before: &WorkbookDump
     Ok(())
 }
 
-fn validate_append_scope(operations: &[EditOperation], before: &WorkbookDump) -> Result<()> {
+fn validate_append_scope(operations: &[EditOperation], sheets: &[SheetDump]) -> Result<()> {
+    let mut target_sheets = HashMap::new();
+    for sheet in sheets {
+        let mut merges = Vec::with_capacity(sheet.merges.len());
+        for range in &sheet.merges {
+            let (start, end) = range.split_once(':').unwrap_or((range, range));
+            let first = parse_a1(start).context("解析合并区域起点失败")?;
+            let last = parse_a1(end).context("解析合并区域终点失败")?;
+            merges.push((last, first, range));
+        }
+        // Appends usually start below every merged cell. Skip those ranges
+        // without parsing and comparing them for each cell in the source rows.
+        merges.sort_unstable_by_key(|(last, _, _)| *last);
+        target_sheets.insert(sheet.name.as_str(), (sheet, merges));
+    }
     let mut touched = HashSet::new();
     for operation in operations {
         let (sheet_name, cell) = match operation {
@@ -1690,7 +1837,7 @@ fn validate_append_scope(operations: &[EditOperation], before: &WorkbookDump) ->
             touched.insert((sheet_name.clone(), cell.to_ascii_uppercase())),
             "目标工作表 {sheet_name:?} 的单元格 {cell} 被重复写入"
         );
-        let Some(sheet) = before.sheets.iter().find(|sheet| sheet.name == *sheet_name) else {
+        let Some((sheet, merges)) = target_sheets.get(sheet_name.as_str()) else {
             continue;
         };
         anyhow::ensure!(
@@ -1698,22 +1845,19 @@ fn validate_append_scope(operations: &[EditOperation], before: &WorkbookDump) ->
                 && sheet.values.get(cell).is_none_or(probe_value_is_blank),
             "追加位置 {sheet_name:?}!{cell} 已有数据或公式，未覆盖"
         );
-        for merged in &sheet.merges {
+        if merges.is_empty() {
+            continue;
+        }
+        let (row, column) = parse_a1(cell).context("解析追加单元格地址失败")?;
+        let first = merges.partition_point(|((last_row, _), _, _)| *last_row < row);
+        for &((_, last_column), (first_row, first_column), merged) in &merges[first..] {
             anyhow::ensure!(
-                !address_in_merge(cell, merged)?,
+                row < first_row || column < first_column || column > last_column,
                 "追加位置 {sheet_name:?}!{cell} 位于既有合并区域 {merged} 内"
             );
         }
     }
     Ok(())
-}
-
-fn address_in_merge(cell: &str, merged: &str) -> Result<bool> {
-    let (row, column) = parse_a1(cell).context("解析追加单元格地址失败")?;
-    let (start, end) = merged.split_once(':').unwrap_or((merged, merged));
-    let (start_row, start_col) = parse_a1(start).context("解析合并区域起点失败")?;
-    let (end_row, end_col) = parse_a1(end).context("解析合并区域终点失败")?;
-    Ok(row >= start_row && row <= end_row && column >= start_col && column <= end_col)
 }
 
 fn probe_value_is_blank(value: &serde_json::Value) -> bool {
@@ -2245,7 +2389,7 @@ struct AppendSheetState {
     header_written: bool,
     headers: Vec<String>,
     next_row: usize,
-    keys_by_columns: std::collections::HashMap<Vec<usize>, BTreeSet<Vec<String>>>,
+    keys_by_columns: HashMap<Vec<usize>, HashSet<Vec<String>>>,
     appended_rows: Vec<Vec<String>>,
 }
 
@@ -2864,8 +3008,39 @@ fn cell_address(row: usize, mut col: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn append_validation_ignores_formula_results_but_keeps_literal_values_and_formulas(
-    ) -> anyhow::Result<()> {
+    fn append_scope_checks_merge_boundaries_with_unsorted_ranges() -> anyhow::Result<()> {
+        use super::*;
+        let sheet = SheetDump {
+            name: "Data".into(),
+            values: BTreeMap::new(),
+            formulas: BTreeMap::new(),
+            formula_status: String::new(),
+            merges: vec!["B10:D12".into(), "A1:C2".into(), "E5:F18".into()],
+            merge_status: String::new(),
+            comments: BTreeMap::new(),
+            comments_status: String::new(),
+            conditional_formatting: Vec::new(),
+            conditional_formatting_status: String::new(),
+            data_validations: Vec::new(),
+            data_validations_status: String::new(),
+        };
+        let write = |cell: &str| EditOperation::SetCellValue {
+            sheet: "Data".into(),
+            cell: cell.into(),
+            value: CellValue::Decimal("42".into()),
+        };
+        let sheets = std::slice::from_ref(&sheet);
+        validate_append_scope(&[write("B13"), write("G11"), write("E19")], sheets)?;
+        for (cell, range) in [("C2", "A1:C2"), ("D12", "B10:D12"), ("F18", "E5:F18")] {
+            let failure = validate_append_scope(&[write(cell)], sheets).unwrap_err();
+            assert!(failure.to_string().contains(range));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn append_validation_ignores_formula_results_but_keeps_literal_values_and_formulas()
+    -> anyhow::Result<()> {
         use super::*;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = std::env::temp_dir().join(format!(
@@ -2921,14 +3096,16 @@ mod tests {
             serde_json::json!({"type":"string","value":"7"}),
         );
         assert!(
-            validate_append_candidate(&plan.operations, &before, &after, &index, false, None).is_err()
+            validate_append_candidate(&plan.operations, &before, &after, &index, false, None)
+                .is_err()
         );
         after.sheets[0]
             .values
             .insert("A1".into(), before.sheets[0].values["A1"].clone());
         after.sheets[0].formulas.insert("D9".into(), "A1+2".into());
         assert!(
-            validate_append_candidate(&plan.operations, &before, &after, &index, false, None).is_err()
+            validate_append_candidate(&plan.operations, &before, &after, &index, false, None)
+                .is_err()
         );
         assert_eq!(fs::read(&path)?, original);
         assert!(!plan.output.exists());
@@ -3032,6 +3209,41 @@ pub struct DeleteDuplicatesRun {
     pub events: Vec<crate::engine_diag::DiagEvent>,
 }
 
+fn read_duplicate_task_sheets(path: &Path, group: &[&DedupTask]) -> Result<SelectedWorkbookCells> {
+    let names = group.iter().map(|task| task.source_ws.as_str()).collect();
+    read_selected_workbook_cells(path, &names)
+}
+
+fn snapshot_duplicate_edit(
+    path: &Path,
+    group: &[&DedupTask],
+    planned: &SelectedWorkbookCells,
+) -> Result<String> {
+    // A read-only scan does not need a file snapshot. For an edit, read the
+    // same selected sheets again after taking the hash to bind row positions
+    // to the exact source version checked by the commit.
+    let original_hash = crate::file_commit::sha256_file(path)?;
+    let observed = read_duplicate_task_sheets(path, group)?;
+    ensure!(
+        planned.sheets.len() == observed.sheets.len()
+            && planned.iso_dates == observed.iso_dates
+            && planned.date_1904 == observed.date_1904
+            && planned
+                .sheets
+                .iter()
+                .zip(&observed.sheets)
+                .all(|(before, after)| {
+                    before.name == after.name
+                        && before.values == after.values
+                        && before.formulas == after.formulas
+                        && before.formula_status == after.formula_status
+                        && before.merges == after.merges
+                }),
+        "本次处理的工作表在去重期间发生变化，请重新运行"
+    );
+    Ok(original_hash)
+}
+
 pub fn delete_duplicates_in_place(tasks: &[DedupTask]) -> Result<DeleteDuplicatesRun> {
     delete_duplicates_in_place_with_progress(tasks, |_| {})
 }
@@ -3110,27 +3322,7 @@ where
             run.issues.push(format!("{}：{message}", path.display()));
             continue;
         }
-        let original_hash = match crate::file_commit::sha256_file(&path) {
-            Ok(hash) => hash,
-            Err(error) => {
-                run.task_failed += group.len();
-                run.events.push(
-                    crate::engine_diag::DiagEvent::new(
-                        "sha256",
-                        crate::engine_diag::DiagStage::ReadSource,
-                        crate::engine_diag::DiagOutcome::Failed,
-                    )
-                    .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("{error:#}")),
-                );
-                run.issues.push(format!(
-                    "{}：读取源工作簿快照失败：{error:#}",
-                    path.display()
-                ));
-                continue;
-            }
-        };
-        let dump = match read_workbook(&path)
+        let dump = match read_duplicate_task_sheets(&path, &group)
             .with_context(|| format!("calamine 读取 {}", path.display()))
         {
             Ok(dump) => dump,
@@ -3163,48 +3355,13 @@ where
             .with_message("源工作簿读取完成"),
         );
 
-        let date_values = match date_iso_map(&path, &dump.sheets) {
-            Ok(values) => values,
-            Err(error) => {
-                run.task_failed += group.len();
-                run.events.push(
-                    crate::engine_diag::DiagEvent::new(
-                        "calamine",
-                        crate::engine_diag::DiagStage::ReadSource,
-                        crate::engine_diag::DiagOutcome::Failed,
-                    )
-                    .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("读取日期单元格失败：{error:#}")),
-                );
-                run.issues
-                    .push(format!("{}：读取日期单元格失败：{error:#}", path.display()));
-                continue;
-            }
-        };
-        let profile = match inspect_xlsx_profile(&path) {
-            Ok(profile) => profile,
-            Err(error) => {
-                run.task_failed += group.len();
-                run.events.push(
-                    crate::engine_diag::DiagEvent::new(
-                        "ooxml-patch",
-                        crate::engine_diag::DiagStage::ReadSource,
-                        crate::engine_diag::DiagOutcome::Failed,
-                    )
-                    .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("检查工作簿结构失败：{error:#}")),
-                );
-                run.issues
-                    .push(format!("{}：检查工作簿结构失败：{error:#}", path.display()));
-                continue;
-            }
-        };
-
+        let date_values = &dump.iso_dates;
         let mut operations = Vec::new();
         let mut task_failures = 0usize;
         let mut task_duplicate_rows = Vec::new();
         let mut surviving_rows_by_sheet = BTreeMap::<String, Vec<usize>>::new();
         for task in &group {
+            let task_started = Instant::now();
             let Some(sheet) = dump
                 .sheets
                 .iter()
@@ -3239,7 +3396,7 @@ where
                 .entry(sheet.name.clone())
                 .or_insert_with(|| (1..=used_row_count(sheet)).collect());
             let duplicate =
-                duplicate_rows_for_surviving_rows(sheet, &key_cols, surviving, &date_values);
+                duplicate_rows_for_surviving_rows(sheet, &key_cols, surviving, date_values);
             let duplicate_count = duplicate.len();
             append_duplicate_operations(
                 &mut operations,
@@ -3256,15 +3413,36 @@ where
                     keep
                 });
             }
-            task_duplicate_rows.push((task.row_no, sheet.name.clone(), duplicate_count));
+            task_duplicate_rows.push((
+                task.row_no, sheet.name.clone(), duplicate_count, task_started.elapsed(),
+            ));
         }
 
         let deleted_rows = task_duplicate_rows
             .iter()
-            .map(|(_, _, count)| *count)
+            .map(|(_, _, count, _)| *count)
             .sum::<usize>();
-        let mut changed = false;
+        let mut edit_engine = None;
         if !operations.is_empty() {
+            let preflight = snapshot_duplicate_edit(&path, &group, &dump)
+                .and_then(|hash| Ok((hash, inspect_xlsx_profile(&path)?)));
+            let (original_hash, profile) = match preflight {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    run.task_failed += group.len().saturating_sub(task_failures);
+                    run.events.push(
+                        crate::engine_diag::DiagEvent::new(
+                            "pytools-core",
+                            crate::engine_diag::DiagStage::ModifyWorkbook,
+                            crate::engine_diag::DiagOutcome::Failed,
+                        )
+                        .with_file(path.to_string_lossy().into_owned())
+                        .with_message(format!("准备去重写入失败：{error:#}")),
+                    );
+                    run.issues.push(format!("{}：准备去重写入失败：{error:#}", path.display()));
+                    continue;
+                }
+            };
             let mut plan = match make_plan(
                 &path,
                 &path,
@@ -3334,20 +3512,20 @@ where
                 &plan,
                 crate::inplace_edit::InPlaceEngine::Openpyxl,
             ) {
-                Ok(_) => match crate::file_commit::commit_validated_candidate(
-                    &candidate,
+                Ok(execution) => match crate::file_commit::commit_edit_execution(
+                    &execution,
                     &path,
                     &original_hash,
                 ) {
                     Ok(commit) => {
-                        changed = true;
+                        edit_engine = Some(execution.engine.to_string());
                         run.saved_books.push(commit.target.clone());
                         if let Some(notice) = commit.conflict_notice() {
                             run.issues.push(notice);
                         }
                         run.events.push(
                             crate::engine_diag::DiagEvent::new(
-                                "openpyxl",
+                                edit_engine.as_deref().unwrap_or("openpyxl"),
                                 crate::engine_diag::DiagStage::SaveOutput,
                                 crate::engine_diag::DiagOutcome::Ok,
                             )
@@ -3403,19 +3581,20 @@ where
         run.task_failed += task_failures;
         run.task_ok += task_duplicate_rows.len();
         run.deleted_rows += deleted_rows;
-        for (row_no, sheet, duplicate_count) in task_duplicate_rows {
+        for (row_no, sheet, duplicate_count, elapsed) in task_duplicate_rows {
             run.events.push(
                 crate::engine_diag::DiagEvent::new(
-                    if changed { "openpyxl" } else { "calamine" },
+                    edit_engine.as_deref().unwrap_or("calamine"),
                     crate::engine_diag::DiagStage::ModifyWorkbook,
                     crate::engine_diag::DiagOutcome::Ok,
                 )
                 .with_row(row_no)
                 .with_file(path.to_string_lossy().into_owned())
                 .with_sheet(sheet)
+                .with_elapsed_ms(elapsed.as_millis())
                 .with_message(format!(
                     "发现重复行 {duplicate_count} 行{}",
-                    if changed {
+                    if edit_engine.is_some() {
                         "，已就地删除"
                     } else {
                         "，未修改工作簿"
@@ -3444,18 +3623,7 @@ fn handle_legacy_xls_duplicate_delete(
         ));
         return;
     }
-    let original_hash = match crate::file_commit::sha256_file(path) {
-        Ok(hash) => hash,
-        Err(error) => {
-            run.task_failed += group.len();
-            run.issues.push(format!(
-                "{}：读取源工作簿快照失败：{error:#}",
-                path.display()
-            ));
-            return;
-        }
-    };
-    let dump = match read_workbook(path) {
+    let dump = match read_duplicate_task_sheets(path, group) {
         Ok(dump) => dump,
         Err(error) => {
             run.task_failed += group.len();
@@ -3472,6 +3640,7 @@ fn handle_legacy_xls_duplicate_delete(
     let mut task_duplicate_rows = Vec::new();
     let mut task_failures = 0usize;
     for task in group {
+        let task_started = Instant::now();
         let Some(sheet) = dump
             .sheets
             .iter()
@@ -3511,7 +3680,9 @@ fn handle_legacy_xls_duplicate_delete(
             current_row += 1;
             keep
         });
-        task_duplicate_rows.push((task.row_no, sheet.name.clone(), duplicate_positions.len()));
+        task_duplicate_rows.push((
+            task.row_no, sheet.name.clone(), duplicate_positions.len(), task_started.elapsed(),
+        ));
     }
     let deletions: Vec<(String, u32, u32)> = operations
         .iter()
@@ -3528,6 +3699,15 @@ fn handle_legacy_xls_duplicate_delete(
     let mut changed = false;
     let mut conflict_copy = false;
     if !deletions.is_empty() {
+        let original_hash = match snapshot_duplicate_edit(path, group, &dump) {
+            Ok(hash) => hash,
+            Err(error) => {
+                run.task_failed += task_duplicate_rows.len() + task_failures;
+                run.issues
+                    .push(format!("{}：读取源工作簿快照失败：{error:#}", path.display()));
+                return;
+            }
+        };
         let candidate = match legacy_xls_candidate_path(path) {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -3619,7 +3799,7 @@ fn handle_legacy_xls_duplicate_delete(
     if changed {
         run.deleted_rows += deleted_rows;
     }
-    for (row_no, sheet, duplicate_count) in task_duplicate_rows {
+    for (row_no, sheet, duplicate_count, elapsed) in task_duplicate_rows {
         run.events.push(
             crate::engine_diag::DiagEvent::new(
                 if changed || conflict_copy {
@@ -3633,6 +3813,7 @@ fn handle_legacy_xls_duplicate_delete(
             .with_row(row_no)
             .with_file(path.to_string_lossy().into_owned())
             .with_sheet(sheet)
+            .with_elapsed_ms(elapsed.as_millis())
             .with_message(format!(
                 "发现重复行 {duplicate_count} 行{}",
                 if changed {
@@ -3663,18 +3844,7 @@ fn handle_legacy_xls_duplicate_mark(
         ));
         return;
     }
-    let original_hash = match crate::file_commit::sha256_file(path) {
-        Ok(hash) => hash,
-        Err(error) => {
-            run.task_failed += group.len();
-            run.issues.push(format!(
-                "{}：读取源工作簿快照失败：{error:#}",
-                path.display()
-            ));
-            return;
-        }
-    };
-    let dump = match read_workbook(path) {
+    let dump = match read_duplicate_task_sheets(path, group) {
         Ok(dump) => dump,
         Err(error) => {
             run.task_failed += group.len();
@@ -3725,6 +3895,15 @@ fn handle_legacy_xls_duplicate_mark(
         .collect();
     let mut changed = false;
     if !marks.is_empty() {
+        let original_hash = match snapshot_duplicate_edit(path, group, &dump) {
+            Ok(hash) => hash,
+            Err(error) => {
+                run.task_failed += task_duplicate_rows.len() + task_failures;
+                run.issues
+                    .push(format!("{}：读取源工作簿快照失败：{error:#}", path.display()));
+                return;
+            }
+        };
         let candidate = match legacy_xls_candidate_path(path) {
             Ok(candidate) => candidate,
             Err(error) => {
@@ -3957,27 +4136,7 @@ where
             run.issues.push(format!("{}：{message}", path.display()));
             continue;
         }
-        let original_hash = match crate::file_commit::sha256_file(&path) {
-            Ok(hash) => hash,
-            Err(error) => {
-                run.task_failed += group.len();
-                run.events.push(
-                    crate::engine_diag::DiagEvent::new(
-                        "sha256",
-                        crate::engine_diag::DiagStage::ReadSource,
-                        crate::engine_diag::DiagOutcome::Failed,
-                    )
-                    .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("{error:#}")),
-                );
-                run.issues.push(format!(
-                    "{}：读取源工作簿快照失败：{error:#}",
-                    path.display()
-                ));
-                continue;
-            }
-        };
-        let dump = match read_workbook(&path)
+        let dump = match read_duplicate_task_sheets(&path, &group)
             .with_context(|| format!("calamine 读取 {}", path.display()))
         {
             Ok(dump) => dump,
@@ -4010,48 +4169,12 @@ where
             .with_elapsed_ms(book_read_started.elapsed().as_millis())
             .with_message("源工作簿读取完成"),
         );
-        let date_values = match date_iso_map(&path, &dump.sheets) {
-            Ok(values) => values,
-            Err(error) => {
-                run.task_failed += group.len();
-                run.events.push(
-                    crate::engine_diag::DiagEvent::new(
-                        "calamine",
-                        crate::engine_diag::DiagStage::ReadSource,
-                        crate::engine_diag::DiagOutcome::Failed,
-                    )
-                    .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("读取日期单元格失败：{error:#}")),
-                );
-                run.issues
-                    .push(format!("{}：读取日期单元格失败：{error:#}", path.display()));
-                continue;
-            }
-        };
-        let profile = match inspect_xlsx_profile(&path) {
-            Ok(profile) => profile,
-            Err(error) => {
-                run.task_failed += group.len();
-                run.events.push(
-                    crate::engine_diag::DiagEvent::new(
-                        "ooxml-patch",
-                        crate::engine_diag::DiagStage::ReadSource,
-                        crate::engine_diag::DiagOutcome::Failed,
-                    )
-                    .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("检查工作簿结构失败：{error:#}")),
-                );
-                run.issues
-                    .push(format!("{}：检查工作簿结构失败：{error:#}", path.display()));
-                continue;
-            }
-        };
-
+        let date_values = &dump.iso_dates;
         let mut operations = Vec::new();
         let mut marked_rows = BTreeMap::new();
         let mut task_failures = 0usize;
         let mut task_duplicate_rows = Vec::new();
-        for task in group {
+        for task in &group {
             let task_started = std::time::Instant::now();
             let Some(sheet) = dump
                 .sheets
@@ -4083,7 +4206,7 @@ where
             } else {
                 task.key_cols.clone()
             };
-            let duplicate = duplicate_rows_for_sheet(sheet, &key_cols, &date_values);
+            let duplicate = duplicate_rows_for_sheet(sheet, &key_cols, date_values);
             let marked =
                 append_unique_duplicate_marks(&mut operations, &mut marked_rows, sheet, duplicate);
             task_duplicate_rows.push((
@@ -4095,8 +4218,27 @@ where
         }
 
         let marked_rows = marked_rows.values().map(BTreeSet::len).sum::<usize>();
-        let mut changed = false;
+        let mut edit_engine = None;
         if !operations.is_empty() {
+            let preflight = snapshot_duplicate_edit(&path, &group, &dump)
+                .and_then(|hash| Ok((hash, inspect_xlsx_profile(&path)?)));
+            let (original_hash, profile) = match preflight {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    run.task_failed += task_duplicate_rows.len() + task_failures;
+                    run.events.push(
+                        crate::engine_diag::DiagEvent::new(
+                            "pytools-core",
+                            crate::engine_diag::DiagStage::ModifyWorkbook,
+                            crate::engine_diag::DiagOutcome::Failed,
+                        )
+                        .with_file(path.to_string_lossy().into_owned())
+                        .with_message(format!("准备去重写入失败：{error:#}")),
+                    );
+                    run.issues.push(format!("{}：准备去重写入失败：{error:#}", path.display()));
+                    continue;
+                }
+            };
             let mut plan = match make_plan(
                 &path,
                 &path,
@@ -4168,20 +4310,20 @@ where
                 &plan,
                 crate::inplace_edit::InPlaceEngine::Openpyxl,
             ) {
-                Ok(_) => match crate::file_commit::commit_validated_candidate(
-                    &candidate,
+                Ok(execution) => match crate::file_commit::commit_edit_execution(
+                    &execution,
                     &path,
                     &original_hash,
                 ) {
                     Ok(commit) => {
-                        changed = true;
+                        edit_engine = Some(execution.engine.to_string());
                         run.saved_books.push(commit.target.clone());
                         if let Some(notice) = commit.conflict_notice() {
                             run.issues.push(notice);
                         }
                         run.events.push(
                             crate::engine_diag::DiagEvent::new(
-                                mark_engine,
+                                edit_engine.as_deref().unwrap_or(mark_engine),
                                 crate::engine_diag::DiagStage::SaveOutput,
                                 crate::engine_diag::DiagOutcome::Ok,
                             )
@@ -4241,7 +4383,7 @@ where
         for (row_no, sheet, count, elapsed) in task_duplicate_rows {
             run.events.push(
                 crate::engine_diag::DiagEvent::new(
-                    if changed { mark_engine } else { "calamine" },
+                    edit_engine.as_deref().unwrap_or("calamine"),
                     crate::engine_diag::DiagStage::ModifyWorkbook,
                     crate::engine_diag::DiagOutcome::Ok,
                 )
@@ -4251,7 +4393,7 @@ where
                 .with_elapsed_ms(elapsed.as_millis())
                 .with_message(format!(
                     "发现重复行 {count} 行{}",
-                    if changed {
+                    if edit_engine.is_some() {
                         "，已就地标记"
                     } else {
                         "，未修改工作簿"

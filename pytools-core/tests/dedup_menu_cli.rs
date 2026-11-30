@@ -112,6 +112,7 @@ fn interactive_dedup_menu_routes_four_v2_actions_without_committing_edits() -> R
     let delete_stdout = String::from_utf8_lossy(&config_delete.stdout);
     assert!(delete_stdout.contains("执行成功"), "{delete_stdout}");
     assert!(delete_stdout.contains("删除重复行数：1"), "{delete_stdout}");
+    assert!(delete_stdout.contains("ok row=2 dedup_deleted=1"), "{delete_stdout}");
     assert!(
         delete_stdout.contains("已修改：1 个工作簿"),
         "{delete_stdout}"
@@ -468,11 +469,71 @@ fn interactive_dedup_append_repeated_run_filters_existing_target_rows() -> Resul
     assert!(second.status.success());
     let second_stdout = String::from_utf8_lossy(&second.stdout);
     assert!(!second_stdout.contains("确认提交上述追加"));
-    // 全部命中既有目标行：写入/追加数量为 0，按摘要规范不显示零值指标，
-    // 只保留过滤行数；目标工作簿保持字节不变（下方断言）。
+    // 全部命中既有目标行：汇总只保留过滤行数，逐行结果明确给出零追加。
+    // 目标工作簿也必须保持字节不变。
     assert!(second_stdout.contains("过滤重复行数：3"), "{second_stdout}");
+    assert!(
+        second_stdout.contains("ok row=2 appended=0 dedup_filtered=3"),
+        "{second_stdout}"
+    );
+    assert!(
+        second_stdout.contains("去重追加总计 任务成功=1 跳过=0 失败=0 追加=0 去重过滤=3 耗时="),
+        "{second_stdout}"
+    );
     assert_eq!(fs::read(&target)?, target_after_first);
     assert_eq!(fs::read(&source)?, source_before);
+    Ok(())
+}
+
+#[test]
+fn interactive_dedup_append_reports_each_config_row_once_for_a_shared_target() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_append_menu_config(
+        root.path(),
+        "fail_fast",
+        &[
+            ("首条规则", "source.xlsx", "target.xlsx"),
+            ("另一来源", "other.xlsx", "target.xlsx"),
+            ("重复配置", "source.xlsx", "target.xlsx"),
+        ],
+    )?;
+    let source = root.path().join("source.xlsx");
+    create_duplicate_source(&source)?;
+    fs::copy(&source, root.path().join("other.xlsx"))?;
+    create_initial_target(&root.path().join("target.xlsx"))?;
+    let output = run_menu(&config, "2\n3\n0\n")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "ok row=2 appended=1 dedup_filtered=2",
+        "ok row=3 appended=0 dedup_filtered=3",
+        "merged row=4",
+        "重复配置，已并入第 2 行",
+        "追加行数：1",
+        "过滤重复行数：5",
+        "去重追加总计 任务成功=2 跳过=1 失败=0 追加=1 去重过滤=5 耗时=",
+    ] {
+        assert!(stdout.contains(expected), "{stdout}");
+    }
+    assert_eq!(stdout.matches("去重追加总计").count(), 1);
+    assert!(stdout.find("merged row=4") < stdout.find("去重追加总计"));
+    let history = menu_history_json(root.path(), "2-3_")?;
+    assert_eq!(
+        history["task_stats"],
+        serde_json::json!({"succeeded": 2, "skipped": 1, "failed": 0})
+    );
+    assert_eq!(history["business_metrics"]["追加行数"], 1);
+    assert_eq!(history["business_metrics"]["过滤重复行数"], 5);
+    let events = read_2_3_events(root.path())?;
+    assert!(events.iter().any(|event| {
+        event["config_row"] == 2
+            && event["details"]["committed_appended_rows"] == 1
+            && event["details"]["duplicate_rows_filtered"] == 2
+            && event["details"]["planning_elapsed_ms"].is_number()
+    }));
+    assert!(events
+        .iter()
+        .any(|event| { event["config_row"] == 4 && event["details"]["status"] == "merged" }));
     Ok(())
 }
 
@@ -625,6 +686,16 @@ fn interactive_dedup_append_preserves_formula_cache_and_rich_features() -> Resul
     assert_eq!(untouched.comments, untouched_before.comments);
     assert_eq!(untouched.merges, untouched_before.merges);
     assert_eq!(fs::read(&source)?, source_before);
+    let target_after_append = fs::read(&target)?;
+    let repeat = run_menu_with_view(&config, "2\n3\n0\n", "developer")?;
+    assert!(repeat.status.success());
+    let repeated_report = output_json(&repeat)?;
+    assert_eq!(repeated_report[0]["execution"], "no_changes");
+    assert_eq!(repeated_report[0]["appended_rows"], 0);
+    assert_eq!(repeated_report[0]["duplicate_rows_filtered"], 3);
+    assert!(repeated_report[0]["execution_result"].is_null());
+    assert_eq!(fs::read(&target)?, target_after_append);
+    assert_eq!(fs::read(&source)?, source_before);
     Ok(())
 }
 
@@ -708,17 +779,7 @@ fn interactive_dedup_append_rejects_unknown_package_parts() -> Result<()> {
     let target = root.path().join("target.xlsx");
     create_duplicate_source(&source)?;
     create_initial_target(&target)?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&target)?;
-    let mut archive = zip::ZipWriter::new_append(file)?;
-    archive.start_file(
-        "xl/totally-unknown-feature/thing.xml",
-        zip::write::SimpleFileOptions::default(),
-    )?;
-    archive.write_all(b"<unknown/>")?;
-    archive.finish()?;
+    add_unknown_workbook_part(&target)?;
     let source_before = fs::read(&source)?;
     let target_before = fs::read(&target)?;
 
@@ -752,7 +813,60 @@ fn interactive_dedup_append_rejects_unknown_package_parts() -> Result<()> {
 }
 
 #[test]
-fn interactive_dedup_append_rejects_whitespace_header_mismatch() -> Result<()> {
+fn interactive_dedup_append_continues_to_another_target_when_configured() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_append_menu_config(
+        root.path(),
+        "continue",
+        &[
+            ("异常", "source.xlsx", "a-bad.xlsx"),
+            ("正常", "source.xlsx", "z-good.xlsx"),
+        ],
+    )?;
+    let bad = root.path().join("a-bad.xlsx");
+    let good = root.path().join("z-good.xlsx");
+    create_initial_target(&bad)?;
+    add_unknown_workbook_part(&bad)?;
+    create_initial_target(&good)?;
+    let bad_before = fs::read(&bad)?;
+    create_duplicate_source(&root.path().join("source.xlsx"))?;
+    let output = run_menu(&config, "2\n3\n0\n")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("failed row=2 appended=0")
+            && stdout.contains("「异常」a-bad.xlsx / Append"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ok row=3 appended=1 dedup_filtered=2")
+            && stdout.contains("「正常」z-good.xlsx / Append"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("去重追加总计 任务成功=1 跳过=0 失败=1 追加=1 去重过滤=2 耗时="),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(&bad)?, bad_before);
+    assert_eq!(read_workbook(&good)?.sheets[0].values["B3"]["value"], "B");
+    Ok(())
+}
+
+fn add_unknown_workbook_part(target: &Path) -> Result<()> {
+    let file = fs::OpenOptions::new().read(true).write(true).open(target)?;
+    let mut archive = zip::ZipWriter::new_append(file)?;
+    archive.start_file(
+        "xl/totally-unknown-feature/thing.xml",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    archive.write_all(b"<unknown/>")?;
+    archive.finish()?;
+    Ok(())
+}
+
+#[test]
+fn interactive_dedup_append_accepts_pytools_header_spacing_and_extra_target_columns() -> Result<()>
+{
     let root = TestDirectory::new()?;
     let config = create_dedup_config(root.path())?;
     let source = root.path().join("source.xlsx");
@@ -764,31 +878,42 @@ fn interactive_dedup_append_rejects_whitespace_header_mismatch() -> Result<()> {
     sheet.write_string(0, 0, " 源数据")?;
     sheet.write_string(0, 1, "ID")?;
     sheet.write_string(0, 2, "Value")?;
+    sheet.write_string(0, 3, "目标备注")?;
     sheet.write_string(1, 0, "existing")?;
+    sheet.write_string(1, 3, "保留备注")?;
     workbook.save(&target)?;
     let source_before = fs::read(&source)?;
-    let target_before = fs::read(&target)?;
-
     let menu_input = "2\n3\n0\n";
-    // 运行记录只在 developer 视图产出；菜单本身不再打印 JSON。
-    let output = run_menu_with_view(&config, &menu_input, "developer")?;
+    let output = run_menu(&config, menu_input)?;
     assert!(
         output.status.success(),
-        "header mismatch should skip the append task: {}",
+        "compatible headers should allow an append: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report = output_json(&output)?;
-    assert_eq!(report[0]["appended_rows"], 0);
-    assert_eq!(report[0]["task_ok"], 0);
-    assert!(report[0]["issues"].as_array().is_some_and(|issues| {
-        issues.iter().any(|issue| {
-            issue
-                .as_str()
-                .is_some_and(|message| message.contains("header_mismatch"))
-        })
-    }));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("「DedupMenu」target.xlsx / Append"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("prepare_elapsed=") && stdout.contains("总耗时="),
+        "{stdout}"
+    );
+    let locate = |line| stdout.find(line).with_context(|| format!("缺少 {line}：{stdout}"));
+    let reading = locate("读取 config_enabled=1")?;
+    let technology = locate("技术路径 ")?;
+    let result = locate("结果 总耗时=")?;
+    let row = locate("ok row=2 appended=2 dedup_filtered=1")?;
+    assert!(reading < technology && technology < result && result < row, "{stdout}");
+    let saved = read_workbook(&target)?;
+    let values = &saved.sheets[0].values;
+    assert_eq!(values["A1"]["value"], " 源数据");
+    assert_eq!(values["D1"]["value"], "目标备注");
+    assert_eq!(values["D2"]["value"], "保留备注");
+    assert_eq!(values["B3"]["value"], "A");
+    assert_eq!(values["B4"]["value"], "B");
+    assert!(!values.contains_key("D3"));
     assert_eq!(fs::read(&source)?, source_before);
-    assert_eq!(fs::read(&target)?, target_before);
     Ok(())
 }
 
@@ -1087,6 +1212,18 @@ fn capability_for(plan: &ExcelEditPlan) -> BackendCapability {
 }
 
 fn create_dedup_config(root: &Path) -> Result<PathBuf> {
+    create_append_menu_config(
+        root,
+        "fail_fast",
+        &[("DedupMenu", "source.xlsx", "target.xlsx")],
+    )
+}
+
+fn create_append_menu_config(
+    root: &Path,
+    error_policy: &str,
+    configured_tasks: &[(&str, &str, &str)],
+) -> Result<PathBuf> {
     let config = root.join("config.xlsx");
     let mut workbook = rust_xlsxwriter::Workbook::new();
     {
@@ -1101,7 +1238,7 @@ fn create_dedup_config(root: &Path) -> Result<PathBuf> {
                 root.join("output").to_string_lossy().into_owned(),
             ),
             ("日志目录", root.join("logs").to_string_lossy().into_owned()),
-            ("错误策略", "fail_fast".to_owned()),
+            ("错误策略", error_policy.to_owned()),
         ]
         .iter()
         .enumerate()
@@ -1126,18 +1263,24 @@ fn create_dedup_config(root: &Path) -> Result<PathBuf> {
         for (column, header) in headers.iter().enumerate() {
             tasks.write_string(0, column as u16, *header)?;
         }
-        let values = [
-            "是".to_owned(),
-            "DedupMenu".to_owned(),
-            root.join("source.xlsx").to_string_lossy().into_owned(),
-            "Commented".to_owned(),
-            "2".to_owned(),
-            root.join("target.xlsx").to_string_lossy().into_owned(),
-            "Append".to_owned(),
-            "追加".to_owned(),
-        ];
-        for (column, value) in values.iter().enumerate() {
-            tasks.write_string(1, column as u16, value.as_str())?;
+        for (row, &(name, source, target)) in configured_tasks.iter().enumerate() {
+            let source = root.join(source);
+            let target = root.join(target);
+            let source = source.to_string_lossy();
+            let target = target.to_string_lossy();
+            let values = [
+                "是",
+                name,
+                &source,
+                "Commented",
+                "2",
+                &target,
+                "Append",
+                "追加",
+            ];
+            for (column, value) in values.iter().enumerate() {
+                tasks.write_string((row + 1) as u32, column as u16, *value)?;
+            }
         }
     }
     workbook.save(&config)?;

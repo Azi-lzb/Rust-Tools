@@ -1,0 +1,273 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1052,20 +1052,25 @@
+     }
+ 
+     pub fn set_column_width(&mut self, sheet_name: &str, column: u32, width: f64) -> Result<()> {
++        let sheet = self.sheet(sheet_name)?.clone();
++        let xml = part_text(&self.parts, &sheet.part)?;
++        let xml = Self::set_column_width_xml(&xml, column, width)?;
++        self.set_part_text(&sheet.part, &xml)
++    }
++
++    fn set_column_width_xml(xml: &str, column: u32, width: f64) -> Result<String> {
+         ensure!((1..=16_384).contains(&column), "column outside XLSX limits");
+         ensure!(
+             width.is_finite() && (0.0..=255.0).contains(&width),
+             "invalid column width"
+         );
+-        let sheet = self.sheet(sheet_name)?.clone();
+-        let mut xml = part_text(&self.parts, &sheet.part)?;
+-        let doc = Document::parse(&xml).context("parse worksheet XML")?;
++        let doc = Document::parse(xml).context("parse worksheet XML")?;
+         let root = doc.root_element();
+-        let prefix = element_prefix(xml.as_str(), root)?;
++        let prefix = element_prefix(xml, root)?;
+         let cols = root
+             .children()
+             .find(|n| n.is_element() && n.tag_name().name() == "cols");
+-        if let Some(cols) = cols {
++        let patched = if let Some(cols) = cols {
+             if let Some(col) = cols.children().find(|n| {
+                 n.is_element()
+                     && n.tag_name().name() == "col"
+@@ -1076,8 +1081,8 @@
+                         .and_then(|x| x.parse::<u32>().ok())
+                         .is_some_and(|max| max >= column)
+             }) {
+-                xml = replace_node(
+-                    &xml,
++                replace_node(
++                    xml,
+                     col,
+                     "",
+                     &BTreeMap::from([
+@@ -1085,16 +1090,16 @@
+                         ("customWidth".to_owned(), "1".to_owned()),
+                     ]),
+                     &BTreeSet::new(),
+-                )?;
++                )?
+             } else {
+                 let child = format!("<{prefix}col min=\"{column}\" max=\"{column}\" width=\"{}\" customWidth=\"1\"/>", format_number(width));
+-                xml = insert_child_ordered(&xml, "cols", &child, Some("sheetData"), &["col"])?;
++                insert_child_ordered(xml, "cols", &child, Some("sheetData"), &["col"])?
+             }
+         } else {
+             let child = format!("<{prefix}cols><{prefix}col min=\"{column}\" max=\"{column}\" width=\"{}\" customWidth=\"1\"/></{prefix}cols>", format_number(width));
+-            xml = insert_root_child_before(&xml, &child, "sheetData")?;
+-        }
+-        self.set_part_text(&sheet.part, &xml)
++            insert_root_child_before(xml, &child, "sheetData")?
++        };
++        Ok(patched)
+     }
+ 
+     pub fn set_row_height(&mut self, sheet_name: &str, row: u32, height: f64) -> Result<()> {
+--- a/src/xls_conversion.rs
++++ b/src/xls_conversion.rs
+@@ -726,29 +726,13 @@
+         for (sheet_name, reference, cache) in &formula_cache_patches {
+             editor.set_formula_cache(sheet_name, reference, cache.clone())?;
+         }
+-        for &(sheet_name, layout) in &print_settings {
+-            if let Some(setup) = &layout.setup {
+-                write_print_setup(&mut editor, sheet_name, setup).with_context(|| {
+-                    format!("preserve print settings on worksheet {sheet_name:?}")
+-                })?;
+-            }
+-            write_manual_page_breaks(&mut editor, sheet_name, layout).with_context(|| {
+-                format!("preserve manual page breaks on worksheet {sheet_name:?}")
+-            })?;
+-            write_print_display_options(&mut editor, sheet_name, layout).with_context(|| {
+-                format!("preserve print options and header/footer on worksheet {sheet_name:?}")
+-            })?;
+-        }
+-        for (sheet_name, column, width) in &column_width_patches {
+-            if imported_columns.contains_upper(sheet_name, *column) {
+-                continue;
+-            }
+-            // Exact XML-level width passthrough: rust_xlsxwriter quantizes
+-            // widths through a u32 pixel step and cannot store the BIFF value.
+-            editor
+-                .set_column_width(sheet_name, *column, *width)
+-                .with_context(|| format!("set column width on worksheet {sheet_name:?}"))?;
+-        }
++        patch_print_and_column_layout(
++            &mut editor,
++            &sheet_names,
++            &print_settings,
++            &column_width_patches,
++            &imported_columns,
++        )?;
+         imported_columns.apply(&mut editor)?;
+         let mut layout_styles = BTreeMap::new();
+         if let Some(data) = &workbook_data {
+@@ -932,19 +916,89 @@
+     }
+ }
+ 
++// Print and width edits operate on worksheet metadata. Remove the unchanged
++// sheetData payload while applying them so each edit only parses the layout.
++fn patch_print_and_column_layout(
++    editor: &mut XlsxEditor,
++    sheet_names: &[String],
++    print_settings: &[(&str, &SheetPrintLayout)],
++    widths: &[(String, u32, f64)],
++    imported_columns: &crate::xls_upper_column_conversion::ImportedColumns,
++) -> Result<()> {
++    let mut by_sheet = BTreeMap::<&str, Vec<(u32, f64)>>::new();
++    for (sheet_name, column, width) in widths {
++        if !imported_columns.contains_upper(sheet_name, *column) {
++            by_sheet
++                .entry(sheet_name)
++                .or_default()
++                .push((*column, *width));
++        }
++    }
++    for sheet in sheet_names {
++        let print = print_settings
++            .iter()
++            .find_map(|(name, layout)| (*name == sheet).then_some(*layout));
++        let widths = by_sheet
++            .get(sheet.as_str())
++            .map(Vec::as_slice)
++            .unwrap_or_default();
++        if print.is_none() && widths.is_empty() {
++            continue;
++        }
++        let part = editor.sheet(sheet)?.part.clone();
++        let xml = crate::part_text(&editor.parts, &part)?;
++        let data = worksheet_data_inner(&xml)?;
++        let mut layout_xml = crate::replace_range(&xml, data.clone(), "");
++        if let Some(print) = print {
++            if let Some(setup) = &print.setup {
++                layout_xml = write_print_setup(&layout_xml, setup)
++                    .with_context(|| format!("preserve print settings on worksheet {sheet:?}"))?;
++            }
++            layout_xml = write_manual_page_breaks(&layout_xml, print)
++                .with_context(|| format!("preserve manual page breaks on worksheet {sheet:?}"))?;
++            layout_xml = write_print_display_options(&layout_xml, print).with_context(|| {
++                format!("preserve print options and header/footer on worksheet {sheet:?}")
++            })?;
++        }
++        for &(column, width) in widths {
++            layout_xml = XlsxEditor::set_column_width_xml(&layout_xml, column, width)
++                .with_context(|| format!("set column width on worksheet {sheet:?}"))?;
++        }
++        let empty = worksheet_data_inner(&layout_xml)?;
++        ensure!(
++            empty.is_empty(),
++            "layout edit unexpectedly added worksheet data"
++        );
++        let patched = crate::replace_range(&layout_xml, empty, &xml[data]);
++        editor.set_part_text(&part, &patched)?;
++    }
++    Ok(())
++}
++
++fn worksheet_data_inner(xml: &str) -> Result<std::ops::Range<usize>> {
++    let document = roxmltree::Document::parse(xml).context("parse generated worksheet layout")?;
++    let data = document
++        .root_element()
++        .children()
++        .find(|node| node.has_tag_name((crate::MAIN_NS, "sheetData")))
++        .context("generated worksheet has no sheetData")?;
++    let span = data.range();
++    let start = crate::start_tag_end(xml, span.start)?;
++    if start == span.end {
++        return Ok(start..start); // Self-closing sheetData in a sheet with no rows.
++    }
++    let end = start
++        + xml[start..span.end]
++            .rfind("</")
++            .context("missing sheetData end tag")?;
++    Ok(start..end)
++}
++
+ /// Overlay qualified print options without causing the writer to create an
+ /// unrelated pageSetup record. The writer already supplies the legacy text.
+-fn write_print_display_options(
+-    editor: &mut XlsxEditor,
+-    sheet_name: &str,
+-    print: &SheetPrintLayout,
+-) -> Result<()> {
++fn write_print_display_options(xml: &str, print: &SheetPrintLayout) -> Result<String> {
+     let adjust_header_footer = needs_header_footer_overlay(print);
+-    if !print.print_headings && !print.print_gridlines && !adjust_header_footer {
+-        return Ok(());
+-    }
+-    let part = editor.sheet(sheet_name)?.part.clone();
+-    let mut xml = crate::part_text(&editor.parts, &part)?;
++    let mut xml = xml.to_owned();
+     if print.print_headings || print.print_gridlines {
+         let attrs = [
+             ("headings", print.print_headings),
+@@ -966,7 +1020,7 @@
+     if adjust_header_footer {
+         xml = write_extended_header_footer(&xml, print)?;
+     }
+-    editor.set_part_text(&part, &xml)
++    Ok(xml)
+ }
+ 
+ fn write_extended_header_footer(xml: &str, print: &SheetPrintLayout) -> Result<String> {
+@@ -1023,11 +1077,7 @@
+ }
+ 
+ /// Replace generated page setup using the source flags and qualified defaults.
+-fn write_print_setup(
+-    editor: &mut XlsxEditor,
+-    sheet_name: &str,
+-    setup: &PageSetupRecord,
+-) -> Result<()> {
++fn write_print_setup(xml: &str, setup: &PageSetupRecord) -> Result<String> {
+     const NO_COLOR: u16 = 0x0008;
+     const DRAFT: u16 = 0x0010;
+     const PRINT_NOTES: u16 = 0x0020;
+@@ -1078,8 +1128,7 @@
+         attributes.insert("orientation".to_owned(), "portrait".to_owned());
+     }
+ 
+-    let part = editor.sheet(sheet_name)?.part.clone();
+-    let mut xml = crate::part_text(&editor.parts, &part)?;
++    let mut xml = xml.to_owned();
+     let document = roxmltree::Document::parse(&xml).context("parse generated worksheet")?;
+     let existing = document
+         .root_element()
+@@ -1099,21 +1148,13 @@
+             crate::sheet_order(),
+         )?;
+     }
+-    editor.set_part_text(&part, &xml)
+-}
+-
+-fn write_manual_page_breaks(
+-    editor: &mut XlsxEditor,
+-    sheet_name: &str,
+-    layout: &SheetPrintLayout,
+-) -> Result<()> {
++    Ok(xml)
++}
++
++fn write_manual_page_breaks(xml: &str, layout: &SheetPrintLayout) -> Result<String> {
+     let rows = layout.row_breaks.as_deref().unwrap_or_default();
+     let columns = layout.column_breaks.as_deref().unwrap_or_default();
+-    if rows.is_empty() && columns.is_empty() {
+-        return Ok(());
+-    }
+-    let part = editor.sheet(sheet_name)?.part.clone();
+-    let mut xml = crate::part_text(&editor.parts, &part)?;
++    let mut xml = xml.to_owned();
+     for (element, breaks) in [("rowBreaks", rows), ("colBreaks", columns)] {
+         if breaks.is_empty() {
+             continue;
+@@ -1140,7 +1181,7 @@
+             crate::sheet_order(),
+         )?;
+     }
+-    editor.set_part_text(&part, &xml)
++    Ok(xml)
+ }
+ 
+ fn add_printer_fields(attributes: &mut BTreeMap<String, String>, setup: &PageSetupRecord) {

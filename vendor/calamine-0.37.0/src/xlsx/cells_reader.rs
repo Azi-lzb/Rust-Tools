@@ -628,7 +628,7 @@ fn read_v<'s>(
             let id = atoi_simd::parse::<usize, true, false>(style.as_bytes()).unwrap_or(0);
             ctx.formats.get(id)
         }
-        None => Some(&CellFormat::Other),
+        None => ctx.formats.first().or(Some(&CellFormat::Other)),
     };
     match type_attr {
         Some("s") => {

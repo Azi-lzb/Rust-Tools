@@ -55,6 +55,13 @@ pub enum XlsError {
     },
     /// Continue Record is too short
     ContinueRecordTooShort,
+    /// Invalid column range in a MulRK record.
+    InvalidMulRkRange {
+        /// First column.
+        first: u16,
+        /// Last column.
+        last: u16,
+    },
     /// End of stream
     EoStream(&'static str),
 
@@ -109,6 +116,9 @@ impl std::fmt::Display for XlsError {
                 f,
                 "Continued record too short while reading extended string"
             ),
+            XlsError::InvalidMulRkRange { first, last } => {
+                write!(f, "Invalid MulRK column range {first}..={last}")
+            }
             XlsError::EoStream(s) => write!(f, "End of stream '{s}'"),
             XlsError::InvalidFormula { stack_size } => {
                 write!(f, "Invalid formula (stack size: {stack_size})")
@@ -150,11 +160,15 @@ pub struct XlsOptions {
     pub force_codepage: Option<u16>,
     /// Row to use as header
     pub header_row: HeaderRow,
+    /// Record the original 0.37.0 rendering of supported BIFF8 formulas
+    /// whose cross-sheet references or comparison operators decode differently.
+    pub compare_legacy_biff8_formulas: bool,
 }
 
 struct SheetData {
     range: Range<Data>,
     formula: Range<String>,
+    legacy_formulas: BTreeMap<(u32, u32), String>,
     merge_cells: Vec<Dimensions>,
     dimensions: Option<Dimensions>,
 }
@@ -217,6 +231,22 @@ impl<RS: Read + Seek> Xls<RS> {
         debug!("xls parsed");
 
         Ok(xls)
+    }
+
+    /// Return the cell coordinates, legacy text and corrected text from the opt-in comparison.
+    pub fn legacy_biff8_formula_corrections<'a>(
+        &'a self,
+        name: &str,
+    ) -> impl Iterator<Item = ((u32, u32), &'a str, &'a str)> + 'a {
+        self.sheets.get(name).into_iter().flat_map(|sheet| {
+            sheet
+                .legacy_formulas
+                .iter()
+                .filter_map(|(&position, legacy)| {
+                    let fixed = sheet.formula.get_value(position)?;
+                    Some((position, legacy.as_str(), fixed.as_str()))
+                })
+        })
     }
 
     /// Returns the inclusive used bounds, including BIFF's stored dimensions
@@ -517,6 +547,7 @@ impl<RS: Read + Seek> Xls<RS> {
         let mut strings = Vec::new();
         let mut defined_names = Vec::new();
         let mut xtis = Vec::new();
+        let mut internal_books = Vec::new();
         let mut formats = BTreeMap::new();
         let mut xfs = Vec::new();
         let mut biff = Biff::Biff8; // Binary Interchange File Format (BIFF) version
@@ -574,6 +605,10 @@ impl<RS: Read + Seek> Xls<RS> {
                     0x0018 => defined_names.push(parse_lbl(&r, &encoding, biff)?),
                     // ExternSheet (MS-XLS 2.4.106)
                     0x0017 => xtis.extend(parse_extern_sheet(&r, biff)),
+                    // SupBook: only a workbook's own sheets are safe for the comparison.
+                    0x01AE if self.options.compare_legacy_biff8_formulas => {
+                        internal_books.push(r.data.len() == 4 && r.data[2..] == [1, 4]);
+                    }
                     // SST (MS-XLS 2.4.265)
                     0x00FC => strings = parse_sst(&mut r, &encoding)?,
                     #[cfg(feature = "picture")]
@@ -637,6 +672,7 @@ impl<RS: Read + Seek> Xls<RS> {
             let records = RecordIter { stream: sh };
             let mut cells = Vec::new();
             let mut formulas = Vec::new();
+            let mut legacy_formulas = BTreeMap::new();
             let mut fmla_pos = (0, 0);
             let mut merge_cells = Vec::new();
             let mut dimensions = None;
@@ -718,6 +754,7 @@ impl<RS: Read + Seek> Xls<RS> {
                             &xtis,
                             &encoding,
                             biff,
+                            None,
                         )
                         .unwrap_or_else(|e| {
                             debug!("{e}");
@@ -726,6 +763,25 @@ impl<RS: Read + Seek> Xls<RS> {
                                  for cell ({row}, {col}): {e:?}"
                             )
                         });
+                        if self.options.compare_legacy_biff8_formulas
+                            && matches!(biff, Biff::Biff8)
+                            && !fmla.starts_with("Unrecognised formula ")
+                        {
+                            if let Some(legacy) = parse_formula(
+                                &r.data[20..],
+                                &fmla_sheet_names,
+                                &defined_names,
+                                &xtis,
+                                &encoding,
+                                biff,
+                                Some(&internal_books),
+                            )
+                            .ok()
+                            .filter(|legacy| legacy != &fmla)
+                            {
+                                legacy_formulas.insert(fmla_pos, legacy);
+                            }
+                        }
                         formulas.push(Cell::new(fmla_pos, fmla));
                     }
                     _ => (),
@@ -738,6 +794,7 @@ impl<RS: Read + Seek> Xls<RS> {
                 SheetData {
                     range,
                     formula,
+                    legacy_formulas,
                     merge_cells,
                     dimensions,
                 },
@@ -985,7 +1042,7 @@ fn parse_mul_rk(
 ) -> Result<(), XlsError> {
     if r.len() < 6 {
         return Err(XlsError::Len {
-            typ: "rk",
+            typ: "MulRK",
             expected: 6,
             found: r.len(),
         });
@@ -994,11 +1051,17 @@ fn parse_mul_rk(
     let row = read_u16(r);
     let col_first = read_u16(&r[2..]);
     let col_last = read_u16(&r[r.len() - 2..]);
-
-    if r.len() != 6 + 6 * (col_last - col_first + 1) as usize {
+    if col_first > col_last || col_last >= 256 {
+        return Err(XlsError::InvalidMulRkRange {
+            first: col_first,
+            last: col_last,
+        });
+    }
+    let expected = 6 + 6 * usize::from(col_last - col_first + 1);
+    if r.len() != expected {
         return Err(XlsError::Len {
-            typ: "rk",
-            expected: 6 + 6 * (col_last - col_first + 1) as usize,
+            typ: "MulRK",
+            expected,
             found: r.len(),
         });
     }
@@ -1491,6 +1554,17 @@ fn push_biff8_sheet(
     Ok(())
 }
 
+fn check_comparable_biff8_sheet(ixti: u16, xtis: &[Xti], books: &[bool]) -> Result<(), XlsError> {
+    if xtis.get(usize::from(ixti)).is_some_and(|xti| {
+        xti.itab_first >= 0
+            && xti.itab_first == xti._itab_last
+            && books.get(xti._isup_book as usize) == Some(&true)
+    }) {
+        return Ok(());
+    }
+    Err(XlsError::WorksheetNotFound(format!("local XTI {ixti}")))
+}
+
 /// Formula parsing
 ///
 /// Does not implement ALL possibilities, only Area are parsed
@@ -1582,6 +1656,7 @@ fn parse_formula(
     xtis: &[Xti],
     encoding: &XlsEncoding,
     biff: Biff,
+    legacy_internal_books: Option<&[bool]>,
 ) -> Result<String, XlsError> {
     let is_pre_biff8 = matches!(biff, Biff::Biff2 | Biff::Biff3 | Biff::Biff4 | Biff::Biff5);
     let mut stack = Vec::new();
@@ -1591,10 +1666,23 @@ fn parse_formula(
     while !rgce.is_empty() {
         let ptg = rgce[0];
         rgce = &rgce[1..];
+        if legacy_internal_books.is_some()
+            && !matches!(ptg,
+                0x03..=0x0e | 0x12..=0x17 | 0x19 | 0x1d..=0x1f |
+                0x21 | 0x22 | 0x24 | 0x25 | 0x3a | 0x3b |
+                0x41 | 0x42 | 0x44 | 0x45 | 0x5a | 0x5b |
+                0x61 | 0x62 | 0x64 | 0x65 | 0x7a | 0x7b
+            )
+        {
+            return Err(XlsError::Unrecognized {
+                typ: "local formula comparison token",
+                val: ptg,
+            });
+        }
         match ptg {
             0x3a | 0x5a | 0x7a => {
                 // PtgRef3d
-                if !is_pre_biff8 {
+                if !is_pre_biff8 && legacy_internal_books.is_none() {
                     if rgce.len() < 6 {
                         return Err(XlsError::Len {
                             expected: 6,
@@ -1609,6 +1697,9 @@ fn parse_formula(
                     continue;
                 }
                 let ixti = read_u16(&rgce[0..2]);
+                if let Some(books) = legacy_internal_books {
+                    check_comparable_biff8_sheet(ixti, xtis, books)?;
+                }
                 let rowu = read_u16(&rgce[2..]);
                 let colu = read_u16(&rgce[4..]);
                 let sh = xtis
@@ -1626,12 +1717,16 @@ fn parse_formula(
                 if colu & 1 != 0 {
                     formula.push('$');
                 }
-                write!(&mut formula, "{}", rowu + 1).unwrap();
+                if legacy_internal_books.is_some() {
+                    write!(&mut formula, "{}", u32::from(rowu) + 1).unwrap();
+                } else {
+                    write!(&mut formula, "{}", rowu + 1).unwrap();
+                }
                 rgce = &rgce[6..];
             }
             0x3b | 0x5b | 0x7b => {
                 // PtgArea3d
-                if !is_pre_biff8 {
+                if !is_pre_biff8 && legacy_internal_books.is_none() {
                     if rgce.len() < 10 {
                         return Err(XlsError::Len {
                             expected: 10,
@@ -1648,6 +1743,9 @@ fn parse_formula(
                     continue;
                 }
                 let ixti = read_u16(&rgce[0..2]);
+                if let Some(books) = legacy_internal_books {
+                    check_comparable_biff8_sheet(ixti, xtis, books)?;
+                }
                 stack.push(formula.len());
                 formula.push_str(sheets.get(ixti as usize).map_or("#REF", |s| &**s));
                 formula.push('!');
@@ -1706,6 +1804,8 @@ fn parse_formula(
                     0x09 => "<",
                     0x0A => "<=",
                     0x0B => "=",
+                    0x0C if legacy_internal_books.is_some() => ">",
+                    0x0D if legacy_internal_books.is_some() => ">=",
                     0x0C => ">=",
                     0x0D => ">",
                     0x0E => "<>",
@@ -1749,6 +1849,14 @@ fn parse_formula(
                 };
                 let consumed =
                     read_unicode_string_no_cch(encoding, &rgce[1..], cch as usize, &mut formula)?;
+                if legacy_internal_books.is_some()
+                    && formula[stack[stack.len() - 1] + 1..].contains('"')
+                {
+                    return Err(XlsError::Unrecognized {
+                        typ: "quoted formula comparison literal",
+                        val: ptg,
+                    });
+                }
                 formula.push('\"');
                 rgce = &rgce[1 + consumed..];
             }
@@ -1853,6 +1961,9 @@ fn parse_formula(
                         (iftab, argc)
                     }
                 };
+                if legacy_internal_books.is_some() && iftab == 255 {
+                    return Err(XlsError::IfTab(iftab));
+                }
                 if stack.len() < argc {
                     return Err(XlsError::StackLen);
                 }

@@ -1,8 +1,8 @@
 //! Rust implementation of PyCode's configuration-driven batch file rename (3-3).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Local;
-use excel_reader::{read_workbook, uses_1904_date_system, SheetDump};
+use excel_reader::{SheetDump, read_workbook, uses_1904_date_system};
 use serde::Serialize;
 use serde_json::Value;
 use std::io;

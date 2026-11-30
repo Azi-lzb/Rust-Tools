@@ -31,7 +31,7 @@ pub(crate) fn append_run_log(
         row("信息","配置文件",String::new(),result.config_path.as_ref().map_or_else(||"默认配置不存在，可使用直接函数及兼容旧别名。".into(),|path|path.display().to_string())),
         row("信息","汇总统计",String::new(),format!("源文件 {} 个；参与源表 {} 张；输出模板页 {} 张；{counts}。",result.source_count,result.source_sheet_count,result.template_sheet_count)),
         row("信息","计算耗时",String::new(),format!("{:.3} 秒（不含结果保存）",result.duration_seconds)),
-        row("信息","计算约定",String::new(),"SUM/AVG/WAVG/SUMPRODUCT/RATIO空白按0；AVG分母为有效源文件总数；空白利率的权重仍进入加权分母；WAVG区域按位置配对且总权重为0报错；SUMPRODUCT先逐文件相乘再求和；RATIO为分子合计除以分母合计，分母合计0报错；MAX/MIN忽略空白、真实0有效，全空0不代表真实极值；COUNT空白不计、真实0计数；输出仅为结果值。".into()),
+        row("信息","计算约定",String::new(),"非数值文字视为空白，SUM/AVG/WAVG/SUMPRODUCT/RATIO按0计算，COUNT不计数、MAX/MIN忽略；AVG分母为有效源文件总数；空白利率的权重仍进入加权分母；WAVG权重合计0（含正负抵消）时留空并加批注；SUMPRODUCT先逐文件相乘再求和；RATIO为分子合计除以分母合计，0/0留空并加批注，非0/0报错；真实0有效，全空极值0不代表真实极值；模板普通Excel公式保留并由Excel重算；来源错误值或公式无缓存时CLI列出错误位置。".into()),
     ];
     for (name, target) in &result.function_bindings {
         let signature = registry

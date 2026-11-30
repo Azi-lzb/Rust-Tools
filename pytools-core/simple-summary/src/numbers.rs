@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 pub struct Number {
     pub value: BigDecimal,
     pub blank: bool,
+    pub coerced_text: bool,
 }
 
 impl Number {
@@ -16,12 +17,14 @@ impl Number {
         Self {
             value: BigDecimal::zero(),
             blank: true,
+            coerced_text: false,
         }
     }
     pub fn present(value: BigDecimal) -> Self {
         Self {
             value,
             blank: false,
+            coerced_text: false,
         }
     }
 }
@@ -50,10 +53,10 @@ pub fn parse_text(value: &str) -> std::result::Result<Number, String> {
     ).unwrap()
     });
     if !pattern.is_match(numeric) {
-        return Err(format!(
-            "无法将“{}”解析成数字，非空文字不能按0处理。",
-            value.chars().take(100).collect::<String>()
-        ));
+        return Ok(Number {
+            coerced_text: true,
+            ..Number::blank()
+        });
     }
     let mut number: BigDecimal = numeric
         .replace(',', "")

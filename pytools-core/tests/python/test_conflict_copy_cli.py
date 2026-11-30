@@ -61,6 +61,8 @@ def main():
             + (f" shutil.copyfile({str(newer)!r}, {str(target)!r})\n" if change_source else "")
             + (" Path(request['output']).write_bytes(b'BROKEN CONTAINER')\n" if corrupt == "unreadable" else
                " import openpyxl\n b=openpyxl.load_workbook(request['output'])\n b.active['A1']='CORRUPTED NON-TARGET HEADER'\n b.save(request['output']);b.close()\n" if corrupt else "")
+            + (" raise w.WorkerError('saved_output_validation_failed','injected candidate validation failure')\n"
+               if corrupt else "")
             + " return result\n"
             "w._apply=controlled\n"
             "sys.exit(w.main())\n", encoding="utf-8")

@@ -14,7 +14,7 @@ Rust-Tools 独立维护现有 PyTools 业务和仓库内 Excel-Core。Rust 负�
 - 核心主路径不依赖 Office、WPS、LibreOffice、COM 或 UNO。
 - 公式计算、同类别格式转换及未来 Windows COM 修改只能作为独立、显式选择的可选能力；其不可用不影响读取、新建和其他业务路径。
 - 公式计算按平台路由：Windows 由随包 pywin32 worker 调用 Microsoft Excel 或 WPS COM；Linux 的 1-4 使用 LibreOffice Calc。1-4 先由 Rust/OOXML 将校验区域复制到隔离临时工作簿副本，再由 LO Calc 打开副本、计算并保存缓存，最后由 Calamine 读取结果。LO 在此链路中允许保存重算后的临时副本；这属于公式计算，不等于将 LO 用作通用读取、新建、修改或格式转换引擎。当前只有 1-4 可调用 Linux LO；其他功能未经明确任务不得接入。各平台须检查计算完成状态、保存结果并核验关键公式。
-- `.xls → .xlsx` 格式转换只由 Windows 随包 pywin32 worker 调用 Microsoft Excel/WPS COM 完成；Linux 不提供该转换，不得改用 LibreOffice 或值重建冒充格式转换。需要 Openpyxl/OOXML 修改 `.xls` 的功能，应先让用户在 Windows 转为 `.xlsx`。其他格式转换仍按各自已验证路由单独登记。
+- 4-4 的 BIFF8 XLS 格式转换按下表的平台路由执行。需要 Openpyxl/OOXML 处理 `.xls` 的功能可先通过 4-4 转换副本。其他格式转换按各自已验证路由登记，禁止使用 LibreOffice 或值重建冒充格式转换。
 - PDF、纸张渲染、打印机输出和跨类别转换不在当前迁移范围。打印只写页面设置。
 - 外部 Worker 是独立进程，主程序启动时不检查外部引擎。用户显式触发时才检查依赖；缺失/失败不能阻塞纯 Rust 主路径，未验证输出不得报告成功。
 - 未来 ExcelModifier 可选接入 Microsoft Excel COM、WPS 表格 COM 两个独立 Windows 后端：优先使用 pywin32 / `win32com.client` 与工作簿级 JSON IPC，Excel 使用 `Excel.Application`，WPS 优先验证 `KET.Application`。二者使用独立 EngineId 和 capability 证据，按真实 COM 激活及具体操作验收；不能仅凭软件已安装判定可用。显式选择不可用后端须报错，不静默切换。COM 不提供 Reader/Writer，也不进入 Linux 依赖；不使用 Rust COM、PyO3 或 FFI。只有端到端测量证实 IPC 为瓶颈后才评估替代通信方式。
@@ -141,7 +141,8 @@ Rust 业务规则、统计和结果判定始终由 Rust 承担。普通读取用
 | 5-1 至 5-7 的专用业务修改 | 按 PyCode 实际入口和输入格式路由：PyCode 对 `.xls` 使用 COM 的功能可实现对应的专用 pywin32 Excel/WPS COM 操作；`.xlsx` 默认走 Openpyxl/OOXML，只有 PyCode 对该功能确有 COM 分支时才对齐该专用分支。每项均须独立实现和验收，不是通用修改器 | 不支持 COM；按具体功能的 Openpyxl/OOXML 能力处理 `.xlsx`，`.xls` 先在 Windows 处理或通过 4-4 转成 `.xlsx` |
 | 其他既有 BIFF `.xls` 修改，且功能需要 Openpyxl/OOXML | 先由用户通过 4-4 转成 `.xlsx`，再修改 | 不支持；先在 Windows 转成 `.xlsx` 再使用 |
 | 4-5 按配置改 Sheet 名，输入为 BIFF `.xls` | 专用 pywin32 worker 调用 Excel/WPS COM 改名；不是通用 COM 编辑能力 | 不支持；可先在 Windows 通过 4-4 转为 `.xlsx`，再使用 4-5 |
-| `.xls → .xlsx` 格式转换 | pywin32 调用 Microsoft Excel/WPS COM，批次复用会话 | 不支持；提示用户在 Windows 转换 |
+| 4-4 普通 BIFF8 XLS → XLSX 自动路由 | ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全） | ASPOSE RUST → Aspose .NET → Rust 转换（全） |
+| 4-4 含 VBA 的 BIFF8 XLS → XLSM 自动路由 | ASPOSE RUST → Aspose .NET → Rust 转换（全） | ASPOSE RUST → Aspose .NET → Rust 转换（全） |
 | `.xlsx` 扩展名但内容不是 OOXML ZIP | OLE/BIFF `.xls` 内容仅改了 `.xlsx` 后缀时，复制到隔离目录并暂存为 `.xls`，由 pywin32 调用 Excel/WPS COM `SaveAs`；COM FileFormat 必须确认是旧 Excel BIFF。其他无法识别的非 ZIP 内容明确拒绝 | 不支持；先在 Windows 正确转换为 OOXML `.xlsx` |
 | 1-4 命名校验区域重算 | pywin32 调用 Microsoft Excel/WPS COM，在隔离副本上计算 | LibreOffice Calc，在 OOXML 复制好的隔离校验副本上计算并保存缓存；之后由 Calamine 提取结果 |
 
@@ -149,8 +150,8 @@ Rust 业务规则、统计和结果判定始终由 Rust 承担。普通读取用
 
 - Calamine 负责普通值读取；OOXML 专属字段由定点补读补充，不重复整簿读取。新建 XLSX 走 `rust_xlsxwriter` + 必要 OOXML；既有 OOXML XLSX 修改走 Openpyxl + 必要 OOXML，均不承载 PyTools 业务规则。
 - Windows COM 可用于已实现的 1-4 公式计算、4-4 格式转换、4-5 专用 `.xls` Sheet 改名，以及经本轮明确授权后逐项开发的 5-1 至 5-7 功能专用业务操作；5-x 业务 COM 路径必须对应 PyCode 功能，不能扩成通用修改器，并逐项注明实现和验收状态。LO 当前只按 Linux 1-4 公式计算任务调用；其保存仅作用于已准备好的临时重算副本。两种引擎都不是未授权功能的隐式回退。Windows COM 应优先复用批次会话，并兼容 WPS `KET.Application`。
-- Linux 不支持一般 `.xls` 修改、4-5 `.xls` 改名或 `.xls → .xlsx` 转换；需要 Openpyxl/OOXML 修改 `.xls` 时，先让用户在 Windows 通过 4-4 转换。Linux 有公式计算需求时使用用户提供的隔离 LibreOffice 环境；不能把 LO 当成格式转换器。
-- 4-4 的输入须检查容器而不能只看后缀；用户要求的格式另存由 Windows COM `SaveAs` 执行，真实类型及输出可读性须验证。当前针对 `.xlsx` 后缀的非 ZIP 输入，只自动识别并处理 OLE/BIFF `.xls` 内容；未知或其他容器不做猜测。
+- Linux 上的一般 `.xls` 修改和 4-5 工作表改名须先通过 4-4 转换副本。Linux 公式计算按已验收的专用路由调用用户提供的隔离 LibreOffice 环境。
+- 4-4 须核验输入的实际容器和输出可读性。含 VBA 的自动转换只交付保留 VBA 项目的 XLSM。Aspose .NET 执行 XLSM 另存时保留源 VBA 项目并核验工作簿和工作表代码名，转换过程不显式重算公式。Windows 的 XLSX 规范另存由 Excel/WPS COM `SaveAs` 执行。遇到 `.xlsx` 后缀的非 ZIP 输入，仅自动处理确认属于 OLE/BIFF `.xls` 的文件。
 - 当前差距必须如实登记：4-4 的容器识别及 `.xlsx` `SaveAs` 行为须按实际代码核验；Linux 公式计算只在已接入并验证的功能上可用；4-5 `.xls` COM 路径本轮以 Excel.Application 完成样本验收，WPS 仍待单独验收；4-5 的 `.xlsx` 改名已接入 Linux 通用 Openpyxl worker，继续执行候选校验、公式缓存保护和源快照安全提交，无法安全改写的动态引用拒绝提交；合成回归不代表麒麟或 deb 安装验收；其他存量功能需依 §9.1 隔离对拍逐项迁移，不因本表推断为已验收。
 
 统一决策要求：
@@ -299,7 +300,7 @@ OOXML 是补丁/缺失元数据层，不是主力完整读写库。必须使用 
 5. **再定点对齐**：以 PyCode 作为业务行为参考，修复 Rust-Tools 的差异后，用相同副本、配置和场景重跑两侧，确认差异收敛且源文件安全。若 PyCode 的行为会破坏本项目明确要求保护的公式、合并区域、样式或业务数据，不照搬破坏行为；记录该差异并保持保护，必要时交由用户决定。
 6. **留存证据**：保存测试覆盖矩阵、真实输出/关键摘要、输入备份位置、产物比较结果、引擎路由、已知差异及未运行项目。报告要区分“实现/静态检查”“合成测试”“用户样本对拍”和“人工验收”；不能将菜单可达、编译成功或已有测试用例等同于功能对齐。
 
-平常的定点问题仍只验证用户指定功能及必要依赖；不因此自动扩大为全项目审计。普通字体、边框等细微外观差异不是普遍阻塞项，但不得把公式丢失、合并区域丢失、样式整体损坏或业务数据变化归类为普通外观差异。未运行的验证如实记录；Rust 编译、运行和测试须按根 AGENTS.md 获得明确授权。
+平常的定点问题仍只验证用户指定功能及必要依赖；不因此自动扩大为全项目审计。普通字体、边框等细微外观差异不是普遍阻塞项，但不得把公式丢失、合并区域丢失、样式整体损坏或业务数据变化归类为普通外观差异。Rust 编译、运行和测试按根 `AGENTS.md` 的常规授权和当前任务限制执行。未运行的验证如实记录。
 
 - **跨引擎浮点值不得要求位精确相等**：§6.3 的真实 S2 对拍中，rust_xlsxwriter 与 Python `repr` 序列化存在 1 ULP 差异（约 17,580 格中 23 格，集中于一列）。跨引擎/跨实现的浮点值按相对容差不大于 `1e-15` 比较，或先按业务约定归一为十进制字符串再比较；容差与十进制精度须写入该功能契约。该规则适用于 `excel-reader`、`excel-editor` 及其他跨引擎对拍与验收。SHA-256 逐格摘要只用于同一引擎的前后状态比较，不得用于跨引擎浮点值判等。依据：第二份独立基准报告附录“实际 S2 写入：浮点末位（1 ULP）序列化差异”。
 - **读取适配器必须声明值解释口径**：Direct OOXML `CellValueProvider` 返回原始缓存值（bool 为 1/0、日期为序列号、错误值为缓存字符串）；Calamine 返回解释后的 bool/datetime/error 类型。适配器登记必须写明原始缓存或解释类型、日期/错误值及空值语义；声明前不得把另一口径作为替换读取路径的对拍基线。依据：第二份独立基准报告 `type_error_edge_probe` 及附录“取值口径差异”。

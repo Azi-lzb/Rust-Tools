@@ -3,11 +3,17 @@ name = "excel-io-baseline"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "excel-io-baseline"
 
 [workspace]
 
+[[bin]]
+name = "xls_simple_probe"
+path = "src/xls_simple_probe/main.rs"
+
 [dependencies]
 calamine = "=0.37.0"
+excel-xls-simple = { path = "../../../../../crates/excel-xls-simple" }
 rust_xlsxwriter = "=0.101.0"
 serde_json = "1"
 sha2 = "0.10"
@@ -20,3 +26,4 @@ xlsx_model = { package = "betteroffice-xlsx-model", path = "../../../../../vendo
 calamine = { path = "../../../../../vendor/calamine-0.37.0" }
 umya-spreadsheet = { path = "../../../../../vendor/umya-spreadsheet-3.1.1" }
 betteroffice-xlsx-model = { path = "../../../../../vendor/betteroffice-xlsx-model" }
+betteroffice-xlsx-calc = { path = "../../../../../vendor/betteroffice-xlsx-calc" }

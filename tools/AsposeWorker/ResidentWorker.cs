@@ -188,8 +188,11 @@ internal static class ResidentWorker
                 input = Path.GetFullPath(input); output = Path.GetFullPath(output);
                 if (string.Equals(input, output, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                     throw new ArgumentException("Input and candidate must differ");
-                if (!new[] { ".xls", ".xlsx" }.Contains(Path.GetExtension(input).ToLowerInvariant()) || Path.GetExtension(output).ToLowerInvariant() != ".xlsx")
-                    throw new NotSupportedException("Only XLS/XLSX input and XLSX candidate supported");
+                string inputExtension = Path.GetExtension(input).ToLowerInvariant();
+                string outputExtension = Path.GetExtension(output).ToLowerInvariant();
+                bool saveMacroWorkbook = method == "Convert" && inputExtension == ".xls" && outputExtension == ".xlsm";
+                if (!saveMacroWorkbook && (inputExtension is not (".xls" or ".xlsx") || outputExtension != ".xlsx"))
+                    throw new NotSupportedException("Only XLS/XLSX input and XLSX candidate supported, or XLS to XLSM for Convert");
                 if (File.Exists(output) || Directory.Exists(output)) throw new IOException("Candidate already exists");
                 using var operationDocument = OperationFile(q, method);
                 var requestedOperations = method == "Modify" ? operationDocument?.RootElement ?? q.GetProperty("operations") : default;
@@ -201,7 +204,10 @@ internal static class ResidentWorker
                 if (method == "Modify" && PlanOperations.NeedsInputValues(requestedOperations)) plans.SetInput(input, wb);
                 attempts += importPaths.Length;
                 plans.LoadImports(importPaths);
-                if (wb.HasMacro) throw new NotSupportedException("Macro preservation has not been validated");
+                if (wb.HasMacro && !saveMacroWorkbook)
+                    throw new NotSupportedException("A macro workbook requires XLS to XLSM conversion");
+                if (saveMacroWorkbook && !wb.HasMacro)
+                    throw new NotSupportedException("No VBA project found in XLS input");
                 var sourceSheets = wb.Worksheets.Cast<Worksheet>().Select(s => s.Name).ToArray();
                 int sourceActive = wb.Worksheets.ActiveSheetIndex;
                 FormulaCachePolicy.PreserveStoredStyles(wb);
@@ -226,7 +232,7 @@ internal static class ResidentWorker
                         else Apply(op, wb, runId!, id!);
                     }
                 }
-                else wb.CalculateFormula();
+                else if (!saveMacroWorkbook) wb.CalculateFormula();
                 double transformMs = elapsed.Elapsed.TotalMilliseconds - loadMs;
                 // Snapshot task-owned business sheets before SDK serialization.
                 // Empty templates remain business sheets. Keep the original
@@ -262,7 +268,7 @@ internal static class ResidentWorker
                 using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     ownedCandidate = output;
-                    wb.Save(file, SaveFormat.Xlsx);
+                    wb.Save(file, saveMacroWorkbook ? SaveFormat.Xlsm : SaveFormat.Xlsx);
                 }
                 double saveMs = elapsed.Elapsed.TotalMilliseconds - loadMs - transformMs;
                 // Preserve exact SDK Save bytes before the existing preservation passes.

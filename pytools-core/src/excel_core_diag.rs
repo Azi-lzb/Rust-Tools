@@ -184,6 +184,7 @@ mod tests {
             output: PathBuf::from("target.xlsx"),
             elapsed_ms: 120,
             route_decisions: Vec::new(),
+            validation_receipt: None,
             attempts: vec![BackendAttempt {
                 engine: EngineId::UmyaSpreadsheet,
                 outcome,

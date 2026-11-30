@@ -61,11 +61,17 @@ fn interactive_archive_menu_routes_all_five_workflows() -> Result<()> {
     assert_menu_success(&date_preview, "PT-8-1")?;
     assert!(String::from_utf8_lossy(&date_preview.stdout).contains("6  归档整理"));
     assert!(String::from_utf8_lossy(&date_preview.stdout).contains("按日期归档预览"));
-    // 分组摘要的耗时行在 stderr（含「耗时：」），stdout 保留菜单文本。
+    let terminal = String::from_utf8_lossy(&date_preview.stderr);
+    assert!(terminal.contains("读取 files_selected=1"), "{terminal}");
+    assert!(terminal.contains("技术路径 Calamine / Rust 文件系统 / rust_xlsxwriter"), "{terminal}");
+    assert!(terminal.contains("结果 总耗时=") && terminal.contains("status=ok"), "{terminal}");
+    let totals = terminal
+        .lines()
+        .last()
+        .context("archive batch total missing")?;
     assert!(
-        !String::from_utf8_lossy(&date_preview.stderr).contains("耗时"),
-        "{}",
-        String::from_utf8_lossy(&date_preview.stderr)
+        totals.contains("总计 文件成功=1 跳过=0 失败=0") && totals.contains("耗时="),
+        "{terminal}"
     );
     assert_eq!(fs::read(&date_source)?, b"date preview source");
     let date_history = read_history(&log_dir, "PT-8-1_")?;

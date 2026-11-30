@@ -52,7 +52,7 @@ fn v2_configuration_menu_routes_all_three_quick_actions_without_starting_a_deskt
             "--config",
             config.to_string_lossy().as_ref(),
             "--log-view",
-            "off",
+            "user",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -77,6 +77,15 @@ fn v2_configuration_menu_routes_all_three_quick_actions_without_starting_a_deskt
         String::from_utf8_lossy(&result.stderr)
     );
     let stdout = String::from_utf8_lossy(&result.stdout);
+    let sections = terminal
+        .lines()
+        .filter_map(|line| {
+            ["读取 ", "技术路径 ", "结果 总耗时="]
+                .into_iter()
+                .find(|part| line.contains(&format!("] {part}")))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sections, ["读取 ", "技术路径 ", "结果 总耗时="].repeat(3), "{terminal}");
     assert!(
         stdout.contains("  7  配置与快捷操作"),
         "main menu missing configuration/quick-actions option: {stdout}"

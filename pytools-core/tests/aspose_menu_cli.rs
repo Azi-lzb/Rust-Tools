@@ -155,6 +155,13 @@ fn calc_choice_is_before_template_and_cancel_keeps_configuration() -> Result<()>
     assert_ok(&out);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("选择本次计算模式"), "{text}");
+    if cfg!(windows) {
+        assert!(text.contains("2 Excel/WPS COM（1× 基准）"), "{text}");
+        assert!(text.contains("3 BetterOffice（0.04× 快）"), "{text}");
+    } else {
+        assert!(text.contains("3 BetterOffice（本平台耗时待测）"), "{text}");
+        assert!(!text.contains("2 Excel/WPS COM"), "{text}");
+    }
     assert!(!text.contains("选择按模板校验区域提取校验的模板工作簿"), "{text}");
     assert!(!r.join("output").exists());
     assert_eq!(before, fs::read(c)?);
@@ -172,9 +179,22 @@ fn calculation_menu_uses_configured_automatic_engine() -> Result<()> {
     )?;
     assert_ok(&out);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("默认 BetterOffice"), "{text}");
+    assert!(text.contains("1 自动路由（BetterOffice"), "{text}");
     assert!(!text.contains("  4  Aspose"), "{text}");
     assert!(history(&r).is_ok(), "{text}");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn calculation_menu_previews_com_when_configuration_selects_it() -> Result<()> {
+    let directory = root("com-route-preview")?;
+    let config = config(&directory, "com")?;
+    let out = menu(&directory, &config, "1\n5\n0\n0\n")?;
+    assert_ok(&out);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 自动路由（当前配置直接使用 Excel/WPS COM）"), "{text}");
+    assert!(!directory.join("output").exists());
     Ok(())
 }
 

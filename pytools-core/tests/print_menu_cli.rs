@@ -80,6 +80,16 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
         String::from_utf8_lossy(&print_run.stderr)
     );
     let print_stdout = String::from_utf8_lossy(&print_run.stdout);
+    assert!(print_stdout.contains("目标组内有 XLS 源时，整组自动由 Rust 生成 XLSX"));
+    if cfg!(windows) {
+        assert!(print_stdout.contains("1 Openpyxl（1× 基准）"));
+        assert!(print_stdout.contains("2 Rust（XLSX 1.18× 慢；XLS 1× 基准）"));
+        assert!(print_stdout.contains("3 Excel/WPS COM 补版式（XLS 19.71× 慢）"));
+        assert!(print_stdout.contains("50 文件批次单轮，打印 mode 1"));
+    } else {
+        assert!(print_stdout.contains("1 Openpyxl（本平台耗时待测）"));
+        assert!(!print_stdout.contains("3 Excel/WPS COM 补版式"));
+    }
     assert!(!print_stdout.contains("输入 y/yes/是"), "{print_stdout}");
     assert!(
         print_stdout.contains("按配置生成静态打印文件：执行成功")
@@ -92,6 +102,10 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
         .find(|line| line.contains("按配置生成静态打印文件：执行成功"))
         .context("done line missing")?;
     assert!(starts_with_timestamp(done_line), "{done_line}");
+    assert!(
+        print_stdout.contains("按配置生成静态打印文件总计 任务成功=1 跳过=0 失败=0 保存工作簿=1"),
+        "{print_stdout}"
+    );
     let history_path = fs::read_dir(root.path().join("logs"))?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .find(|path| {

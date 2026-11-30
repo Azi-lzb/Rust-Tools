@@ -1,5 +1,5 @@
 //! Explicit Aspose.Words conversion, isolated from the spreadsheet Worker.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use excel_aspose::{
     AsposeDocumentBackend, CandidateDocument, DocumentConverterEngine, WorkbookRequest,
     WorkerConfig,
@@ -43,7 +43,10 @@ fn command() -> Result<(PathBuf, Vec<String>)> {
                 } else {
                     "workers/aspose-words/AsposeWordsWorker"
                 });
-            ensure!(exe.is_file(), "未配置 Aspose.Words Worker；请设置 RUSTTOOLS_ASPOSE_WORDS_EXE，或 RUSTTOOLS_ASPOSE_DOTNET + RUSTTOOLS_ASPOSE_WORDS_DLL");
+            ensure!(
+                exe.is_file(),
+                "未配置 Aspose.Words Worker；请设置 RUSTTOOLS_ASPOSE_WORDS_EXE，或 RUSTTOOLS_ASPOSE_DOTNET + RUSTTOOLS_ASPOSE_WORDS_DLL"
+            );
             Ok((exe, vec!["--stdio".into()]))
         }
     }
@@ -171,10 +174,13 @@ fn digest(text: &str) -> String {
 }
 fn evaluation_paragraph(text: &str) -> bool {
     // Read-only comparison exclusions, never physically removed from output.
-    matches!(text, "Evaluation Only. Created with Aspose.Words. Copyright 2003-2026 Aspose Pty Ltd." |
-        "Created with an evaluation copy of Aspose.Words. To remove all limitations, you can use Free Temporary License  HYPERLINK \"https://products.aspose.com/words/temporary-license/\" https://products.aspose.com/words/temporary-license/" |
-        "Created with an evaluation copy of Aspose.Words. To remove all limitations, you can use Free Temporary License https://products.aspose.com/words/temporary-license/" |
-        "This document was truncated here because it was created in the Evaluation Mode.")
+    matches!(
+        text,
+        "Evaluation Only. Created with Aspose.Words. Copyright 2003-2026 Aspose Pty Ltd."
+            | "Created with an evaluation copy of Aspose.Words. To remove all limitations, you can use Free Temporary License  HYPERLINK \"https://products.aspose.com/words/temporary-license/\" https://products.aspose.com/words/temporary-license/"
+            | "Created with an evaluation copy of Aspose.Words. To remove all limitations, you can use Free Temporary License https://products.aspose.com/words/temporary-license/"
+            | "This document was truncated here because it was created in the Evaluation Mode."
+    )
 }
 fn validate_paragraphs(actual: Vec<String>, expected: &[String], ordered: bool) -> Result<()> {
     let mut hashes = Vec::new();

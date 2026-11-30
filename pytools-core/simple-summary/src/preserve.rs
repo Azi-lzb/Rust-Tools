@@ -6,6 +6,37 @@
 use crate::{model::Result, package::*};
 use std::collections::{BTreeMap, BTreeSet};
 
+fn result_cell(text: &str, node: roxmltree::Node<'_, '_>, value: Option<f64>) -> String {
+    // Retain the original qualified tag, namespace declarations and attributes.
+    // A prefixed worksheet need not declare a default spreadsheet namespace.
+    let raw = &text[node.range()];
+    let end = raw.find('>').unwrap();
+    let mut opening = raw[..end].trim_end_matches('/').to_string();
+    if let Some(kind) = node
+        .attributes()
+        .find(|attribute| attribute.namespace().is_none() && attribute.name() == "t")
+    {
+        let range = kind.range();
+        opening.replace_range(
+            range.start - node.range().start..range.end - node.range().start,
+            "",
+        );
+    }
+    let qualified = raw[1..]
+        .split(|character: char| character.is_whitespace() || matches!(character, '/' | '>'))
+        .next()
+        .unwrap();
+    let value_tag = qualified
+        .rsplit_once(':')
+        .map_or_else(|| "v".to_string(), |(prefix, _)| format!("{prefix}:v"));
+    match value {
+        Some(number) => {
+            format!("{opening} t=\"n\"><{value_tag}>{number:.15e}</{value_tag}></{qualified}>")
+        }
+        None => format!("{opening}/>"),
+    }
+}
+
 fn attribute_edit(
     text: &str,
     node: roxmltree::Node<'_, '_>,
@@ -430,37 +461,32 @@ fn copy_comments(
 pub(crate) fn merge(
     mut original: Package,
     generated: Package,
-    values: &BTreeMap<(String, String), f64>,
+    values: &BTreeMap<(String, String), Option<f64>>,
     comment_sheets: &BTreeSet<String>,
     log_start: u32,
 ) -> Result<Package> {
     let old_sheets = sheets(&original)?;
     let new_sheets = sheets(&generated)?;
+    let mut has_formulas = false;
     for (ordinal, old) in old_sheets.iter().enumerate() {
-        if old.name == "运行日志" {
-            continue;
-        }
         let text = xml(&original, &old.part)?;
         let doc = document(&text)?;
         let mut edits = Vec::new();
         for node in doc.descendants().filter(|node| node.has_tag_name("c")) {
             let coordinate = node.attribute("r").unwrap_or("");
-            if let Some(value) = values.get(&(old.name.clone(), coordinate.into())) {
-                // Reuse the original style, metadata and extension attributes.
-                let attrs = node
-                    .attributes()
-                    .filter(|attribute| attribute.name() != "t")
-                    .map(|attribute| {
-                        format!(" {}=\"{}\"", attribute.name(), escape(attribute.value()))
-                    })
-                    .collect::<String>();
-                edits.push((
-                    node.range(),
-                    format!("<c{attrs} t=\"n\"><v>{value:.15e}</v></c>"),
-                ));
+            if children(node, "f").next().is_some() {
+                has_formulas = true;
+                for cached in children(node, "v") {
+                    edits.push((cached.range(), String::new()));
+                }
+            } else if let Some(value) = values.get(&(old.name.clone(), coordinate.into())) {
+                edits.push((node.range(), result_cell(&text, node, *value)));
             }
         }
         original.insert(old.part.clone(), edited(text, edits).into_bytes());
+        if old.name == "运行日志" {
+            continue;
+        }
         if comment_sheets.contains(&old.name) {
             let new = new_sheets
                 .iter()
@@ -643,11 +669,37 @@ pub(crate) fn merge(
             }
         }
     }
+    let calc = format!(
+        "<calcPr calcMode=\"auto\" fullCalcOnLoad=\"{}\" forceFullCalc=\"{}\"/>",
+        u8::from(has_formulas),
+        u8::from(has_formulas)
+    );
     if let Some(node) = doc.descendants().find(|node| node.has_tag_name("calcPr")) {
-        edits.push((
-            node.range(),
-            "<calcPr calcMode=\"auto\" fullCalcOnLoad=\"0\" forceFullCalc=\"0\"/>".into(),
-        ));
+        edits.push((node.range(), calc));
+    } else if has_formulas {
+        let late = doc
+            .root_element()
+            .children()
+            .filter(|node| node.is_element())
+            .find(|node| {
+                matches!(
+                    node.tag_name().name(),
+                    "oleSize"
+                        | "customWorkbookViews"
+                        | "pivotCaches"
+                        | "smartTagPr"
+                        | "smartTagTypes"
+                        | "webPublishing"
+                        | "fileRecoveryPr"
+                        | "webPublishObjects"
+                        | "extLst"
+                )
+            });
+        let position = late
+            .map(|node| node.range().start)
+            .or_else(|| workbook.rfind("</"))
+            .ok_or_else(|| failure("无效workbook结束标记"))?;
+        edits.push((position..position, calc));
     }
     original.insert(
         "xl/workbook.xml".into(),

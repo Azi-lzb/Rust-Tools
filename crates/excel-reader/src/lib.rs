@@ -4,7 +4,7 @@ use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{Read, Write},
     ops::Range,
@@ -719,8 +719,48 @@ fn merges_for(
     }
 }
 
+/// A selected worksheet view with typed cell data, stored formula text,
+/// merge ranges, and calendar dates derived from the same value read.
+pub struct SelectedWorkbookCells {
+    pub sheets: Vec<SheetDump>,
+    pub iso_dates: HashMap<(String, String), String>,
+    pub date_1904: bool,
+}
+
+/// Read only the named worksheets. Missing names are omitted. Unselected
+/// worksheets and OOXML comments, validation and formatting are not read.
+pub fn read_selected_workbook_cells(
+    path: impl AsRef<Path>,
+    names: &BTreeSet<&str>,
+) -> Result<SelectedWorkbookCells> {
+    read_matching_workbook_cells(path, |name| names.contains(name))
+}
+
+/// Apply the worksheet name predicate in workbook order before opening
+/// worksheet contents. Only matching worksheets contribute cell data.
+pub fn read_matching_workbook_cells(
+    path: impl AsRef<Path>,
+    matches: impl Fn(&str) -> bool,
+) -> Result<SelectedWorkbookCells> {
+    let mut iso_dates = HashMap::new();
+    let (dump, date_1904) = read_workbook_impl(path.as_ref(), Some(&matches), &mut iso_dates)?;
+    Ok(SelectedWorkbookCells {
+        sheets: dump.sheets,
+        iso_dates,
+        date_1904,
+    })
+}
+
 pub fn read_workbook(path: impl AsRef<Path>) -> Result<WorkbookDump> {
-    let path = path.as_ref();
+    let (dump, _) = read_workbook_impl(path.as_ref(), None, &mut HashMap::new())?;
+    Ok(dump)
+}
+
+fn read_workbook_impl(
+    path: &Path,
+    selected: Option<&dyn Fn(&str) -> bool>,
+    iso_dates: &mut HashMap<(String, String), String>,
+) -> Result<(WorkbookDump, bool)> {
     validate_legacy_xls_signature(path)?;
     let started = std::time::Instant::now();
     let mut workbook =
@@ -731,13 +771,16 @@ pub fn read_workbook(path: impl AsRef<Path>) -> Result<WorkbookDump> {
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xlam"))
         .unwrap_or(false);
-    let metadata_by_sheet = if is_ooxml {
+    let metadata_by_sheet = if is_ooxml && selected.is_none() {
         extract_ooxml_metadata(path)?
     } else {
         BTreeMap::new()
     };
     let mut sheets = Vec::new();
     for name in names {
+        if selected.is_some_and(|matches| !matches(&name)) {
+            continue;
+        }
         let range = workbook
             .worksheet_range(&name)
             .with_context(|| format!("read values for {name}"))?;
@@ -745,13 +788,22 @@ pub fn read_workbook(path: impl AsRef<Path>) -> Result<WorkbookDump> {
         let mut values = BTreeMap::new();
         for (local_row, local_col, value) in range.cells() {
             if let Some(v) = value_json(value) {
-                values.insert(
-                    coord(
-                        start_row as usize + local_row,
-                        start_col as usize + local_col,
-                    ),
-                    v,
-                );
+                let address = coord(start_row as usize + local_row, start_col as usize + local_col);
+                if selected.is_some() {
+                    if let Data::DateTime(datetime) = value {
+                        if datetime.is_datetime() {
+                            let (year, month, day, hour, minute, second, millisecond) =
+                                datetime.to_ymd_hms_milli();
+                            iso_dates.insert(
+                                (name.clone(), address.clone()),
+                                format!(
+                                    "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millisecond:03}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                values.insert(address, v);
             }
         }
         let (formulas, formula_status) = match workbook.worksheet_formula(&name) {
@@ -779,7 +831,16 @@ pub fn read_workbook(path: impl AsRef<Path>) -> Result<WorkbookDump> {
             conditional_formatting_status,
             data_validations,
             data_validations_status,
-        ) = if is_ooxml {
+        ) = if selected.is_some() {
+            (
+                BTreeMap::new(),
+                "not_requested".to_owned(),
+                Vec::new(),
+                "not_requested".to_owned(),
+                Vec::new(),
+                "not_requested".to_owned(),
+            )
+        } else if is_ooxml {
             let metadata = metadata_by_sheet
                 .get(&name)
                 .with_context(|| format!("OOXML metadata missing for sheet {name}"))?;
@@ -817,12 +878,21 @@ pub fn read_workbook(path: impl AsRef<Path>) -> Result<WorkbookDump> {
             data_validations_status,
         });
     }
-    Ok(WorkbookDump {
-        schema_version: 3,
-        reader: "calamine",
-        elapsed_ms: started.elapsed().as_millis(),
-        sheets,
-    })
+    let date_1904 = match (&workbook, selected) {
+        (Sheets::Xlsx(_), Some(_)) if is_ooxml => read_ooxml_1904_date_system(path)?,
+        (Sheets::Xls(reader), Some(_)) => reader.has_1904_epoch(),
+        (Sheets::Xlsb(reader), Some(_)) => reader.has_1904_epoch(),
+        _ => false,
+    };
+    Ok((
+        WorkbookDump {
+            schema_version: 3,
+            reader: "calamine",
+            elapsed_ms: started.elapsed().as_millis(),
+            sheets,
+        },
+        date_1904,
+    ))
 }
 
 /// Read traditional cell comments and author names from an OOXML workbook.

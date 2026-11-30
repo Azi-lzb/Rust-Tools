@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use chrono::Local;
-use excel_reader::{read_value_columns_with_iso_dates, read_workbook, CellValue, SheetDump};
+use excel_reader::{CellValue, SheetDump, read_value_columns_with_iso_dates, read_workbook};
 use excel_writer::{Format, FormatAlign, FormatBorder, Workbook};
 use serde::Serialize;
 use std::{
@@ -695,9 +695,11 @@ mod tests {
         fs::remove_file(&path)?;
 
         let error = result.expect_err("scanning a file as a directory must fail");
-        assert!(error
-            .to_string()
-            .contains("scan submission-check directory"));
+        assert!(
+            error
+                .to_string()
+                .contains("scan submission-check directory")
+        );
         assert!(files.is_empty());
         Ok(())
     }
@@ -867,7 +869,7 @@ fn reserve_report_candidate(dir: &Path) -> Result<ReportCandidate> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error)
-                    .with_context(|| format!("reserve report candidate {}", path.display()))
+                    .with_context(|| format!("reserve report candidate {}", path.display()));
             }
         }
     }

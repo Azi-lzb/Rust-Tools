@@ -125,7 +125,9 @@ pub(crate) fn append(
             .at_template(&rule.sheet, &rule.coordinate),
         );
     }
-    let summary = if total > 1 {
+    let summary = if calculated.is_blank {
+        "结果留空，完整说明见运行日志".into()
+    } else if total > 1 {
         format!("并列共{total}个，完整来源见运行日志")
     } else if total == 1 {
         "来源共1个，完整来源见运行日志".into()
@@ -161,7 +163,11 @@ pub(crate) fn append(
         ]);
     }
     if total == 0 {
-        detailed.push("无有效数值，未记录来源文件。".into());
+        detailed.push(if calculated.is_blank {
+            "未计算结果，详见说明。".into()
+        } else {
+            "无有效数值，未记录来源文件。".into()
+        });
     }
     if !calculated.source_note.is_empty() {
         detailed.push(format!("说明：{}", calculated.source_note));
@@ -181,7 +187,9 @@ pub(crate) fn append(
         format!("{header}\n{summary}"),
         format!(
             "——\n{}",
-            if total > 0 {
+            if calculated.is_blank {
+                "结果留空，完整说明见运行日志"
+            } else if total > 0 {
                 "完整来源见运行日志"
             } else {
                 "无有效数值，完整说明见运行日志"

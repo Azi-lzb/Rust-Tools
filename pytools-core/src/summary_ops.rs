@@ -1,16 +1,16 @@
 //! Worksheet used-range and comment-template summary workflows.
 
 use crate::conversion_engine::{
-    named_validation_calculation_engine, ConversionRuntime, NamedValidationRegionRequest,
+    ConversionRuntime, NamedValidationRegionRequest, named_validation_calculation_engine,
 };
 use anyhow::{Context, Result};
 use chrono::Local;
 use excel_reader::{
+    CellNumberFormatRequest, CellNumberFormatSource, CellValue, DefinedNameParseStatus,
+    DefinedNameRecord, EffectiveCellNumberFormatInfo, SheetDump, WorkbookDump, WorksheetExtent,
     read_defined_names, read_value_columns_with_iso_dates, read_workbook,
     read_workbook_with_unknown_error_tokens_as_text, read_xls_worksheet_extents,
-    read_xlsx_effective_cell_number_formats, read_xlsx_worksheet_extents, CellNumberFormatRequest,
-    CellNumberFormatSource, CellValue, DefinedNameParseStatus, DefinedNameRecord,
-    EffectiveCellNumberFormatInfo, SheetDump, WorkbookDump, WorksheetExtent,
+    read_xlsx_effective_cell_number_formats, read_xlsx_worksheet_extents,
 };
 use excel_writer::{Format, Workbook, Worksheet};
 use serde::Serialize;
@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const SPREADSHEET_MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -2406,7 +2406,7 @@ fn extract_named_validation_regions_inner(
             let reason = if named_validation_source_supported(source) {
                 "输入文件不存在".to_owned()
             } else if cfg!(target_os = "linux") && is_legacy_xls(source) {
-                "Linux 1-5 校验需要 XLSX/XLSM；请先用 4-4 的 Aspose .NET 将 XLS 转成 XLSX"
+                "Linux 1-5 校验需要 XLSX/XLSM；请先用 4-4 的纯 Rust 转换"
                     .to_owned()
             } else {
                 let ext = source
@@ -4005,7 +4005,9 @@ fn summarize_by_named_ranges_inner(
                     "源工作簿 {file_name} 没有工作表匹配模板或兜底路由；跳过该工作簿：{details}"
                 )
             } else {
-                format!("源工作簿 {file_name} 的所有候选模板表结构校验均未通过；跳过该工作簿：{details}")
+                format!(
+                    "源工作簿 {file_name} 的所有候选模板表结构校验均未通过；跳过该工作簿：{details}"
+                )
             };
             emitter.emit(
                 "source_structure",
@@ -4659,10 +4661,7 @@ fn build_named_sheet_specs(
             continue;
         };
         anyhow::ensure!(
-            matches!(
-                &definition.parse_status,
-                DefinedNameParseStatus::Areas
-            )
+            matches!(&definition.parse_status, DefinedNameParseStatus::Areas)
                 && !definition.areas.is_empty(),
             "named region {:?} must refer to worksheet A1 areas; current expression {:?} is unsupported",
             definition.name,

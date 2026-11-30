@@ -327,7 +327,9 @@ fn interactive_region_sum_menu_records_user_developer_and_off_views() -> Result<
             assert!(!stderr.contains("开始地区总分校验"));
             assert!(stderr.contains("工作簿内容损坏或格式无法识别"));
             assert!(!stderr.contains("calamine"));
-            assert!(!stderr.contains("rust_xlsxwriter"));
+            assert!(stderr.lines().any(|line| {
+                line.contains("技术路径 ") && line.contains("rust_xlsxwriter")
+            }), "{stderr}");
         } else {
             assert!(stderr.contains(r#""actual_engine":"calamine""#));
             assert!(stderr.contains(r#""actual_engine":"rust_xlsxwriter""#));
@@ -588,6 +590,12 @@ fn interactive_foreign_bank_menu_creates_pycode_compatible_copies_and_user_histo
         terminal.contains("删除分机构表中的外资行：执行成功") && terminal.contains("2 个成功"),
         "{terminal}"
     );
+    let total_line = terminal
+        .lines()
+        .find(|line| line.contains("删除分机构表中的外资行总计"))
+        .context("foreign-bank terminal total missing")?;
+    assert!(total_line.contains("已删除行数=3"), "{total_line}");
+    assert!(!total_line.contains("已更新单元格数"), "{total_line}");
     assert!(
         !stdout.contains("\"mode\""),
         "user view must not print JSON: {stdout}"
@@ -1656,6 +1664,17 @@ fn interactive_village_split_updates_target_with_openpyxl_and_preserves_period_i
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let terminal = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let total_line = terminal
+        .lines()
+        .find(|line| line.contains("拆分村镇银行数据总计"))
+        .context("village split terminal total missing")?;
+    assert!(total_line.contains("已写入行数=2"), "{total_line}");
+    assert!(total_line.contains("已更新单元格数=18"), "{total_line}");
     let book = read_workbook(&target)?;
     let branch = book
         .sheets

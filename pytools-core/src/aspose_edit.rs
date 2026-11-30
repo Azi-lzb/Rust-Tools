@@ -1,5 +1,5 @@
 //! Explicit, scoped modification selection. Aspose is never an automatic route.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use excel_aspose::{
     AsposeWorkerBackend, CellStyle, ModifyEngine, ModifyRequest, WorkbookOperation,
     WorkbookRequest, WorkerConfig,
@@ -43,9 +43,13 @@ impl ModifyMode {
         match value {
             "auto" => Ok(Self::Auto),
             "openpyxl" => Ok(Self::Openpyxl),
-            "aspose" => bail!("Aspose 仅保留用于 XLS→XLSX 转换，请选择 auto、openpyxl、umya 或 rustnative"),
+            "aspose" => {
+                bail!("Aspose 仅保留用于 XLS→XLSX 转换，请选择 auto、openpyxl、umya 或 rustnative")
+            }
             "umya" => Ok(Self::Umya),
-            "betteroffice" => bail!("BetterOffice 保留用于公式计算，修改请选择 auto、openpyxl、umya 或 rustnative"),
+            "betteroffice" => bail!(
+                "BetterOffice 保留用于公式计算，修改请选择 auto、openpyxl、umya 或 rustnative"
+            ),
             "rustnative" => Ok(Self::RustNative),
             _ => bail!("--modify-engine 仅支持 auto、openpyxl、umya、rustnative"),
         }

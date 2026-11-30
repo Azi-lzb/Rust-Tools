@@ -1,6 +1,6 @@
 //! Optional post-save validation for workbook edits and calculation copies.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::{cell::Cell, marker::PhantomData, path::Path, rc::Rc};
 
 pub(crate) const CONFIG_KEY: &str = "修改与计算后校验";

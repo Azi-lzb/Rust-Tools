@@ -3,13 +3,13 @@
 //! The workbook adapter currently accepts `.xlsx` only. Apply mode publishes a
 //! validated copy beside each source; it never replaces the selected source.
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use excel_editor::{
     CellValue as PlannedCellValue, EditOperation, ExcelEditPlan, PreservationRequirement,
     WorkbookFormat, WorkbookProfile,
 };
 use excel_reader::{
-    read_defined_names, read_ooxml_comments, read_workbook,
+    read_defined_names, read_matching_workbook_cells, read_ooxml_comments, read_workbook,
     read_xlsx_effective_cell_number_formats, CellNumberFormatRequest, CellValue as ReaderCellValue,
     DefinedNameParseStatus, DefinedNameRecord, DefinedNameScope, SheetDump, WorkbookComment,
     WorkbookDump,
@@ -1602,7 +1602,7 @@ fn ensure_institution_normalize_output_directory(path: &Path, create: bool) -> R
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("create normalization output directory {}", path.display())
-                })
+                });
             }
         }
     }
@@ -2723,7 +2723,7 @@ fn cleanup_institution_normalize_candidate(candidate: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("inspect temporary candidate {}", candidate.display()))
+                .with_context(|| format!("inspect temporary candidate {}", candidate.display()));
         }
     };
     ensure!(
@@ -2926,15 +2926,12 @@ pub fn build_institution_normalize_plan(
         ));
     }
 
-    let dump = read_workbook(input).with_context(|| format!("read {}", input.display()))?;
+    let dump = read_matching_workbook_cells(input, |name| name.contains(BRANCH_SHEET_KEY))
+        .with_context(|| format!("read {}", input.display()))?;
     let mut result = NormalizePlanResult::default();
     let mut operations = Vec::new();
 
-    for sheet in dump
-        .sheets
-        .iter()
-        .filter(|sheet| sheet.name.contains(BRANCH_SHEET_KEY))
-    {
+    for sheet in &dump.sheets {
         result.branch_sheets += 1;
         if sheet.formula_status.starts_with("read_error:") {
             return Err(anyhow!(
@@ -3042,14 +3039,11 @@ fn build_institution_normalize_com_updates(
     mapping: &[(String, String)],
 ) -> Result<NormalizePlanResult> {
     let input = input.as_ref();
-    let dump = read_workbook(input).with_context(|| format!("read {}", input.display()))?;
+    let dump = read_matching_workbook_cells(input, |name| name.contains(BRANCH_SHEET_KEY))
+        .with_context(|| format!("read {}", input.display()))?;
     let mut result = NormalizePlanResult::default();
 
-    for sheet in dump
-        .sheets
-        .iter()
-        .filter(|sheet| sheet.name.contains(BRANCH_SHEET_KEY))
-    {
+    for sheet in &dump.sheets {
         result.branch_sheets += 1;
         if sheet.formula_status.starts_with("read_error:") {
             bail!(
@@ -3159,9 +3153,9 @@ fn execute_institution_normalize_xls_com(
     if crate::result_validation::check_content() {
         let output = read_workbook(candidate)
             .with_context(|| format!("read COM candidate {}", candidate.display()))?;
-        validate_institution_normalize_xls_candidate(&original, &output, updates).map_err(|error| {
-            crate::review_output::retain_validation_error(input, candidate, run_id, error)
-        })?;
+        validate_institution_normalize_xls_candidate(&original, &output, updates).map_err(
+            |error| crate::review_output::retain_validation_error(input, candidate, run_id, error),
+        )?;
     }
     crate::file_commit::commit_validated_candidate(candidate, input, expected_sha256)
         .context("safely replace the .xls source after COM validation")

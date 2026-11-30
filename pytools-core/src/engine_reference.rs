@@ -1,6 +1,6 @@
 //! Display-only, correctness-gated references. Never selects an engine.
 use serde::Deserialize;
-use std::{io::Write, sync::OnceLock};
+use std::{io::Write, path::Path, sync::OnceLock};
 
 #[derive(Default, Deserialize)]
 struct References {
@@ -13,6 +13,8 @@ struct References {
 struct Case {
     context: String,
     baseline: String,
+    reference_date: Option<String>,
+    rounds: Option<usize>,
     #[serde(default)]
     routes: Vec<Route>,
 }
@@ -47,6 +49,7 @@ fn valid_time(route: &Route) -> Option<f64> {
 fn baseline_name(case: &Case) -> &str {
     match case.baseline.as_str() {
         "openpyxl" => "Openpyxl",
+        "rust" => "Rust",
         "com" => "Excel/WPS COM（本次测 Excel）",
         "auto" => match case.context.as_str() {
             "5-4" => "原 OOXML 页眉路径",
@@ -56,6 +59,13 @@ fn baseline_name(case: &Case) -> &str {
         },
         other => other,
     }
+}
+
+fn baseline_time(case: &Case, files: usize) -> Option<f64> {
+    case.routes
+        .iter()
+        .find(|route| route.engine == case.baseline && route.files == files)
+        .and_then(valid_time)
 }
 
 fn lookup(references: &References, context: &str, engine: &str) -> String {
@@ -72,18 +82,57 @@ fn lookup(references: &References, context: &str, engine: &str) -> String {
             "样本未通过".into()
         };
     };
-    let Some(base) = case
-        .routes
-        .iter()
-        .find(|r| r.engine == case.baseline && r.files == route.files)
-        .and_then(valid_time)
-    else {
+    let Some(base) = baseline_time(case, route.files) else {
         return "基准未完成".into();
     };
     if engine == case.baseline {
         "1.00×，基准".into()
     } else {
         format!("约 {:.2}×，相对{}", time / base, baseline_name(case))
+    }
+}
+
+pub fn menu_timing(context: &str, engine: &str) -> String {
+    if !cfg!(windows) {
+        return "本平台耗时待测".into();
+    }
+    let measured = data()
+        .cases
+        .iter()
+        .find(|case| case.context == context)
+        .and_then(|case| {
+            let route = case.routes.iter().find(|route| route.engine == engine)?;
+            Some((
+                engine == case.baseline,
+                valid_time(route)? / baseline_time(case, route.files)?,
+            ))
+        });
+    match measured {
+        Some((true, _)) => "1× 基准".into(),
+        Some((false, ratio)) if ratio < 0.995 => format!("{ratio:.2}× 快"),
+        Some((false, ratio)) if ratio >= 1.005 => format!("{ratio:.2}× 慢"),
+        Some(_) => "约 1.00×".into(),
+        None => format!("耗时{}", lookup(data(), context, engine)),
+    }
+}
+
+pub fn validation_auto_route_hint(config_path: &Path) -> &'static str {
+    let mut runtime = crate::conversion_engine::ConversionRuntime::default();
+    runtime.set_validation_execution(crate::aspose_integration::ValidationExecution {
+        config_path: Some(config_path.to_path_buf()),
+        ..Default::default()
+    });
+    let config = runtime.validation_bo_config();
+    if cfg!(windows) && !config.enabled {
+        "当前配置直接使用 Excel/WPS COM"
+    } else if config.fallback_available() {
+        if cfg!(windows) {
+            "BetterOffice → Excel/WPS COM 回退"
+        } else {
+            "BetterOffice → LibreOffice Calc 回退"
+        }
+    } else {
+        "BetterOffice；当前配置无平台回退"
     }
 }
 
@@ -118,7 +167,7 @@ pub fn conversion_hint(operation: &str, engine: &str) -> String {
 }
 
 pub fn current_policy_hint(context: &str) -> Option<String> {
-    use crate::excel_edit_router::{RouteMode, ROUTE_ENV};
+    use crate::excel_edit_router::{ROUTE_ENV, RouteMode};
     let configured = std::env::var(ROUTE_ENV).ok()?;
     let Ok(mode) = configured.parse::<RouteMode>() else {
         return Some("编辑策略配置无效；执行时拒绝，不自动改用默认引擎".into());
@@ -173,7 +222,10 @@ pub fn selected_xlsx_modification_hint(context: &str) -> String {
 
 pub fn default_modification_hint(context: &str) -> String {
     let xlsx = selected_xlsx_modification_hint(context);
-    let legacy = if matches!(context, "2-1" | "2-2" | "4-5" | "5-1" | "5-2" | "5-3" | "5-4" | "5-7") {
+    let legacy = if matches!(
+        context,
+        "2-1" | "2-2" | "4-5" | "5-1" | "5-2" | "5-3" | "5-4" | "5-7"
+    ) {
         if cfg!(windows) {
             "；XLS：功能专用 Excel/WPS COM"
         } else {
@@ -189,33 +241,46 @@ pub fn default_conversion_hint(operation: &str) -> &'static str {
     match (operation, cfg!(windows), cfg!(target_os = "linux")) {
         ("files.excel_open_repair", true, _) => "XLSX：OOXML 修复；XLS：Excel/WPS COM 转换后修复",
         ("files.excel_open_repair", _, true) => {
-            "XLSX/XLSM：OOXML 修复；XLS 先用 4-4 的 Aspose .NET 转换"
+            "XLSX/XLSM：OOXML 修复；XLS 先用 4-4 的纯 Rust 转换"
         }
         ("files.excel_open_repair", _, _) => "XLSX：OOXML 修复；XLS 转换不可用",
+        ("files.office_conversion.excel", true, _) => {
+            "BIFF8 XLS：ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全）；含 VBA 输出 XLSM，跳过 COM"
+        }
+        ("files.office_conversion.excel", _, true) => {
+            "BIFF8 XLS：ASPOSE RUST → Aspose .NET → Rust 转换（全）；含 VBA 输出 XLSM"
+        }
+        ("files.office_conversion.word", true, _) => "Word/WPS COM（仅 Windows；DOC/WPS/WPT → DOCX）",
         (_, true, _) => "Excel/WPS COM（优先 Excel，按原规则使用 WPS）",
-        ("files.office_conversion.excel", _, true) => "Aspose .NET（仅 XLS → XLSX）",
         _ => "当前平台无可用的原 Office 转换路径",
     }
 }
 
 pub fn write_note(output: &mut impl Write, context: &str) -> std::io::Result<()> {
+    if !cfg!(windows) {
+        return writeln!(output, "当前平台暂无经对拍的耗时基准。");
+    }
     let references = data();
     let key = match context {
         "4-4-excel" => "4-4-xlsx",
         "4-4-word" => "4-4-word",
         _ => context,
     };
-    let count = references
+    let baseline = references
         .cases
         .iter()
         .find(|case| case.context == key)
         .and_then(|case| {
-            case.routes
-                .iter()
-                .find(|route| route.engine == case.baseline && valid_time(route).is_some())
-        })
-        .map(|route| route.files);
-    let Some(count) = count else {
+            let route = case.routes.iter().find(|route| route.engine == case.baseline)?;
+            valid_time(route)?;
+            Some((
+                route.files,
+                baseline_name(case),
+                case.reference_date.as_deref().unwrap_or(&references.reference_date),
+                case.rounds,
+            ))
+        });
+    let Some((count, baseline, reference_date, rounds)) = baseline else {
         return writeln!(output, "当前功能没有通过校验的可比耗时基准。");
     };
     let sample = if matches!(context, "5-7" | "7-1") {
@@ -223,7 +288,7 @@ pub fn write_note(output: &mut impl Write, context: &str) -> std::io::Result<()>
     } else {
         format!("{count} 文件批次")
     };
-    let detail = if context == "3-1" {
+    let detail = if matches!(context, "3-1" | "3-1-xls") {
         "，打印 mode 1"
     } else {
         ""
@@ -231,16 +296,17 @@ pub fn write_note(output: &mut impl Write, context: &str) -> std::io::Result<()>
     let format = match context {
         "4-4-excel" => "XLS/XLSX",
         "4-4-word" => "DOC",
+        "4-4-xls" | "3-1-xls" => "XLS",
         _ => "XLSX",
     };
     writeln!(
         output,
-        "实测参考（{}）：Windows Release，{format} 小型合成样本，{sample}单轮{detail}。",
-        references.reference_date
+        "实测参考（{reference_date}）：Windows Release，{format} 小型合成样本，{sample}{}{detail}。",
+        rounds.map_or_else(|| "单轮".to_owned(), |rounds| format!("，{rounds} 轮中位数"))
     )?;
     writeln!(
         output,
-        "耗时倍数 = 该选项总耗时 ÷ 基准总耗时（含启动，不含人工操作）；0.50× 用时一半，2.00× 用时两倍。仅供参考。"
+        "倍数为本引擎总耗时 ÷ {baseline}总耗时，含启动，越小越快。"
     )
 }
 
@@ -253,7 +319,7 @@ mod tests {
         let references: References =
             serde_json::from_str(include_str!("engine_reference_data.json")).unwrap();
         let expected = [
-            "1-1", "1-5", "2-1", "2-2", "2-3", "3-1", "4-4-xlsx", "4-4-xls", "4-4-word", "4-5",
+            "1-1", "1-5", "2-1", "2-2", "2-3", "3-1", "3-1-xls", "4-4-xlsx", "4-4-xls", "4-4-word", "4-5",
             "4-7", "5-1", "5-2", "5-3", "5-4", "5-6", "5-7", "7-1",
         ];
         assert_eq!(references.cases.len(), expected.len());

@@ -92,17 +92,18 @@ fn v2_file_menu_routes_supported_workflows() -> Result<()> {
         String::from_utf8_lossy(&excel_engine_failure.stdout).contains("------ 文件处理 ------")
     );
     assert!(stderr(&excel_engine_failure).contains("needs-engine.xls"));
-    assert!(stderr(&excel_engine_failure).contains("需要可用的转换引擎"));
     let excel_failure_report = output_json(&excel_engine_failure)?;
     assert_eq!(excel_failure_report["failed"], 1);
     assert_eq!(excel_failure_report["items"][0]["status"], "failed");
     assert!(excel_failure_report["items"][0]["detail"]
         .as_str()
         .unwrap_or_default()
-        .contains("该功能需要外部引擎"));
+        .contains("read XLS container"));
     assert_eq!(fs::read(&legacy_excel_source)?, excel_before);
     assert!(excel_failure_report["items"][0]["output"].is_null());
 
+    #[cfg(windows)]
+    {
     let legacy_word_source = sources.join("needs-engine.doc");
     fs::write(&legacy_word_source, b"synthetic doc payload")?;
     let word_before = fs::read(&legacy_word_source)?;
@@ -131,6 +132,7 @@ fn v2_file_menu_routes_supported_workflows() -> Result<()> {
         .contains("该功能需要外部引擎"));
     assert_eq!(fs::read(&legacy_word_source)?, word_before);
     assert!(word_failure_report["items"][0]["output"].is_null());
+    }
 
     let sheet_source = sources.join("sheet-rename.xlsx");
     create_source_workbook(&sheet_source, "OldSheet")?;
@@ -258,6 +260,18 @@ fn v2_file_menu_routes_supported_workflows() -> Result<()> {
     );
     assert!(sources.join("remove-sort.txt").is_file());
 
+    let user_sort_source = sources.join("1_user-remove-sort.txt");
+    fs::write(&user_sort_source, b"remove sort user view")?;
+    let user_sort = run_action_with_log_view(&config, 10, 1, &user_sort_source, "user")?;
+    assert!(user_sort.status.success(), "{}", stderr(&user_sort));
+    let log = stderr(&user_sort);
+    let reading = log.find("读取 ").context("missing reading summary")?;
+    let technology = log.find("技术路径 ").context("missing technology summary")?;
+    let result = log.find("结果 总耗时=").context("missing result summary")?;
+    assert!(reading < technology && technology < result, "{log}");
+    assert!(log.contains("实际改名数：1"), "{log}");
+    assert!(sources.join("user-remove-sort.txt").is_file());
+
     Ok(())
 }
 
@@ -268,10 +282,29 @@ fn v2_file_menu_hides_native_value_conversion() -> Result<()> {
     let output = run_menu(&config, "4\n0\n0\n")?;
     assert!(output.status.success(), "menu failed: {}", stderr(&output));
     let menu = String::from_utf8_lossy(&output.stdout);
-    assert!(menu.contains(
-        "Office 格式转换（Excel 工作簿 → XLSX；支持 .xlsx 规范另存，DOC/WPS/WPT → DOCX）"
-    ));
+    if cfg!(windows) {
+        assert!(menu.contains(
+            "Office 格式转换（Excel 工作簿 → XLSX；支持 .xlsx 规范另存，DOC/WPS/WPT → DOCX）"
+        ));
+    } else {
+        assert!(menu.contains("Office 格式转换（BIFF8 XLS → XLSX/XLSM）"));
+        assert!(!menu.contains("DOCX"));
+    }
     assert!(!menu.contains("批量原生值转换"));
+    Ok(())
+}
+
+#[test]
+fn word_conversion_menu_only_offers_windows_word_com() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let output = run_menu(&config, "4\n4\n2\n0\n0\n")?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let menu = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(menu.contains("2  Word 格式转换"), cfg!(windows));
+    assert_eq!(menu.contains("1 Word/WPS COM（仅 Windows"), cfg!(windows));
+    assert!(!menu.contains("Aspose"));
+    assert!(!menu.contains("自动路由"));
     Ok(())
 }
 
@@ -292,9 +325,9 @@ fn native_conversion_help_lists_legacy_epoch_formats() -> Result<()> {
     );
     assert!(
         help.contains(
-            "convert-excel --config <config.xlsx> [--to xlsx] [--engine auto|com|pywin32|aspose]"
+            "convert-excel --config <config.xlsx> [--to xlsx|xlsm|auto] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full]"
         ),
-        "Excel conversion help must list Windows COM and explicit Aspose: {help}"
+        "Excel conversion help must list the available engines in route order: {help}"
     );
     assert!(
         help.contains(
@@ -303,9 +336,655 @@ fn native_conversion_help_lists_legacy_epoch_formats() -> Result<()> {
         "Word conversion help must list only the supported COM engines: {help}"
     );
     assert!(
-        help.contains("convert-file --input <file> --to <extension> [--output <file>] [--engine auto|com|pywin32|native]"),
+        help.contains("convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full|native]"),
         "single-file conversion help must list the supported engines: {help}"
     );
+    Ok(())
+}
+
+#[test]
+fn conversion_cli_rejects_retired_xls_simple_engine() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let input = root.path().join("source.xls");
+    let original = include_bytes!("fixtures/timeline/wide_summary_legacy.xls");
+    fs::write(&input, original)?;
+    let single = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["convert-file", "--engine", "xls-simple", "--to", "xlsx", "--input"])
+        .arg(&input)
+        .output()?;
+    assert!(!single.status.success());
+    assert!(stderr(&single).contains("--engine must be"));
+    assert!(!input.with_extension("xlsx").exists());
+    let output_dir = root.path().join("output");
+    let batch = run_convert_excel_cli(&config, &input, &output_dir, "xls-simple", "developer")?;
+    assert!(!batch.status.success());
+    let report = output_json(&batch)?;
+    assert_eq!(report["converted"], 0, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    assert!(!output_dir.join("source.xlsx").exists());
+    assert_eq!(fs::read(&input)?, original);
+    Ok(())
+}
+
+#[test]
+fn menu_4_4_explicit_xls_simple_full_converts_with_external_engines_disabled() -> Result<()> {
+    check_menu_4_4_probe("5", "xls-simple-full")
+}
+
+#[test]
+fn menu_4_4_auto_uses_full_probe_without_external_engines() -> Result<()> {
+    check_menu_4_4_probe("1", "xls-simple-full")
+}
+
+#[test]
+fn menu_4_4_auto_rejects_truncated_rk_and_continues_the_batch() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let inputs = root.path().join("XLS 批次");
+    fs::create_dir(&inputs)?;
+    let normal = include_bytes!("fixtures/timeline/wide_summary_legacy.xls");
+    const RK: usize = 1817;
+    assert_eq!(&normal[RK..RK + 8], &[0x7e, 2, 10, 0, 1, 0, 1, 0]);
+    let mut damaged = normal.to_vec();
+    damaged[RK + 2..RK + 4].copy_from_slice(&7_u16.to_le_bytes());
+    let first = inputs.join("01 正常.xls");
+    let bad = inputs.join("02 损坏.xls");
+    let last = inputs.join("03 正常.xls");
+    fs::write(&first, normal)?;
+    fs::write(&bad, &damaged)?;
+    fs::write(&last, normal)?;
+
+    let mut child = menu_command(&config);
+    child
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .env("RUSTTOOLS_XLS_CONVERTER_EXE", root.path().join("missing.exe"))
+        .args(["--log-view", "developer"]);
+    let output = finish_menu(child, &format!("4\n4\n1\n1\n2\n{}\n0\n0\n", inputs.display()))?;
+    let report = output_json(&output)?;
+    assert_eq!(report["converted"], 2, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    let failure = &report["items"][1];
+    assert_eq!(failure["status"], "failed");
+    assert!(failure["output"].is_null());
+    assert!(failure["detail"].as_str().unwrap().contains("B2 的 RK 数值记录不完整"));
+    let diagnostics = stderr(&output);
+    assert!(diagnostics.contains("corrupt_xls"));
+    assert!(!diagnostics.contains("panicked at"));
+    let outputs = inputs.join("xlsx");
+    assert!(!outputs.join("02 损坏.xlsx").exists());
+    for index in ["01", "03"] {
+        let saved = read_workbook(outputs.join(format!("{index} 正常.xlsx")))?;
+        assert_eq!(saved.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
+    }
+    assert_eq!(fs::read(first)?, normal);
+    assert_eq!(fs::read(bad)?, damaged);
+    assert_eq!(fs::read(last)?, normal);
+    Ok(())
+}
+
+#[test]
+fn calamine_reports_reversed_mulrk_as_a_read_error() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let mut damaged = include_bytes!("fixtures/timeline/wide_summary_legacy.xls").to_vec();
+    const RK: usize = 1817;
+    assert_eq!(&damaged[RK..RK + 14], &[0x7e, 2, 10, 0, 1, 0, 1, 0, 17, 0, 170, 0, 0, 0]);
+    // Keep two complete physical bytes for colLast. They declare column 0
+    // after the first column 1, which must be rejected before subtraction.
+    damaged[RK..RK + 2].copy_from_slice(&0x00bd_u16.to_le_bytes());
+    let input = root.path().join("reversed-mulrk.xls");
+    fs::write(&input, damaged)?;
+    let error = read_workbook(input).expect_err("reversed MulRK must not be read as valid");
+    assert!(format!("{error:#}").contains("Invalid MulRK column range 1..=0"));
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn menu_4_4_independent_rejects_unverified_worker() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let source = root.path().join("source.xls");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/timeline/wide_summary_legacy.xls");
+    fs::copy(fixture, &source)?;
+    let source_hash = pytools_core::file_commit::sha256_file(&source)?;
+    let worker = root.path().join("unverified.exe");
+    fs::write(&worker, b"not the approved converter")?;
+    let mut child = menu_command(&config);
+    child
+        .env("RUSTTOOLS_XLS_CONVERTER_EXE", &worker)
+        .args(["--log-view", "developer"]);
+    let output = finish_menu(
+        child,
+        &format!("4\n4\n1\n2\n1\n{}\n0\n0\n", source.display()),
+    )?;
+    let report = output_json(&output)?;
+    assert_eq!(report["failed"], 1, "{report}");
+    assert!(report["items"][0]["detail"].as_str().unwrap().contains("SHA-256"));
+    assert!(!root.path().join("xlsx/source.xlsx").exists());
+    assert_eq!(pytools_core::file_commit::sha256_file(&source)?, source_hash);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the Windows CLI from report 475 in RUSTTOOLS_XLS_CONVERTER_EXE"]
+fn menu_4_4_independent_converts_mixed_batch_and_guards_existing_output() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/timeline/wide_summary_legacy.xls");
+    let first = root.path().join("01 有效 工作簿.xls");
+    let invalid = root.path().join("02 无效 工作簿.xls");
+    let last = root.path().join("03 陈旧缓存 工作簿.xls");
+    fs::copy(&fixture, &first)?;
+    fs::write(&invalid, b"not a BIFF8 workbook")?;
+    let mut formula_xls = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates/excel-reader/tests/fixtures/xls_formula_refs.xls"),
+    )?;
+    // This fixture's first BIFF FORMULA record is Calc!A1. Replace only
+    // its empty cached result with a value different from the formula result (8).
+    const FORMULA_RECORD: usize = 1911;
+    const CACHE: usize = FORMULA_RECORD + 10;
+    assert_eq!(&formula_xls[FORMULA_RECORD..FORMULA_RECORD + 2], &[6, 0]);
+    assert_eq!(&formula_xls[FORMULA_RECORD + 4..FORMULA_RECORD + 8], &[0; 4]);
+    assert_eq!(&formula_xls[CACHE..CACHE + 8], &[3, 0, 0, 0, 0, 0, 255, 255]);
+    formula_xls[CACHE..CACHE + 8].copy_from_slice(&12345.25_f64.to_le_bytes());
+    fs::write(&last, &formula_xls)?;
+    let sha256 = pytools_core::file_commit::sha256_file;
+    let before = [&first, &invalid, &last].map(|path| sha256(path).unwrap());
+    let run = || {
+        let mut child = menu_command(&config);
+        child.args(["--log-view", "developer"]);
+        finish_menu(
+            child,
+            &format!("4\n4\n1\n2\n2\n{}\n0\n0\n", root.path().display()),
+        )
+    };
+    let batch_output = run()?;
+    let report = output_json(&batch_output)?;
+    assert_eq!(report["converted"], 2, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    assert_eq!(report["items"][0]["status"], "converted", "{report}");
+    assert_eq!(report["items"][1]["status"], "failed", "{report}");
+    assert_eq!(report["items"][2]["status"], "converted", "{report}");
+    let first_detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
+    assert!(first_detail["converter_session_reused"].is_boolean());
+    let worker = std::env::var_os("RUSTTOOLS_XLS_CONVERTER_EXE")
+        .context("RUSTTOOLS_XLS_CONVERTER_EXE must point to a verified converter")?;
+    assert_eq!(first_detail["converter_sha256"], sha256(Path::new(&worker))?);
+    let events = stderr(&batch_output)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|item| item["phase"] == "convert_file")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[0]["input_index"], 1);
+    assert_eq!(events[0]["status"], "started");
+    assert_eq!(events[1]["input_index"], 2);
+    assert_eq!(events[1]["status"], "started");
+    assert_eq!(events[1]["completed_files"], 0);
+    let mut active = [false; 3];
+    let mut completed = 0;
+    for event in &events {
+        let index = event["input_index"].as_u64().unwrap() as usize - 1;
+        if event["status"] == "started" {
+            assert!(!active[index]);
+            active[index] = true;
+            assert!(active.iter().filter(|&&running| running).count() <= 2);
+        } else {
+            assert!(active[index]);
+            active[index] = false;
+            assert_eq!(event["status"], ["completed", "failed", "completed"][index]);
+            completed += 1;
+        }
+        assert_eq!(event["completed_files"], completed);
+    }
+    assert_eq!(completed, 3);
+    assert_eq!(active, [false; 3]);
+    let output_dir = root.path().join("xlsx");
+    let saved = output_dir.join("01 有效 工作簿.xlsx");
+    let source = read_workbook(&fixture)?;
+    let converted = read_workbook(&saved)?;
+    assert_eq!(source.sheets[0].name, converted.sheets[0].name);
+    assert_eq!(source.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
+    assert_eq!(
+        converted.sheets[0].values["B2"]["value"].as_f64(),
+        Some(42.0)
+    );
+    let formula_output = read_workbook(output_dir.join("03 陈旧缓存 工作簿.xlsx"))?;
+    let calc = &formula_output.sheets[0];
+    assert_eq!(calc.name, "Calc");
+    assert_eq!(
+        calc.formulas.get("A1").map(String::as_str),
+        Some(r#"SUMIF(Data!A2:A4,"alpha",Data!B2:B4)"#)
+    );
+    assert_eq!(calc.values["A1"]["value"].as_f64(), Some(8.0));
+    let formula_spec: Value = serde_json::from_str(include_str!(
+        "../../crates/excel-reader/tests/fixtures/xls_formula_refs.json"
+    ))?;
+    let sheet_names: Vec<_> = formula_output.sheets.iter().map(|sheet| sheet.name.as_str()).collect();
+    let expected_formulas = formula_spec["formulas"].as_array().unwrap();
+    assert_eq!(calc.formulas.len(), expected_formulas.len());
+    for (index, formula) in expected_formulas.iter().enumerate() {
+        let address = format!("A{}", index + 1);
+        let expected = formula.as_str().unwrap();
+        let actual = &calc.formulas[&address];
+        assert!(
+            excel_reader::formula_text_equivalent_after_recalculation(expected, actual, &sheet_names),
+            "Calc!{address}: expected {expected}, got {actual}"
+        );
+    }
+    assert_eq!(calc.values["A3"]["value"].as_f64(), Some(6.0));
+    let detail: Value = serde_json::from_str(report["items"][2]["detail"].as_str().unwrap())?;
+    assert_eq!(detail["converter_session_reused"], true);
+    assert_eq!(detail["converter_sha256"], first_detail["converter_sha256"]);
+    assert_eq!(detail["corrected_formulas"], 1);
+    assert_eq!(detail["formula_recalculation"]["status"], "completed");
+    assert!(detail["formula_recalculation"]["updated_caches"].as_u64().unwrap() > 0);
+    let saved_hash = sha256(&saved)?;
+
+    let retry = output_json(&run()?)?;
+    assert_eq!(retry["converted"], 0, "{retry}");
+    assert_eq!(retry["failed"], 3, "{retry}");
+    assert!(retry["items"][0]["detail"].as_str().unwrap().contains("refusing to overwrite"));
+    assert_eq!(fs::read_dir(&output_dir)?.count(), 2);
+    assert_eq!(sha256(&saved)?, saved_hash);
+    assert_eq!([&first, &invalid, &last].map(|path| sha256(path).unwrap()), before);
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires the Windows CLI from report 475 in RUSTTOOLS_XLS_CONVERTER_EXE"]
+fn independent_batch_keeps_input_priority_on_same_destination() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let first = root.path().join("first/Report.xls");
+    let second = root.path().join("second/report.xls");
+    let output_dir = root.path().join("output");
+    for input in [&first, &second] {
+        fs::create_dir(input.parent().unwrap())?;
+    }
+    fs::write(&first, include_bytes!("fixtures/timeline/wide_summary_legacy.xls"))?;
+    fs::write(&second, include_bytes!("fixtures/timeline/wide_summary_elapsed_duration.xls"))?;
+    let result = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["convert-excel", "--engine", "xls-independent", "--to", "xlsx", "--config"])
+        .arg(config)
+        .arg("--output-dir")
+        .arg(&output_dir)
+        .args([&first, &second])
+        .output()?;
+    let report = output_json(&result)?;
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    assert_eq!(report["items"][0]["status"], "converted", "{report}");
+    assert_eq!(report["items"][1]["status"], "failed", "{report}");
+    assert!(report["items"][1]["detail"].as_str().unwrap().contains("refusing to overwrite"));
+    assert_eq!(fs::read_dir(&output_dir)?.count(), 1);
+    let saved = read_workbook(output_dir.join("Report.xlsx"))?;
+    assert_eq!(saved.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
+    Ok(())
+}
+
+#[test]
+fn convert_file_xls_auto_uses_full_probe_without_external_engines() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let input = root.path().join("source.xls");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/timeline/wide_summary_legacy.xls"),
+        &input,
+    )?;
+    let original = fs::read(&input)?;
+    let result = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["convert-file", "--input"])
+        .arg(&input)
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .env("RUSTTOOLS_XLS_CONVERTER_EXE", root.path().join("missing.exe"))
+        .output()?;
+    assert!(result.status.success(), "{}", stderr(&result));
+    let report: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(report["engine"], "xls-simple-full");
+    let engines: Vec<_> = report["route_attempts"].as_array().unwrap().iter()
+        .map(|attempt| attempt["engine"].as_str().unwrap()).collect();
+    if cfg!(windows) {
+        assert_eq!(engines, ["xls-independent", "aspose", "com", "xls-simple-full"]);
+        assert_eq!(report["route_attempts"][0]["status"], "failed");
+    } else if cfg!(target_os = "linux") {
+        assert_eq!(engines, ["xls-independent", "aspose", "xls-simple-full"]);
+        assert_eq!(report["route_attempts"][0]["status"], "failed");
+    } else {
+        assert_eq!(engines, ["aspose", "xls-simple-full"]);
+    }
+    assert_eq!(fs::read(&input)?, original);
+    assert!(input.with_extension("xlsx").is_file());
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+#[ignore = "requires a verified report 475 platform CLI in RUSTTOOLS_XLS_CONVERTER_EXE"]
+fn convert_file_xls_auto_starts_with_independent_worker() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let input = root.path().join("source.xls");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/timeline/wide_summary_legacy.xls"),
+        &input,
+    )?;
+    let source_hash = pytools_core::file_commit::sha256_file(&input)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["convert-file", "--input"])
+        .arg(&input)
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .output()?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["engine"], "xls-independent");
+    let attempts = report["route_attempts"].as_array().unwrap();
+    let engines: Vec<_> = attempts.iter()
+        .map(|attempt| attempt["engine"].as_str().unwrap()).collect();
+    assert_eq!(engines, ["xls-independent"]);
+    assert_eq!(attempts[0]["status"], "succeeded");
+    assert_eq!(pytools_core::file_commit::sha256_file(&input)?, source_hash);
+    let book = read_workbook(input.with_extension("xlsx"))?;
+    assert_eq!(book.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
+    Ok(())
+}
+
+fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls");
+    let source = root.path().join("source.xls");
+    fs::copy(fixture, &source)?;
+    let original = fs::read(&source)?;
+    let mut child = menu_command(&config);
+    child
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .env("RUSTTOOLS_XLS_CONVERTER_EXE", root.path().join("missing.exe"))
+        .args(["--log-view", "developer"]);
+    let output = finish_menu(
+        child,
+        &format!("4\n4\n1\n{mode}\n1\n{}\n0\n0\n", source.display()),
+    )?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let menu = String::from_utf8_lossy(&output.stdout);
+    assert!(menu.contains("1 自动路由（"));
+    assert!(menu.contains("3 Aspose .NET"));
+    assert_eq!(menu.contains("2 ASPOSE RUST（BIFF8"), cfg!(any(windows, target_os = "linux")));
+    assert_eq!(menu.contains("4 Excel/WPS COM"), cfg!(windows));
+    if cfg!(windows) {
+        assert!(menu.contains("ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全）"));
+        assert!(menu.contains("3 Aspose .NET（0.23× 快；XLS → XLSX 或 XLSM）"));
+        assert!(menu.contains("4 Excel/WPS COM（1× 基准；Windows）"));
+        assert!(menu.contains("50 文件批次，3 轮中位数"));
+    } else {
+        assert!(menu.contains("ASPOSE RUST → Aspose .NET → Rust 转换（全）"));
+    }
+    assert!(menu.contains("5 Rust 转换（全）"));
+    assert!(!menu.contains("6 ASPOSE RUST"));
+    assert!(!menu.contains("基础版"));
+    assert!(menu.contains("完整共享公式展开并保留缓存"));
+    assert!(menu.contains("单项内容无法迁移时仍生成副本并在运行记录中说明"));
+    let report = output_json(&output)?;
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    let detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
+    assert_eq!(detail["engine"], engine);
+    let saved = PathBuf::from(report["items"][0]["output"].as_str().unwrap());
+    assert_eq!(saved.extension().and_then(|ext| ext.to_str()), Some("xlsx"));
+    let saved_book = read_workbook(saved)?;
+    let source_book = read_workbook(&source)?;
+    assert!(source_book
+        .sheets
+        .iter()
+        .map(|sheet| &sheet.name)
+        .eq(saved_book.sheets.iter().map(|sheet| &sheet.name)));
+    assert_eq!(fs::read(&source)?, original);
+    Ok(())
+}
+
+#[test]
+fn convert_file_xls_simple_full_defaults_to_auto_and_refuses_existing_output() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let source = root.path().join("source.xls");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls"),
+        &source,
+    )?;
+    let before = fs::read(&source)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_RustTools"));
+    command
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .args(["convert-file", "--engine", "xls-simple-full", "--input"])
+        .arg(&source);
+    let result = command.output()?;
+    assert!(result.status.success(), "{}", stderr(&result));
+    let report = output_json(&result)?;
+    assert_eq!(report["engine"], "xls-simple-full");
+    let output = source.with_extension("xlsx");
+    assert_eq!(report["output"], serde_json::json!(output));
+    assert!(output.is_file());
+    let converted = fs::read(&output)?;
+    let repeated = command.output()?;
+    assert!(!repeated.status.success(), "{}", stderr(&repeated));
+    assert!(stderr(&repeated).contains("refusing to overwrite"));
+    assert_eq!(fs::read(output)?, converted);
+    assert_eq!(fs::read(source)?, before);
+    Ok(())
+}
+
+#[test]
+fn convert_file_xls_simple_full_reports_omission_without_changing_source() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls");
+    let mut bytes = fs::read(fixture)?;
+    // A CF12 without its parent rule is a recoverable unsupported feature.
+    let record = [0x1a, 0, 2, 0, 0, 0];
+    let offsets: Vec<_> = bytes
+        .windows(record.len())
+        .enumerate()
+        .filter_map(|(offset, value)| (value == record).then_some(offset))
+        .collect();
+    let [offset] = offsets.as_slice() else {
+        anyhow::bail!("expected exactly one empty horizontal page-break record");
+    };
+    bytes[*offset..*offset + 2].copy_from_slice(&0x087a_u16.to_le_bytes());
+    let source = root.path().join("source.xls");
+    fs::write(&source, &bytes)?;
+    let result = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .args(["convert-file", "--engine", "xls-simple-full", "--input"])
+        .arg(&source)
+        .output()?;
+    assert!(result.status.success(), "{}", stderr(&result));
+    let report = output_json(&result)?;
+    assert!(
+        report["notices"]
+            .as_array()
+            .context("missing notices")?
+            .iter()
+            .any(|notice| notice
+                .as_str()
+                .is_some_and(|text| text.contains("条件格式未迁移"))),
+        "{report}"
+    );
+    let output = source.with_extension("xlsx");
+    assert!(output.is_file());
+    assert!(!read_workbook(output)?.sheets.is_empty());
+    assert_eq!(fs::read(source)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn convert_excel_xls_simple_full_reports_omissions_with_the_saved_copy() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls");
+    let mut source_bytes = fs::read(fixture)?;
+    // Replace the empty horizontal page-break record with an orphan CF12.
+    // The sizes match, keeping the workbook stream and all BIFF offsets intact.
+    let record = [0x1a, 0, 2, 0, 0, 0];
+    let offsets = source_bytes
+        .windows(record.len())
+        .enumerate()
+        .filter_map(|(offset, bytes)| (bytes == record.as_slice()).then_some(offset))
+        .collect::<Vec<_>>();
+    let [offset] = offsets.as_slice() else {
+        anyhow::bail!("expected exactly one empty horizontal page-break record");
+    };
+    source_bytes[*offset..*offset + 2].copy_from_slice(&0x087a_u16.to_le_bytes());
+    let input = root.path().join("source.xls");
+    let output_dir = root.path().join("output");
+    fs::write(&input, &source_bytes)?;
+    let result = run_convert_excel_cli(&config, &input, &output_dir, "xls-simple-full", "user")?;
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(stderr(&result).contains("source.xls → source.xlsx"));
+    assert!(stderr(&result).contains("条件格式未迁移"));
+    assert_eq!(fs::read(&input)?, source_bytes);
+    assert!(output_dir.join("source.xlsx").is_file());
+    let report = output_json(&result)?;
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    let summary_path = report["run_summary_path"]
+        .as_str()
+        .context("missing run summary")?;
+    let summary: Value = serde_json::from_slice(&fs::read(summary_path)?)?;
+    assert_eq!(summary["overall_status"], "SUCCESS");
+    let warning = &summary["conversion_notices"][0];
+    assert_eq!(warning["file_index"], 1);
+    assert_eq!(warning["file_name"], "source.xls");
+    assert_eq!(warning["output"], "source.xlsx");
+    assert_eq!(warning["notices"], report["items"][0]["notices"]);
+    let event_file = root.path().join("logs").join(
+        summary["diagnostic_log_path"]
+            .as_str()
+            .context("missing diagnostic log")?,
+    );
+    let lines = fs::read_to_string(event_file)?;
+    let events = lines
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let warning = events
+        .iter()
+        .find(|event| event["event_name"] == "file_result")
+        .context("missing conversion result event")?;
+    assert_eq!(warning["level"], "WARN");
+    assert_eq!(warning["status"], "converted");
+    assert_eq!(warning["run_id"], summary["run_id"]);
+    assert_eq!(warning["details"]["output"], report["items"][0]["output"]);
+    assert_eq!(
+        warning["details"]["conversion_notices"],
+        report["items"][0]["notices"]
+    );
+    Ok(())
+}
+
+#[test]
+fn convert_excel_xls_simple_full_preserves_siblings_on_invalid_xls() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let source = root.path().join("source.xls");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls"),
+        &source,
+    )?;
+    let bad = root.path().join("bad.xls");
+    fs::write(&bad, b"not a workbook")?;
+    let output_dir = root.path().join("output");
+    fs::create_dir_all(&output_dir)?;
+    let existing = output_dir.join("source.xlsx");
+    fs::write(&existing, b"pre-existing output")?;
+    let occupied_directory = output_dir.join("source_1.xlsx");
+    fs::create_dir(&occupied_directory)?;
+    let marker = occupied_directory.join("keep.txt");
+    fs::write(&marker, b"keep this folder")?;
+    let original = fs::read(&source)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .args(["convert-excel", "--engine", "xls-simple-full", "--config"])
+        .arg(&config)
+        .arg("--output-dir")
+        .arg(&output_dir)
+        .args(["--log-view", "developer"])
+        .args([&bad, &source])
+        .output()?;
+    let report = output_json(&output)?;
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    assert_eq!(report["items"][0]["status"], "failed");
+    assert!(report["items"][0]["output"].is_null());
+    let saved = output_dir.join("source_2.xlsx");
+    assert!(saved.is_file());
+    assert_eq!(report["items"][1]["status"], "converted");
+    let reported_output = report["items"][1]["output"]
+        .as_str()
+        .context("missing reported conversion output")?;
+    assert_eq!(Path::new(reported_output).file_name(), saved.file_name());
+    let source_book = read_workbook(&source)?;
+    let saved_book = read_workbook(&saved)?;
+    assert_eq!(source_book.sheets.len(), saved_book.sheets.len());
+    assert!(source_book
+        .sheets
+        .iter()
+        .map(|sheet| &sheet.name)
+        .eq(saved_book.sheets.iter().map(|sheet| &sheet.name)));
+    assert_eq!(fs::read(existing)?, b"pre-existing output");
+    assert_eq!(fs::read(marker)?, b"keep this folder");
+    assert_eq!(fs::read(source)?, original);
+    assert_eq!(fs::read(bad)?, b"not a workbook");
+    assert!(!output_dir.join("bad.xlsx").exists());
+    Ok(())
+}
+
+#[test]
+fn convert_excel_xls_simple_full_reports_blocked_output_folder_and_continues() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let blocked_dir = root.path().join("blocked");
+    let available_dir = root.path().join("available");
+    fs::create_dir(&blocked_dir)?;
+    fs::create_dir(&available_dir)?;
+    let original = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls"),
+    )?;
+    let blocked = blocked_dir.join("source.xls");
+    let available = available_dir.join("source.xls");
+    fs::write(&blocked, &original)?;
+    fs::write(&available, &original)?;
+    let occupying_file = blocked_dir.join("xlsx");
+    fs::write(&occupying_file, b"keep this file")?;
+
+    let result = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
+        .args(["convert-excel", "--engine", "xls-simple-full", "--config"])
+        .arg(&config)
+        .args([&blocked, &available])
+        .output()?;
+    let report = output_json(&result)?;
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    let failed = &report["items"][0];
+    assert_eq!(failed["status"], "failed", "{report}");
+    assert!(failed["output"].is_null(), "{report}");
+    assert!(failed["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("无法创建输出目录")));
+    assert!(available_dir.join("xlsx").join("source.xlsx").is_file());
+    assert_eq!(fs::read(occupying_file)?, b"keep this file");
+    assert_eq!(fs::read(blocked)?, original);
+    assert_eq!(fs::read(available)?, original);
     Ok(())
 }
 
@@ -354,6 +1033,7 @@ fn conversion_cli_rejects_xlsx_payload_mislabeled_as_et() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 fn conversion_cli_normalizes_biff_xls_content_with_xlsx_suffix_via_com_save_as() -> Result<()> {
     if !spreadsheet_com_available() {
@@ -552,7 +1232,7 @@ fn conversion_menu_batch_uses_pywin32_and_preserves_sources() -> Result<()> {
     let source_bytes = [fs::read(&first)?, fs::read(&second)?];
 
     let input = format!(
-        "4\n4\n1\n1\n1\n{};{}\n0\n0\n",
+        "4\n4\n1\n4\n1\n{};{}\n0\n0\n",
         first.display(),
         second.display()
     );
@@ -835,7 +1515,7 @@ fn conversion_menu_and_cli_emit_redacted_dual_view_progress() -> Result<()> {
     assert!(failed_history["events"].as_array().is_some_and(|events| {
         events.iter().any(|event| {
             event["status"] == "failed"
-                && event["error_type"] == "external_engine_required"
+                && event["error_type"] == "conversion_failed"
                 && event["actual_engine"].is_null()
                 && event["input_index"] == 1
         })
@@ -1125,7 +1805,7 @@ fn file_sort_menu_supports_user_developer_and_off_progress_views() -> Result<()>
     let user_stderr = stderr(&user);
     assert!(!user_stderr.contains("正在读取文件排序配置"));
     assert!(!user_stderr.contains("已处理 1/1 个文件"));
-    assert!(!user_stderr.contains("耗时"), "{user_stderr}");
+    assert!(user_stderr.contains("结果 总耗时="), "{user_stderr}");
     assert!(!user_stderr.contains(&user_source.display().to_string()));
     assert!(!user_stderr.contains("sort-user-payload"));
     assert!(user_stderr.contains("实际改名数：1"), "{user_stderr}");
@@ -1227,7 +1907,7 @@ fn workbook_content_naming_menu_logs_user_developer_and_off_views() -> Result<()
     let user_stderr = stderr(&user);
     assert!(!user_stderr.contains("正在读取内容前缀配置"));
     assert!(!user_stderr.contains("已处理 1/1 个文件"));
-    assert!(!user_stderr.contains("耗时"), "{user_stderr}");
+    assert!(user_stderr.contains("结果 总耗时="), "{user_stderr}");
     assert!(!user_stderr.contains(&user_source.display().to_string()));
     assert!(!user_stderr.contains("content-user.xlsx"));
     // user 视图同样保存统一运行记录（1 个 .run.json）。
@@ -1339,7 +2019,7 @@ fn batch_rename_menu_supports_user_developer_and_off_progress_views() -> Result<
     let user_stderr = stderr(&user);
     assert!(!user_stderr.contains("正在读取批量重命名配置"));
     assert!(!user_stderr.contains("已处理 1/1 个文件或目录"));
-    assert!(!user_stderr.contains("耗时"), "{user_stderr}");
+    assert!(user_stderr.contains("结果 总耗时="), "{user_stderr}");
     assert!(!user_stderr.contains(&user_source.display().to_string()));
     assert!(!user_stderr.contains("Bank-user-report"));
     let user_history_name = user_stderr
@@ -1782,7 +2462,7 @@ fn output_json(output: &Output) -> Result<Value> {
         .filter(|(_, byte)| matches!(byte, b'{' | b'['))
         .map(|(index, _)| index)
         .min()
-        .context("CLI JSON output missing")?;
+        .with_context(|| format!("CLI JSON output missing; stdout: {}; stderr: {}", String::from_utf8_lossy(&output.stdout), stderr(output)))?;
     let mut deserializer = serde_json::Deserializer::from_slice(&output.stdout[start..]);
     Value::deserialize(&mut deserializer).context("decode CLI JSON output")
 }
@@ -1815,6 +2495,7 @@ fn stderr(output: &Output) -> String {
 /// 该测试需要 Windows Excel/WPS COM：夹具用 COM 现场生成带公式的 .xls，
 /// 转换后再用 excel_reader（calamine）读回缓存值。COM 不可用时明确跳过，
 /// 不伪报通过。
+#[cfg(windows)]
 #[test]
 fn conversion_writes_recalculated_formula_cache_for_calamine() -> Result<()> {
     if !spreadsheet_com_available() {
@@ -1831,7 +2512,7 @@ fn conversion_writes_recalculated_formula_cache_for_calamine() -> Result<()> {
         .arg(&source)
         .args(["--output"])
         .arg(&output)
-        .args(["--to", "xlsx"])
+        .args(["--to", "xlsx", "--engine", "com"])
         .output()?;
     logging_evidence::capture("formula-recalc-success", &converted)?;
     assert!(
@@ -1881,6 +2562,7 @@ fn conversion_writes_recalculated_formula_cache_for_calamine() -> Result<()> {
 }
 
 /// 生成一个带真实公式的旧版 .xls 夹具（值 10，公式 A4=A2*2+7）。
+#[cfg(windows)]
 fn make_formula_xls(path: &Path) -> Result<()> {
     // 纯 ASCII 脚本内容，避免 -File 模式下的编码差异。
     let script = format!(
@@ -1924,6 +2606,9 @@ try {{\n\
 
 /// 本机是否有可用的表格 COM 引擎（只探测注册表激活，不打开工作簿）。
 fn spreadsheet_com_available() -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
     let probe = "$ErrorActionPreference='Stop'; \
 $app=$null; foreach ($n in @('Excel.Application','ket.Application','KET.Application')) { \
 if ($null -eq $app) { try { $app=New-Object -ComObject $n } catch {} } }; \

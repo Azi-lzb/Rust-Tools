@@ -1,9 +1,9 @@
 //! OOXML/BIFF workbook input adapter for the timeline extraction rules.
 
 use crate::config::{PathMapRule, TimelineRule};
-use crate::rule_engine::{extract_cells_from_matrix, ExtractedCell, MergeRange, SheetValue};
-use anyhow::{anyhow, Context, Result};
-use excel_reader::{read_workbook, SheetDump};
+use crate::rule_engine::{ExtractedCell, MergeRange, SheetValue, extract_cells_from_matrix};
+use anyhow::{Context, Result, anyhow};
+use excel_reader::{SheetDump, read_workbook};
 use serde_json::Value;
 use std::path::Path;
 
@@ -258,7 +258,7 @@ fn parse_address(address: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::path::PathBuf;
 
     /// 表头里的日期只输出日期部分（用户 2026-11-09 口径）。

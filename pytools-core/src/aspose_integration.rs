@@ -1,5 +1,5 @@
 //! Explicit per-run calculation selection. Auto retains existing routing.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use excel_aspose::{AsposeWorkerBackend, CalcEngine, WorkbookRequest, WorkerConfig};
 use sha2::{Digest, Sha256};
 use std::{
@@ -114,7 +114,9 @@ pub(crate) fn worker_command() -> Result<(PathBuf, Vec<String>)> {
     if packaged.is_file() {
         return Ok((packaged, vec!["--stdio".to_owned()]));
     }
-    bail!("未找到 Aspose .NET Worker。请设置 RUSTTOOLS_ASPOSE_WORKER_EXE，或同时设置 RUSTTOOLS_ASPOSE_DOTNET 和 RUSTTOOLS_ASPOSE_WORKER_DLL；本次未回退其他计算引擎")
+    bail!(
+        "未找到 Aspose .NET Worker。请设置 RUSTTOOLS_ASPOSE_WORKER_EXE，或同时设置 RUSTTOOLS_ASPOSE_DOTNET 和 RUSTTOOLS_ASPOSE_WORKER_DLL；本次未回退其他计算引擎"
+    )
 }
 
 pub(crate) struct AsposeCalculationSession {
@@ -196,8 +198,10 @@ impl AsposeCalculationSession {
         let calc_inputs = vec![crate::aspose_post::trace_input_workbook(&working_copy)];
         let calc_archive =
             crate::aspose_post::archive_raw_candidate(&candidate, &self.diagnostic_dir)?;
-        let calc_post =
-            crate::aspose_post::verify_sanitized_business_sheets(&candidate, &result.output_sheets)?;
+        let calc_post = crate::aspose_post::verify_sanitized_business_sheets(
+            &candidate,
+            &result.output_sheets,
+        )?;
         if let Err(error) = crate::aspose_post::write_trace_record(
             &calc_archive,
             &self.run_id,
@@ -462,11 +466,10 @@ mod tests {
             validate_recalculated_workbook(&source, &write("wrong-data.xlsx", 20.0, "=A1+1")?)
                 .is_err()
         );
-        assert!(validate_recalculated_workbook(
-            &source,
-            &write("wrong-formula.xlsx", 10.0, "=A1+2")?
-        )
-        .is_err());
+        assert!(
+            validate_recalculated_workbook(&source, &write("wrong-formula.xlsx", 10.0, "=A1+2")?)
+                .is_err()
+        );
         Ok(())
     }
 }

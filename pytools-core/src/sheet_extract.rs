@@ -7,18 +7,18 @@
 use crate::config::ExtractTask;
 use crate::file_commit::{sha256_file, verify_planning_snapshot};
 use crate::summary_ops::{
-    excel_error_value, is_openpyxl_timedelta_format, iso_duration_serial, patch_error_cells,
-    PendingErrorCell, SummaryProgress, SummaryRunEvent,
+    PendingErrorCell, SummaryProgress, SummaryRunEvent, excel_error_value,
+    is_openpyxl_timedelta_format, iso_duration_serial, patch_error_cells,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Local, NaiveDateTime, Timelike};
 use excel_editor::{
-    inspect_xlsx_profile, EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode,
-    WorkbookFormat,
+    EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode, WorkbookFormat,
+    inspect_xlsx_profile,
 };
 use excel_reader::{
-    read_value_columns_with_iso_dates, read_workbook, read_xlsx_cell_number_formats,
-    read_xlsx_worksheet_extents, CellNumberFormatRequest, CellValue, SheetValues,
+    CellNumberFormatRequest, CellValue, SheetValues, read_value_columns_with_iso_dates,
+    read_workbook, read_xlsx_cell_number_formats, read_xlsx_worksheet_extents,
 };
 use excel_writer::{ExcelDateTime, Format, Workbook};
 use serde::Serialize;
@@ -2246,9 +2246,11 @@ fn apply_append_imports(
         drop_allowed: Default::default(),
     };
     plan.validate()?;
-    let execution =
-        crate::inplace_edit::execute_candidate(&plan, crate::inplace_edit::InPlaceEngine::Openpyxl)
-            .context("append extracted worksheets through openpyxl")?;
+    let execution = crate::inplace_edit::execute_append_candidate(
+        &plan,
+        crate::inplace_edit::InPlaceEngine::Openpyxl,
+    )
+    .context("append extracted worksheets through openpyxl")?;
     Ok((execution.engine, operations))
 }
 
@@ -2477,11 +2479,7 @@ fn column_number(letters: &str) -> usize {
             .saturating_mul(26)
             .saturating_add((letter.to_ascii_uppercase() - b'A' + 1) as usize)
     });
-    if column > 18_278 {
-        0
-    } else {
-        column
-    }
+    if column > 18_278 { 0 } else { column }
 }
 
 fn ordered<T: Ord>(left: T, right: T) -> (T, T) {

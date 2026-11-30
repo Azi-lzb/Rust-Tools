@@ -18,10 +18,11 @@ import sys
 import time
 import traceback
 import zipfile
+from bisect import bisect_left
 from copy import copy
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from xml.etree import ElementTree
 from xml.parsers import expat
 from xml.sax.saxutils import escape as xml_escape
@@ -225,11 +226,30 @@ def _formula_cache_destination(
     return current_sheet, _format_cell_address(row, column)
 
 
+def _cache_destination_for_plan(
+    operations: List[Dict[str, Any]],
+) -> Callable[[str, str], Optional[Tuple[str, str]]]:
+    if not all(op.get("operation") in ("create_sheet", "create_sheet_at", "set_cell_value", "set_formula_text")
+               for op in operations):
+        return lambda sheet, address: _formula_cache_destination(sheet, address, operations)
+
+    # Appends can contain thousands of cell writes. Their existing coordinates
+    # do not move, so use exact coordinate membership instead of replaying the
+    # entire plan for every saved cache or empty string.
+    written = {
+        (op["sheet"], _format_cell_address(*_parse_cell_address(op["cell"])))
+        for op in operations
+        if op.get("operation") in ("set_cell_value", "set_formula_text")
+    }
+    return lambda sheet, address: None if (sheet, address) in written else (sheet, address)
+
+
 def _uncovered_formula_cache_cells(path: Path, operations: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    destination = _cache_destination_for_plan(operations)
     return [
         (sheet, address)
         for sheet, address in _formula_cache_cells(path)
-        if _formula_cache_destination(sheet, address, operations) is not None
+        if destination(sheet, address) is not None
     ]
 
 
@@ -441,8 +461,6 @@ def _formula_cache_write_conflict(
         # saved caches and marks the workbook for a full calculation on open;
         # users may also invoke 4-4 when they need an immediate recalculation.
         return None
-    from openpyxl.utils.cell import coordinate_to_tuple
-
     formula_sensitive = any(
         operation.get("operation")
         in ("set_cell_value", "set_formula_text", "delete_rows", "insert_rows", "copy_range", "import_range")
@@ -455,35 +473,20 @@ def _formula_cache_write_conflict(
         # The loaded workbook is checked and rewritten before any candidate is saved.
         return None
 
-    if not _formula_cache_formulas(path):
-        return None
-
     if any(
         operation.get("operation") not in ("set_cell_value", "set_formula_text")
         for operation in operations
         if operation.get("operation")
         in ("set_cell_value", "set_formula_text", "delete_rows", "insert_rows", "copy_range", "import_range")
     ):
+        if not _formula_cache_formulas(path):
+            return None
         remaining = _uncovered_formula_cache_cells(path, operations)
         if remaining:
             return "formula-sensitive row/range operations cannot be proven independent of {} saved formula cache(s)".format(
                 len(remaining)
             )
         return None
-
-    writes = []
-    for operation in operations:
-        if operation.get("operation") not in ("set_cell_value", "set_formula_text"):
-            continue
-        sheet = operation.get("sheet")
-        address = operation.get("cell")
-        if not isinstance(sheet, str) or not isinstance(address, str):
-            return "a formula-sensitive cell write has no valid sheet/cell location"
-        try:
-            row, column = coordinate_to_tuple(address.replace("$", "").upper())
-        except ValueError:
-            return "a formula-sensitive cell write has an invalid address: " + address
-        writes.append((sheet, row, column))
 
     # 2026-11-10 用户口径：单元格写入与公式依赖相交时不再拒绝整个计划。
     # 依赖这些写入的公式缓存改由 _preserve_formula_caches 跳过恢复（输出里
@@ -677,26 +680,13 @@ def _prepare_openpyxl_row_deletion(workbook: Any, operation: Dict[str, Any]) -> 
 
 
 def _restore_formula_cache_cell(
-    worksheet_xml: bytes, address: str, cell_type: Optional[str], cached_value: str
+    cell_xml: bytes, address: str, cell_type: Optional[str], cached_value: str
 ) -> bytes:
-    escaped_address = re.escape(address.encode("ascii"))
-    cell_pattern = re.compile(
-        rb"<c\b(?=[^>]*\br=[\"']" + escaped_address + rb"[\"'])[^>]*>.*?</c>",
-        re.DOTALL,
-    )
-    matches = list(cell_pattern.finditer(worksheet_xml))
-    if len(matches) != 1:
-        logging.getLogger(__name__).warning(
-            "跳过公式缓存恢复：无法在保存结果中唯一定位 %s", address
-        )
-        return worksheet_xml
-    match = matches[0]
-    cell_xml = match.group(0)
     if re.search(rb"<f(?:\s|>)", cell_xml) is None:
         logging.getLogger(__name__).warning(
             "跳过公式缓存恢复：保存结果的 %s 没有公式", address
         )
-        return worksheet_xml
+        return cell_xml
     opening = re.match(rb"<c\b[^>]*>", cell_xml)
     if opening is None:
         raise WorkerError("formula_cache_restore_failed", "invalid formula cell " + address)
@@ -710,9 +700,7 @@ def _restore_formula_cache_cell(
         start_tag = start_tag[:-1] + b' t="' + cell_type.encode("ascii") + b'">'
     cell_xml = start_tag + cell_xml[opening.end():]
 
-    from xml.sax.saxutils import escape
-
-    escaped_value = escape(cached_value).encode("utf-8")
+    escaped_value = xml_escape(cached_value).encode("utf-8")
     value_pattern = re.compile(rb"<v(?:\s[^>]*)?>(.*?)</v>", re.DOTALL)
     if value_pattern.search(cell_xml):
         cell_xml = value_pattern.sub(
@@ -734,14 +722,52 @@ def _restore_formula_cache_cell(
                     "formula cell has no closing tag: " + address,
                 )
             cell_xml = cell_xml[:closing] + b"<v>" + escaped_value + b"</v>" + cell_xml[closing:]
-    return worksheet_xml[: match.start()] + cell_xml + worksheet_xml[match.end() :]
+    return cell_xml
 
 
-def _planned_write_cells(operations: List[Dict[str, Any]]) -> List[Tuple[str, int, int]]:
+def _restore_formula_cache_cells(
+    worksheet_xml: bytes, caches: Dict[str, Tuple[Optional[str], str]]
+) -> bytes:
+    addresses = {address.encode("ascii"): address for address in caches}
+    cell_pattern = re.compile(
+        rb'''<c(?=\s)(?=[^>]*\s+r=(["'])([A-Z]+[0-9]+)\1)(?:[^>]*?/>|[^>]*>.*?</c>)''',
+        re.DOTALL,
+    )
+    matches: Dict[str, Optional[Any]] = {}
+    for match in cell_pattern.finditer(worksheet_xml):
+        address = addresses.get(match.group(2))
+        if address is not None:
+            matches[address] = None if address in matches else match
+
+    edits = []
+    for address, (cell_type, cached_value) in caches.items():
+        match = matches.get(address)
+        if match is None:
+            logging.getLogger(__name__).warning(
+                "跳过公式缓存恢复：无法在保存结果中唯一定位 %s", address
+            )
+            continue
+        original = match.group(0)
+        updated = _restore_formula_cache_cell(original, address, cell_type, cached_value)
+        if updated != original:
+            edits.append((match.start(), match.end(), updated))
+    if not edits:
+        return worksheet_xml
+    segments = []
+    previous = 0
+    for start, end, updated in sorted(edits):
+        segments.append(worksheet_xml[previous:start])
+        segments.append(updated)
+        previous = end
+    segments.append(worksheet_xml[previous:])
+    return b"".join(segments)
+
+
+def _planned_write_cells(operations: List[Dict[str, Any]]) -> Dict[str, Dict[int, List[int]]]:
     """Collect set_cell_value / set_formula_text targets as (sheet, row, column)."""
     from openpyxl.utils.cell import coordinate_to_tuple
 
-    writes: List[Tuple[str, int, int]] = []
+    writes: Dict[str, Dict[int, List[int]]] = {}
     for operation in operations:
         if operation.get("operation") not in ("set_cell_value", "set_formula_text"):
             continue
@@ -753,7 +779,10 @@ def _planned_write_cells(operations: List[Dict[str, Any]]) -> List[Tuple[str, in
             row, column = coordinate_to_tuple(address.replace("$", "").upper())
         except ValueError:
             continue
-        writes.append((sheet, row, column))
+        writes.setdefault(sheet, {}).setdefault(column, []).append(row)
+    for columns in writes.values():
+        for rows in columns.values():
+            rows.sort()
     return writes
 
 
@@ -761,7 +790,7 @@ def _cache_depends_on_planned_writes(
     formula_sheet: str,
     formula_address: str,
     formula: str,
-    writes: List[Tuple[str, int, int]],
+    writes: Dict[str, Dict[int, List[int]]],
     dependency_context: Any,
 ) -> bool:
     """Whether restoring this cache would leave a value invalidated by the plan.
@@ -787,20 +816,25 @@ def _cache_depends_on_planned_writes(
         )
         if dependencies is None:
             return True
-    for write_sheet, write_row, write_column in writes:
-        for dependency_sheet, min_row, max_row, min_column, max_column in dependencies:
-            if (
-                write_sheet == dependency_sheet
-                and min_row <= write_row <= max_row
-                and min_column <= write_column <= max_column
-            ):
+    for sheet, min_row, max_row, min_column, max_column in dependencies:
+        for column, rows in writes.get(sheet, {}).items():
+            if not min_column <= column <= max_column:
+                continue
+            index = bisect_left(rows, min_row)
+            if index < len(rows) and rows[index] <= max_row:
                 return True
     return False
 
 
-def _preserve_formula_caches(input_path: Path, output_path: Path, operations: List[Dict[str, Any]]) -> None:
+def _preserve_formula_caches(
+    input_path: Path, output_path: Path, operations: List[Dict[str, Any]],
+    original_values: Dict[Tuple[str, str], Tuple[Optional[str], str]],
+) -> None:
+    if not original_values:
+        return
     cached_values = {}
     writes = _planned_write_cells(operations)
+    destination_for = _cache_destination_for_plan(operations)
     formulas = _formula_cache_formulas(input_path)
     cached_workbook = None
     if any("INDIRECT(" in formula.upper() or "OFFSET(" in formula.upper() for formula in formulas.values()):
@@ -813,8 +847,8 @@ def _preserve_formula_caches(input_path: Path, output_path: Path, operations: Li
             cached_workbook = None
     skipped_stale = 0
     try:
-        for key, value in _formula_cache_values(input_path).items():
-            destination = _formula_cache_destination(key[0], key[1], operations)
+        for key, value in original_values.items():
+            destination = destination_for(*key)
             if destination is None:
                 continue
             formula = formulas.get(key)
@@ -846,23 +880,30 @@ def _preserve_formula_caches(input_path: Path, output_path: Path, operations: Li
     try:
         with zipfile.ZipFile(str(output_path), "r") as package:
             title_to_part = _worksheet_parts_by_title(package)
+            parts = set(package.namelist())
+            by_part: Dict[str, Dict[str, Tuple[Optional[str], str]]] = {}
             updated_parts: Dict[str, bytes] = {}
-            for (title, address), (cell_type, cached_value) in cached_values.items():
+            for (title, address), value in cached_values.items():
                 part = title_to_part.get(title)
-                if not part or part not in package.namelist():
+                if not part or part not in parts:
                     raise WorkerError(
                         "formula_cache_restore_failed",
                         "worksheet is missing after openpyxl save: " + title,
                     )
-                worksheet_xml = updated_parts.get(part, package.read(part))
-                updated_parts[part] = _restore_formula_cache_cell(
-                    worksheet_xml, address, cell_type, cached_value
-                )
+                by_part.setdefault(part, {})[address] = value
+            for part, caches in by_part.items():
+                original = package.read(part)
+                updated = _restore_formula_cache_cells(original, caches)
+                if updated != original:
+                    updated_parts[part] = updated
+        if not updated_parts:
+            return
         with zipfile.ZipFile(str(output_path), "r") as source, zipfile.ZipFile(
             str(replacement), "w"
         ) as target:
             for item in source.infolist():
-                target.writestr(item, updated_parts.get(item.filename, source.read(item.filename)))
+                data = updated_parts.get(item.filename)
+                target.writestr(item, source.read(item.filename) if data is None else data)
         os.replace(str(replacement), str(output_path))
     except WorkerError:
         try:
@@ -1399,11 +1440,13 @@ def _restore_unmodified_empty_strings(input_path: Path, output_path: Path,
         if op.get("operation") in ("copy_range", "import_range") else op
         for op in operations
     ]
+    destination_for = _cache_destination_for_plan(mapping_operations)
+    column_moves = any(op.get("operation") in ("insert_columns", "delete_columns")
+                       for op in operations)
     for sheet, address in _explicit_empty_strings(input_path):
-        if any(op.get("operation") in ("insert_columns", "delete_columns")
-               for op in operations):
+        if column_moves:
             raise WorkerError("unsupported_empty_string_mapping", "column movement with literal empty text is not validated", unsupported=True)
-        destination = _formula_cache_destination(sheet, address, mapping_operations)
+        destination = destination_for(sheet, address)
         if destination is not None:
             targets.add(destination)
     if not targets:
@@ -1971,19 +2014,27 @@ def _preflight(request: Dict[str, Any]) -> Tuple[Path, Path, List[Dict[str, Any]
     workbook = plan.get("workbook") or {}
     if not workbook.get("inventory_complete", False):
         raise WorkerError("unknown_package_parts", "OOXML inventory is incomplete", unsupported=True)
-    formula_cache_conflict = _formula_cache_write_conflict(input_path, operations, request_id)
+    formula_cache_conflict = (
+        _formula_cache_write_conflict(input_path, operations, request_id)
+        if _preserve_existing_formula_caches(request, operations)
+        else None
+    )
     if formula_cache_conflict:
         raise WorkerError(
             "formula_cache_not_preserved",
             formula_cache_conflict,
             unsupported=True,
         )
+    checked_imports = set()
     for operation in operations:
         if operation["operation"] == "import_range":
             value = operation.get("source_workbook", "")
+            if value in checked_imports:
+                continue
             source = Path(value).resolve(strict=True)
             if source.suffix.lower() != ".xlsx" or not source.is_file() or not zipfile.is_zipfile(str(source)):
                 raise WorkerError("unsupported_import_source", "ImportRange currently accepts valid XLSX sources only", unsupported=True)
+            checked_imports.add(value)
     return input_path, output_path, operations
 
 
@@ -2947,6 +2998,17 @@ def _materialize_tracked_cells(path: Path, tracked: Dict[str, Set[str]]) -> None
         )
 
 
+def _preserve_existing_formula_caches(
+    request: Dict[str, Any], operations: List[Dict[str, Any]]
+) -> bool:
+    return request.get("preserve_formula_caches") is not False or any(
+        operation.get("operation") not in (
+            "create_sheet", "import_range", "set_cell_value", "set_formula_text"
+        )
+        for operation in operations
+    )
+
+
 def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
     started = time.monotonic()
     input_path, output_path, operations = _preflight(request)
@@ -2974,7 +3036,9 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
     try:
         initial_sheet_names = list(workbook.sheetnames)
         _rewrite_sheet_references_before_rename(workbook, operations)
-        if _formula_cache_values(input_path) and any(
+        preserve_formula_caches = _preserve_existing_formula_caches(request, operations)
+        original_cache_values = _formula_cache_values(input_path) if preserve_formula_caches else {}
+        if original_cache_values and any(
             operation.get("operation")
             in ("set_cell_value", "set_formula_text", "delete_rows", "insert_rows", "copy_range", "import_range")
             for operation in operations
@@ -3025,11 +3089,12 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
     try:
         _preserve_significant_string_whitespace(output_path)
         _materialize_tracked_cells(output_path, tracked_cells)
-        _materialize_explicit_style_attributes(output_path)
+        if request.get("normalize_default_cell_styles", True) is not False:
+            _materialize_explicit_style_attributes(output_path)
         # An adjusted reference may invalidate other sheets through indirect
         # dependencies. Restore the old caches only if the whole plan is independent.
-        if not invalidate_delete_caches:
-            _preserve_formula_caches(input_path, output_path, operations)
+        if preserve_formula_caches and not invalidate_delete_caches:
+            _preserve_formula_caches(input_path, output_path, operations, original_cache_values)
         _restore_cell_metadata_package_parts(input_path, output_path, operations)
         _restore_unmodified_column_dimensions(input_path, output_path, operations)
         _restore_header_footer_settings(input_path, output_path, operations)

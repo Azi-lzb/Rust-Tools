@@ -4,7 +4,7 @@
 //! menu executes the plan through the bundled openpyxl worker and validates the
 //! candidate before replacing the source workbook.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use excel_editor::{
     EditOperation, ExcelEditPlan, PreservationRequirement, WorkbookFeature, WorkbookFormat,
     WorkbookProfile,

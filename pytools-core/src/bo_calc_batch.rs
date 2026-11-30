@@ -59,7 +59,7 @@ pub(crate) fn recalculate_parallel(
 
 #[cfg(test)]
 mod tests {
-    use super::{recalculate_parallel, BatchOutcome};
+    use super::{BatchOutcome, recalculate_parallel};
     use crate::bo_calc::BoCalcConfig;
     use std::path::PathBuf;
 

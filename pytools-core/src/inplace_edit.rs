@@ -228,6 +228,14 @@ pub fn execute_candidate(
     execute_candidate_with_engine(plan, engine)
 }
 
+/// Execute a protected worksheet append without restoring or refreshing formula caches.
+pub fn execute_append_candidate(
+    plan: &ExcelEditPlan,
+    engine: InPlaceEngine,
+) -> Result<EditExecutionReport> {
+    crate::edit_plan::with_append_formula_policy(|| execute_candidate(plan, engine))
+}
+
 fn execute_candidate_with_engine(
     plan: &ExcelEditPlan,
     engine: InPlaceEngine,
@@ -404,15 +412,19 @@ mod tests {
             .collect(),
             drop_allowed: Default::default(),
         };
-        assert!(OpenpyxlXlsxValidator
-            .validate(&plan, &dir.join("correct.xlsx"))
-            .is_err());
+        assert!(
+            OpenpyxlXlsxValidator
+                .validate(&plan, &dir.join("correct.xlsx"))
+                .is_err()
+        );
         let relaxed = plan_for_engine(&plan, InPlaceEngine::Openpyxl);
         OpenpyxlXlsxValidator.validate(&relaxed, &dir.join("correct.xlsx"))?;
         for label in ["wrong-fill", "wrong-data"] {
-            assert!(OpenpyxlXlsxValidator
-                .validate(&relaxed, &dir.join(format!("{label}.xlsx")))
-                .is_err());
+            assert!(
+                OpenpyxlXlsxValidator
+                    .validate(&relaxed, &dir.join(format!("{label}.xlsx")))
+                    .is_err()
+            );
         }
         assert_eq!(std::fs::read(&source)?, before);
         assert!(!plan.output.exists());
@@ -482,9 +494,11 @@ mod tests {
             ] {
                 let adjusted = plan_for_engine(&source, engine);
                 assert!(!adjusted.preserve.contains(&PreservationRequirement::Styles));
-                assert!(!adjusted
-                    .preserve
-                    .contains(&PreservationRequirement::RowAndColumnDimensions));
+                assert!(
+                    !adjusted
+                        .preserve
+                        .contains(&PreservationRequirement::RowAndColumnDimensions)
+                );
                 for property in [
                     PreservationRequirement::CellValuesAndTypes,
                     PreservationRequirement::FormulaText,
@@ -497,9 +511,11 @@ mod tests {
                 assert_eq!(adjusted.output, source.output);
             }
             assert!(source.preserve.contains(&PreservationRequirement::Styles));
-            assert!(plan_for_engine(&source, InPlaceEngine::RustNative)
-                .preserve
-                .contains(&PreservationRequirement::Styles));
+            assert!(
+                plan_for_engine(&source, InPlaceEngine::RustNative)
+                    .preserve
+                    .contains(&PreservationRequirement::Styles)
+            );
         }
         for op in [
             EditOperation::SetRowHeight {
@@ -529,12 +545,16 @@ mod tests {
         ] {
             let mut source = base.clone();
             source.operations = vec![op];
-            assert!(plan_for_engine(&source, InPlaceEngine::Openpyxl)
-                .preserve
-                .contains(&PreservationRequirement::Styles));
-            assert!(plan_for_engine(&source, InPlaceEngine::Aspose)
-                .preserve
-                .contains(&PreservationRequirement::RowAndColumnDimensions));
+            assert!(
+                plan_for_engine(&source, InPlaceEngine::Openpyxl)
+                    .preserve
+                    .contains(&PreservationRequirement::Styles)
+            );
+            assert!(
+                plan_for_engine(&source, InPlaceEngine::Aspose)
+                    .preserve
+                    .contains(&PreservationRequirement::RowAndColumnDimensions)
+            );
         }
     }
 

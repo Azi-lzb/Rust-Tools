@@ -19,7 +19,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// why a betteroffice recalculation cannot be trusted and must fall back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,7 +319,7 @@ pub(crate) fn recalculate_with_validation_scope(
 /// the local clock as an Excel 1900-system serial (days since 1899-12-30).
 /// betteroffice has no clock of its own: without this, `NOW()`/`TODAY()` and
 /// everything built on them evaluate to `#VALUE!`.
-fn current_excel_serial() -> f64 {
+pub(crate) fn current_excel_serial() -> f64 {
     use chrono::{Datelike, Timelike};
     let now = chrono::Local::now();
     let date = chrono::NaiveDate::from_ymd_opt(now.year(), now.month(), now.day())

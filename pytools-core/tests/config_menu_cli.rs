@@ -75,6 +75,15 @@ fn missing_configuration_bootstraps_through_menu_and_can_be_viewed() -> Result<(
     assert!(stdout.contains("新建配置表"));
     assert!(stdout.contains("重新加载并查看配置状态"));
     assert!(!stdout.contains("实际读取组件"));
+    let sections = stdout
+        .lines()
+        .filter_map(|line| {
+            ["读取 ", "技术路径 ", "结果 总耗时="]
+                .into_iter()
+                .find(|part| line.contains(&format!("] {part}")))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sections, ["读取 ", "技术路径 ", "结果 总耗时="].repeat(3), "{stdout}");
 
     let workbook = read_workbook(&config)?;
     assert_eq!(workbook.sheets.len(), 12);

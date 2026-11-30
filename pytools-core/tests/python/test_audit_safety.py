@@ -1,7 +1,15 @@
-import __future__, ast, json, subprocess, sys, tempfile, unittest
+import __future__, ast, json, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 import openpyxl
 ROOT = Path(__file__).resolve().parents[3]
+
+def run_bash(script):
+    git_bash = Path('C:/Program Files/Git/bin/bash.exe')
+    bash = str(git_bash) if git_bash.is_file() else shutil.which('bash')
+    if bash is None:
+        raise unittest.SkipTest('requires Bash')
+    return subprocess.run([bash], input=script.encode('utf-8'), capture_output=True)
+
 class AuditSafety(unittest.TestCase):
     def test_print_same_sheet_replaces_merges_and_dimensions(self):
         rust=(ROOT/'pytools-core/src/static_print_engines.rs').read_text(encoding='utf-8')
@@ -38,25 +46,21 @@ class AuditSafety(unittest.TestCase):
                     self.assertEqual(path.read_bytes(),original)
             self.assertEqual(list(Path(d).iterdir()),[path])
     def test_glibc_ceiling_accepts_older_and_rejects_unknown(self):
-        bash=Path('C:/Program Files/Git/bin/bash.exe')
-        if not bash.exists(): bash=Path('/bin/bash')
         text=(ROOT/'pytools-core/packaging/build_deb.sh').read_text(encoding='utf-8')
         code=text.split('max_glibc="',1)[1].split('\necho "== staging',1)[0]
         code='max_glibc="'+code
         for version,good in [('2.17',True),('2.28',True),('2.28.0',True),('2.28.1',False),('2.9',True),('2.29',False),('',False)]:
             # Mock objdump only; never execute packaging, cargo or dpkg.
             payload='set -euo pipefail\nbinary=synthetic\nobjdump() { echo "GLIBC_'+version+'"; }\n'+code
-            result=subprocess.run([str(bash)],input=payload,text=True,capture_output=True)
+            result=run_bash(payload)
             self.assertEqual(result.returncode==0,good,(version,result.stdout,result.stderr))
     def test_release_guard_requires_main_and_explicit_acceptance(self):
-        bash=Path('C:/Program Files/Git/bin/bash.exe')
-        if not bash.exists(): bash=Path('/bin/bash')
         text=(ROOT/'pytools-core/packaging/build_deb.sh').read_text(encoding='utf-8')
         guard=text.split('case "${PACKAGE_KIND:-test}"',1)[1].split('esac',1)[0]
         guard='case "${PACKAGE_KIND:-test}"'+guard+'esac'
         for branch,kind,accepted,good in [('main','release','yes',True),('main','release','',False),('feature/business-development','release','yes',False),('test/business-coverage','test','',True)]:
             script='set -eu\nVERSION=synthetic\nbranch="'+branch+'"\nPACKAGE_KIND="'+kind+'"\nRELEASE_ACCEPTED="'+accepted+'"\n'+guard
-            result=subprocess.run([str(bash)],input=script,text=True,capture_output=True)
+            result=run_bash(script)
             self.assertEqual(result.returncode==0,good,(branch,kind,result.stderr))
     def test_packaging_has_no_host_install_side_effects(self):
         text=(ROOT/'pytools-core/packaging/build_deb.sh').read_text(encoding='utf-8')

@@ -9,7 +9,7 @@
 //! - **无嫌疑不发布**：预检未发现问题的文件不产出副本（字节不变语义），
 //!   在报告中记为 unchanged 并给出原因。
 //! - **.xls 旧格式**：Windows 可经 Excel/WPS COM 另存为 .xlsx 后再修复。
-//!   Linux 跳过并提示先用 4-4 的 Aspose .NET 转换。
+//!   Linux 跳过并提示先用 4-4 的纯 Rust 转换。
 
 use anyhow::{Context, Result};
 use ooxml_patch::repair_excel_com_open_issues;
@@ -40,6 +40,8 @@ pub struct ExcelOpenRepairFileResult {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ExcelOpenRepairRunReport {
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub actual_engines: std::collections::BTreeSet<&'static str>,
     pub files_scanned: usize,
     pub workbooks: usize,
     pub repaired: usize,
@@ -63,7 +65,7 @@ pub struct ExcelOpenRepairRunReport {
 pub enum LegacyConversionEngine {
     /// Windows：Excel/WPS COM（与 4-4 同一条 pywin32 路由）。
     WindowsCom,
-    /// 旧调用兼容。Linux 请先在 4-4 用 Aspose 转为 XLSX。
+    /// 旧调用兼容。Linux 请先在 4-4 转换为 XLSX/XLSM。
     LinuxLibreOffice,
 }
 
@@ -90,9 +92,11 @@ fn run_excel_open_repair_batch_inner(
     legacy_engine: Option<LegacyConversionEngine>,
 ) -> Result<ExcelOpenRepairRunReport> {
     let started = Instant::now();
-    let legacy_engine = legacy_engine.filter(|engine| *engine == LegacyConversionEngine::WindowsCom);
+    let legacy_engine =
+        legacy_engine.filter(|engine| *engine == LegacyConversionEngine::WindowsCom);
     let files = collect_inputs(inputs, recursive)?;
     let mut report = ExcelOpenRepairRunReport {
+        actual_engines: Default::default(),
         files_scanned: files.len(),
         workbooks: 0,
         repaired: 0,
@@ -138,6 +142,7 @@ fn run_excel_open_repair_batch_inner(
                         continue;
                     }
                 };
+                report.actual_engines.insert("Excel/WPS COM");
                 match convert_legacy_excel(
                     &input,
                     &candidate,
@@ -145,6 +150,7 @@ fn run_excel_open_repair_batch_inner(
                 ) {
                     Ok(()) => {
                         report.workbooks += 1;
+                        report.actual_engines.insert("OOXML Patch");
                         let repair = repair_excel_com_open_issues(&candidate);
                         if repair.changed {
                             report.repaired += 1;
@@ -223,7 +229,7 @@ fn run_excel_open_repair_batch_inner(
                 }
             }
             let hint = if is_legacy_excel && cfg!(target_os = "linux") {
-                "Linux 4-7 修复需要 XLSX/XLSM；请先用 4-4 的 Aspose .NET 将 XLS 转成 XLSX"
+                "Linux 4-7 修复需要 XLSX/XLSM；请先用 4-4 的纯 Rust 转换"
             } else if is_legacy_excel {
                 ".xls 需要先另存为 .xlsx 后才能修复；请使用 4-4 转换"
             } else {
@@ -285,6 +291,7 @@ fn run_excel_open_repair_batch_inner(
             });
             continue;
         }
+        report.actual_engines.insert("OOXML Patch");
         let repair = repair_excel_com_open_issues(&candidate);
         if repair.changed {
             report.repaired += 1;
@@ -361,6 +368,7 @@ pub fn run_excel_open_repair_batch_aspose(
     let started = Instant::now();
     let files = collect_inputs(inputs, recursive)?;
     let mut report = ExcelOpenRepairRunReport {
+        actual_engines: Default::default(),
         files_scanned: files.len(),
         workbooks: 0,
         repaired: 0,
@@ -430,6 +438,7 @@ pub fn run_excel_open_repair_batch_aspose(
             let stage = scratch.join("input.xlsx");
             let candidate = scratch.join("candidate.xlsx");
             if extension == "xls" {
+                report.actual_engines.insert("Aspose .NET");
                 crate::conversion::convert_one_with_runtime(
                     &input,
                     &candidate,
@@ -445,6 +454,7 @@ pub fn run_excel_open_repair_batch_aspose(
             } else {
                 &stage
             };
+            report.actual_engines.insert("OOXML Patch");
             let repair = repair_excel_com_open_issues(repair_path);
             if !repair.changed && extension == "xlsx" {
                 item.status = "unchanged".into();
@@ -452,6 +462,7 @@ pub fn run_excel_open_repair_batch_aspose(
                 return Ok(());
             }
             if extension == "xlsx" {
+                report.actual_engines.insert("Aspose .NET");
                 crate::conversion::convert_one_with_runtime(
                     &stage,
                     &candidate,
@@ -550,7 +561,7 @@ fn convert_legacy_excel(input: &Path, target: &Path, engine: LegacyConversionEng
                 }
             }
             LegacyConversionEngine::LinuxLibreOffice => {
-                anyhow::bail!("请先用 4-4 的 Aspose .NET 将 XLS 转成 XLSX");
+                anyhow::bail!("请先用 4-4 的纯 Rust 转换");
             }
         }
         if !staging.is_file() || fs::metadata(&staging)?.len() == 0 {

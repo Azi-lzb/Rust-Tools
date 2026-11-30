@@ -5,7 +5,7 @@
 use chrono::Local;
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -467,6 +467,8 @@ pub struct RunSummary {
     pub input_stats: InputStats,
     /// False when an entry point cannot yet account for every selected input.
     pub input_stats_available: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub actual_engines: BTreeSet<String>,
     pub inputs: Vec<InputResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet_stats: Option<SheetStats>,
@@ -588,13 +590,95 @@ pub fn format_terminal_summary(summary: &RunSummary, issue_limit: usize) -> Vec<
     format_terminal_summary_with_outputs(summary, issue_limit, &[])
 }
 
-/// Grouped, multi-line terminal summary.
-///
-/// Every statistic previously shared one long line ("选择 100，尝试 100，成功
-/// 99，失败 1，…"), which users could not scan. The groups are: status header,
-/// input scale, feature-specific business metrics, items needing attention,
-/// outputs, and elapsed time. Groups with nothing to report are omitted
-/// entirely instead of printing zeroes.
+pub fn terminal_reading_line(
+    selected: Option<u64>,
+    enabled_config: Option<u64>,
+    elapsed: Option<(&str, u128)>,
+) -> String {
+    let mut fields = Vec::new();
+    if let Some(count) = selected {
+        fields.push(format!("files_selected={count}"));
+    }
+    if let Some(count) = enabled_config {
+        fields.push(format!("config_enabled={count}"));
+    }
+    if let Some((label, ms)) = elapsed {
+        fields.push(format!("{label}={}", elapsed_seconds(ms)));
+    }
+    if fields.is_empty() {
+        fields.push("读入规模未记录".to_owned());
+    }
+    format!("读取 {}", fields.join(" "))
+}
+
+pub fn terminal_technology_line<'a>(engines: impl IntoIterator<Item = &'a str>) -> String {
+    let names = engines
+        .into_iter()
+        .flat_map(|engine| engine.split(" + "))
+        .filter(|engine| !engine.is_empty())
+        .map(|engine| match engine {
+            "calamine" | "Calamine via excel-reader" => "Calamine",
+            "openpyxl" | "openpyxl_worker" => "Openpyxl",
+            "excel_com" | "pywin32_com" => "Excel/WPS COM",
+            "Rust append planning" => "Rust 去重规划",
+            "RustFilesystem" | "std::fs" | "Rust std::fs" => "Rust 文件系统",
+            "namespace-aware OOXML supplement"
+            | "excel-reader::read_xlsx_worksheet_extents" => "OOXML 结构读取",
+            other => other,
+        })
+        .collect::<BTreeSet<_>>();
+    if names.is_empty() {
+        "技术路径 未记录执行引擎".to_owned()
+    } else {
+        format!(
+            "技术路径 {}",
+            names.into_iter().collect::<Vec<_>>().join(" / ")
+        )
+    }
+}
+
+pub fn elapsed_seconds(ms: u128) -> String {
+    format!("{}.{:03}s", ms / 1000, ms % 1000)
+}
+
+pub fn terminal_batch_total(name: &str, metrics: &[(&str, u64)], elapsed_ms: u128) -> String {
+    let mut line = format!("{name}总计");
+    for (label, count) in metrics {
+        line.push_str(&format!(" {label}={count}"));
+    }
+    line.push_str(&format!(" 耗时={}", elapsed_seconds(elapsed_ms)));
+    line
+}
+
+pub fn terminal_result_line(status: TaskStatus, elapsed_ms: u128) -> String {
+    let status = match status {
+        TaskStatus::Success => "ok",
+        TaskStatus::PartialSuccess => "partial",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Cancelled => "cancelled",
+        TaskStatus::NoOp => "no_changes",
+    };
+    format!("结果 总耗时={} status={status}", elapsed_seconds(elapsed_ms))
+}
+
+pub fn terminal_config_result(
+    status: &str,
+    row: usize,
+    metrics: &[(&str, usize)],
+    elapsed: Option<(&str, u128)>,
+) -> String {
+    let mut line = format!("{status} row={row}");
+    for (key, value) in metrics {
+        line.push_str(&format!(" {key}={value}"));
+    }
+    if let Some((key, ms)) = elapsed {
+        line.push_str(&format!(" {key}={}", elapsed_seconds(ms)));
+    }
+    line
+}
+
+/// Group the final terminal overview by input, actual execution technology,
+/// and business result. Detailed events remain available to developers.
 pub fn format_terminal_summary_with_outputs(
     summary: &RunSummary,
     _issue_limit: usize,
@@ -643,7 +727,62 @@ pub fn format_terminal_summary_with_outputs(
         }
         TaskStatus::NoOp => "无需修改",
     };
-    let mut lines = vec![format!("{}：{status}", summary.feature_name)];
+    let mut totals = Vec::new();
+    let configuration_counts = [
+        ["成功配置任务", "跳过配置任务", "失败配置任务"],
+        ["成功配置项", "跳过配置项", "失败配置项"],
+    ]
+    .into_iter()
+    .find_map(|keys| {
+        let [ok, skipped, failed] = keys.map(|key| {
+            summary
+                .business_metrics
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+        });
+        Some([ok?, skipped?, failed?])
+    });
+    if let Some(counts) = configuration_counts {
+        totals.extend(["任务成功", "跳过", "失败"].into_iter().zip(counts));
+    } else if summary.input_stats_available {
+        totals.extend([
+            ("文件成功", stats.succeeded as u64),
+            ("跳过", stats.skipped as u64),
+            ("失败", stats.failed as u64),
+        ]);
+        totals.extend(
+            [
+                ("取消", stats.cancelled as u64),
+                ("未完成", stats.pending as u64),
+            ]
+            .into_iter()
+            .filter(|(_, count)| *count > 0),
+        );
+    }
+    let mut lines = vec![
+        terminal_reading_line(
+            (summary.input_stats_available || stats.selected > 0).then_some(stats.selected as u64),
+            summary
+                .business_metrics
+                .get("启用配置项数")
+                .and_then(serde_json::Value::as_u64),
+            summary
+                .performance_stats
+                .as_ref()
+                .and_then(|stats| stats.read_elapsed_ms)
+                .map(|ms| ("elapsed", ms))
+                .or_else(|| {
+                    summary
+                        .business_metrics
+                        .get("读取与规划耗时毫秒")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|ms| ("prepare_elapsed", u128::from(ms)))
+                }),
+        ),
+        terminal_technology_line(summary.actual_engines.iter().map(String::as_str)),
+        terminal_result_line(summary.overall_status, summary.total_elapsed_ms),
+        format!("{}：{status}", summary.feature_name),
+    ];
     if summary.input_stats_available {
         let mut counts = Vec::new();
         for (label, value) in [
@@ -669,8 +808,14 @@ pub fn format_terminal_summary_with_outputs(
     let mut business = Vec::new();
     if modified_books > 0 {
         business.push(format!("已修改：{modified_books} 个工作簿"));
+        totals.push(("修改工作簿", modified_books as u64));
     }
     if let Some(records) = &summary.record_stats {
+        if let Some(value) = records.rows_written {
+            totals.push(("写入行数", value as u64));
+        } else if let Some(value) = records.rows_processed {
+            totals.push(("处理行数", value as u64));
+        }
         let mut values = Vec::new();
         if let Some(value) = records.rows_processed.filter(|value| *value > 0) {
             let label = match summary.feature_id.as_str() {
@@ -691,6 +836,12 @@ pub fn format_terminal_summary_with_outputs(
         .as_ref()
         .filter(|_| modified_books == 0)
     {
+        if let Some(value) = output.workbooks_saved {
+            totals.push(("保存工作簿", value as u64));
+        }
+        if let Some(value) = output.sheets_saved {
+            totals.push(("保存工作表", value as u64));
+        }
         let mut values = Vec::new();
         if let Some(value) = output.workbooks_saved.filter(|value| *value > 0) {
             values.push(format!("工作簿 {value} 个"));
@@ -725,6 +876,22 @@ pub fn format_terminal_summary_with_outputs(
                 && matches!(name.as_str(), "命中目标工作表数" | "修改工作表数"))
         {
             continue;
+        }
+
+        let repeats_final_status = matches!(
+            name.as_str(),
+            "成功配置任务"
+                | "跳过配置任务"
+                | "失败配置任务"
+                | "成功配置项"
+                | "跳过配置项"
+                | "失败配置项"
+        ) || (summary.input_stats_available
+            && matches!(name.as_str(), "成功转换数" | "失败转换数" | "跳过文件数"));
+        if !repeats_final_status && !totals.iter().any(|(label, _)| *label == name) {
+            if let Some(count) = value.as_u64() {
+                totals.push((name, count));
+            }
         }
 
         // Zero counters repeat what the status line already implies and push
@@ -798,6 +965,17 @@ pub fn format_terminal_summary_with_outputs(
         }));
     }
     if let Some(error) = &summary.error_summary {
+        let stage = match error.stage.as_str() {
+            "configuration_read" | "configuration_load" => "读取配置",
+            "configuration_repair" => "修复配置",
+            "configuration_validation" => "配置校验",
+            "workbook_read" | "source_read" | "extent_scan" | "value_read" => "读取工作簿",
+            "output_save" | "report_write" | "summary_write" => "保存结果",
+            "target_commit" | "report_publish" => "提交结果",
+            "open_resource" => "打开资源",
+            other => other,
+        };
+        lines.push(format!("失败阶段：{stage}"));
         let location = [error.file_name.as_deref(), error.sheet_name.as_deref()]
             .into_iter()
             .flatten()
@@ -837,6 +1015,15 @@ pub fn format_terminal_summary_with_outputs(
         if let Some(path) = &summary.diagnostic_log_path {
             lines.push(format!("详细日志：{path}"));
         }
+    }
+    // 2-3 prints its totals after the configuration rows with the exact
+    // committed append count and the completed targets' dedup count.
+    if summary.feature_id != "2-3" || summary.error_summary.is_some() {
+        lines.push(terminal_batch_total(
+            &summary.feature_name,
+            &totals,
+            summary.total_elapsed_ms,
+        ));
     }
     lines
 }
@@ -925,12 +1112,12 @@ pub fn is_summary_frame_line(line: &str) -> bool {
 /// task partially failed, attention items are WARN, and the recorded
 /// execution-error line is ERROR.
 pub fn summary_line_level(line: &str, overall: TaskStatus) -> Level {
-    if is_summary_frame_line(line) {
+    if is_summary_frame_line(line) || line.starts_with("读取 ") || line.starts_with("技术路径 ") {
         return Level::Info;
     }
     // The recorded execution failure (`[CODE] …（阶段 stage）：…`) is the one
     // line that is an actual program error.
-    if line.starts_with("失败：")
+    if line.starts_with("失败：") || line.starts_with("失败阶段：")
         || (line.trim_start().starts_with('[') && line.contains("（阶段 "))
     {
         return Level::Error;
@@ -961,6 +1148,7 @@ pub struct RunTracker {
     sheets: Vec<SheetResult>,
     business_issues: Vec<BusinessIssue>,
     business_metrics: BTreeMap<String, serde_json::Value>,
+    actual_engines: BTreeSet<String>,
 }
 
 fn diagnostic_input_paths(files: &[PathBuf]) -> Vec<String> {
@@ -1012,6 +1200,7 @@ impl RunTracker {
             sheets: Vec::new(),
             business_issues: Vec::new(),
             business_metrics: BTreeMap::new(),
+            actual_engines: BTreeSet::new(),
             input_paths: diagnostic_input_paths(files),
             inputs: files
                 .iter()
@@ -1029,6 +1218,12 @@ impl RunTracker {
 
     pub fn set_discovered(&mut self, count: usize) {
         self.discovered = Some(count);
+    }
+
+    pub fn record_engine(&mut self, engine: &str) {
+        if !engine.is_empty() && !self.actual_engines.contains(engine) {
+            self.actual_engines.insert(engine.to_owned());
+        }
     }
 
     pub fn record_business_issue(&mut self, issue: BusinessIssue) {
@@ -1342,6 +1537,7 @@ impl RunTracker {
             overall_status,
             input_stats: final_stats,
             input_stats_available: true,
+            actual_engines: self.actual_engines.clone(),
             inputs,
             sheet_stats: (!self.sheets.is_empty()).then(|| self.sheet_stats()),
             sheets: self.sheets.clone(),
@@ -1425,7 +1621,7 @@ pub fn retain_completed_events(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "diagnostic directory is not a real directory",
-            ))
+            ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
@@ -1535,7 +1731,13 @@ mod tests {
         run.set_business_metric("保存文件数", serde_json::json!(1));
         let summary = run.finish(false, false, false, vec!["source.xlsx".to_owned()], None);
         let lines = format_terminal_summary(&summary, 8);
-        assert_eq!(lines, vec!["修改外汇页眉：执行成功", "已修改：1 个工作簿"]);
+        assert_eq!(
+            &lines[3..5],
+            ["修改外汇页眉：执行成功", "已修改：1 个工作簿"]
+        );
+        assert!(
+            lines[5].starts_with("修改外汇页眉总计 文件成功=1 跳过=0 失败=0 修改工作簿=1 耗时=")
+        );
         assert_eq!(summary.business_metrics["命中目标工作表数"], 2);
         assert_eq!(summary.output_paths, vec!["source.xlsx"]);
     }
@@ -1558,11 +1760,13 @@ mod tests {
             input.status,
             FileStatus::Succeeded | FileStatus::Skipped | FileStatus::Failed
         )));
-        assert!(summary.inputs[0]
-            .message
-            .as_ref()
-            .unwrap()
-            .contains("未处理"));
+        assert!(
+            summary.inputs[0]
+                .message
+                .as_ref()
+                .unwrap()
+                .contains("未处理")
+        );
         assert_eq!(
             run.input_stats().pending,
             1,
@@ -1586,11 +1790,12 @@ mod tests {
             run.input_result(1).unwrap().file_name,
             run.input_result(2).unwrap().file_name
         );
-        assert!(!run
-            .input_result(1)
-            .unwrap()
-            .file_name
-            .contains(&base.to_string_lossy().to_string()));
+        assert!(
+            !run.input_result(1)
+                .unwrap()
+                .file_name
+                .contains(&base.to_string_lossy().to_string())
+        );
     }
 
     #[test]
@@ -1661,11 +1866,12 @@ mod tests {
             let summary = run.finish(false, false, false, vec![], None);
             assert_eq!(summary.input_stats.succeeded, count);
             let lines = format_terminal_summary(&summary, 8);
-            assert_eq!(lines.len(), 2);
+            assert_eq!(lines.len(), 6);
             let text = lines.join("\n");
             assert!(text.contains(&format!("{count} 个成功")));
             assert!(!text.contains("private-input"));
-            assert!(!text.contains("耗时"));
+            assert!(text.contains("结果 总耗时="));
+            assert!(lines[5].starts_with(&format!("提取总计 文件成功={count} 跳过=0 失败=0 耗时=")));
             assert!(!text.contains("尝试"));
         }
     }
@@ -1771,6 +1977,10 @@ mod tests {
         assert!(lines.contains("执行完成，发现业务异常"));
         assert!(lines.contains("检查任务数：3"));
         assert!(lines.contains("配置校验"));
+        let totals = lines.lines().last().unwrap();
+        assert!(totals.starts_with("按配置预校验去重任务总计 "));
+        assert!(totals.contains("通过配置数=2"));
+        assert!(!totals.contains("文件成功="));
         assert!(!lines.contains("选择 0"));
         assert!(!lines.contains("成功 0，失败 0"));
     }
@@ -1804,6 +2014,8 @@ mod tests {
         });
 
         let lines = format_terminal_summary(&summary, 8).join("\n");
+        assert!(lines.contains("status=failed"));
+        assert!(lines.contains("失败阶段：读取工作簿"));
         assert!(lines.contains("失败：机构甲.xlsx / 资产，工作簿无法打开"));
     }
 

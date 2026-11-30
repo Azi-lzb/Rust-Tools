@@ -6,14 +6,14 @@
 //!
 //! The older LibreOffice batch implementation remains dormant for now.
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use encoding_rs::GBK;
 use excel_editor::{
     BackendCapability, CapabilityEvidence, CapabilityStatus, EditOperation, EngineId,
     ExcelEditPlan, OpenpyxlWorkerConfig, PreservationRequirement, RangeStyleMode, WorkbookFormat,
 };
 use excel_reader::{
-    read_value_columns_with_iso_dates, read_workbook, CellValue as ReaderCellValue, WorkbookDump,
+    CellValue as ReaderCellValue, WorkbookDump, read_value_columns_with_iso_dates, read_workbook,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -46,6 +46,8 @@ const WPS_NATIVE_FILE_FORMAT_MIN: i32 = 65_521;
 /// State scoped to one user conversion request or batch.
 pub struct ConversionRuntime {
     pub(crate) aspose_converter: Option<crate::aspose_conversion::AsposeConversionSession>,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) independent_xls: crate::independent_xls::ConverterSession,
     pub(crate) aspose_document_converter: Option<crate::aspose_documents::AsposeDocumentSession>,
     validation_execution: crate::aspose_integration::ValidationExecution,
     aspose_calculator: Option<crate::aspose_integration::AsposeCalculationSession>,
@@ -62,6 +64,8 @@ impl Default for ConversionRuntime {
     fn default() -> Self {
         Self {
             aspose_converter: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            independent_xls: Default::default(),
             aspose_document_converter: None,
             validation_execution: crate::aspose_integration::ValidationExecution::default(),
             aspose_calculator: None,
@@ -374,9 +378,9 @@ fn run_soffice_process(arguments: &[String]) -> Result<LibreOfficeRunOutcome> {
         .args(arguments)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().with_context(|| {
-        "该功能需要外部引擎: LibreOffice is unavailable; install soffice to use this conversion"
-    })?;
+    let mut child = command.spawn().with_context(
+        || "该功能需要外部引擎: LibreOffice is unavailable; install soffice to use this conversion",
+    )?;
     let process_id = child.id();
     let output = child
         .wait_with_output()
@@ -418,7 +422,7 @@ fn select_conversion_engine(
             _ => "pywin32",
         };
     }
-    // Linux 的 XLS→XLSX 已在转换入口分流至 Aspose。
+    // Linux 的 BIFF8 XLS 自动转换已在转换入口分流至简易探针（全）。
     "pywin32"
 }
 
@@ -844,8 +848,8 @@ impl ConversionRuntime {
             let changes = changes.iter().map(|(old_name, new_name)| {
                 serde_json::json!({"old_name": old_name, "new_name": new_name})
             }).collect::<Vec<_>>();
-            let verify_sheet_names =
-                crate::result_validation::current() != crate::result_validation::ResultValidation::Off;
+            let verify_sheet_names = crate::result_validation::current()
+                != crate::result_validation::ResultValidation::Off;
             let response = self.pywin32.as_mut().expect("worker initialized").request(
                 &serde_json::json!({
                     "op": "rename_sheets",
@@ -868,7 +872,9 @@ impl ConversionRuntime {
         #[cfg(not(windows))]
         {
             let _ = (candidate, changes);
-            bail!("工作表改名及公式依赖更新依赖随包 openpyxl worker；该运行时目前只在 Windows 构建中提供")
+            bail!(
+                "工作表改名及公式依赖更新依赖随包 openpyxl worker；该运行时目前只在 Windows 构建中提供"
+            )
         }
     }
 
@@ -2376,7 +2382,9 @@ pub(crate) fn run_fidelity_conversion_with_runtime(
 ) -> Result<String> {
     if std::env::var_os("PYTOOLS_CONVERT_ENGINES_DISABLED").is_some() {
         // Test override: simulate an environment with no external engine.
-        bail!("该功能需要外部引擎: no conversion engine is available (PYTOOLS_CONVERT_ENGINES_DISABLED)");
+        bail!(
+            "该功能需要外部引擎: no conversion engine is available (PYTOOLS_CONVERT_ENGINES_DISABLED)"
+        );
     }
     ensure!(
         engine == "auto" || engine == "lo" || engine == "com" || engine == "pywin32",
@@ -2384,7 +2392,7 @@ pub(crate) fn run_fidelity_conversion_with_runtime(
     );
     ensure!(
         engine != "lo",
-        "LibreOffice 不用于格式转换；XLS→XLSX 请使用 4-4 的 Aspose .NET"
+        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的纯 Rust 转换"
     );
     ensure!(
         input.is_file(),
@@ -2471,7 +2479,13 @@ pub(crate) fn run_fidelity_conversion_with_runtime(
             }
             None
         }
-        "pywin32" if cfg!(windows) => Some(run_pywin32(input, &converted, target, &source_ext, runtime)?),
+        "pywin32" if cfg!(windows) => Some(run_pywin32(
+            input,
+            &converted,
+            target,
+            &source_ext,
+            runtime,
+        )?),
         "pywin32" => bail!(
             "该功能需要外部引擎: Excel/Word COM conversion requires Windows with Microsoft Office or WPS installed"
         ),
@@ -2603,9 +2617,9 @@ fn run_libreoffice(input: &Path, temp_dir: &Path, target: &str) -> Result<()> {
         .arg(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = command.output().with_context(|| {
-        "该功能需要外部引擎: LibreOffice is unavailable; install soffice to use this conversion"
-    })?;
+    let output = command.output().with_context(
+        || "该功能需要外部引擎: LibreOffice is unavailable; install soffice to use this conversion",
+    )?;
     ensure!(
         output.status.success(),
         "LibreOffice conversion failed ({}): {}",
@@ -2848,9 +2862,9 @@ fn extract_word_text_lo(input: &Path, output_dir: &Path) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .with_context(|| {
-            "该功能需要外部引擎: LibreOffice is required to validate converted Word text"
-        })?;
+        .with_context(
+            || "该功能需要外部引擎: LibreOffice is required to validate converted Word text",
+        )?;
     ensure!(
         command.status.success(),
         "LibreOffice text extraction failed: {}",
@@ -3433,21 +3447,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::parse_named_validation_region;
     use super::{
-        cell_values_equal, compare_workbooks, file_uri, libreoffice_batch_request,
-        libreoffice_user_installation_arg, select_conversion_engine, select_fidelity_engine,
-        unique_sibling_conversion_candidate, ConversionRuntime, LibreOfficeExecutor,
-        LibreOfficeRunOutcome,
+        ConversionRuntime, LibreOfficeExecutor, LibreOfficeRunOutcome, cell_values_equal,
+        compare_workbooks, file_uri, libreoffice_batch_request, libreoffice_user_installation_arg,
+        select_conversion_engine, select_fidelity_engine, unique_sibling_conversion_candidate,
     };
-    use super::{extract_named_validation_cells, NamedValidationRegionRequest};
+    use super::{NamedValidationRegionRequest, extract_named_validation_cells};
     use anyhow::Result;
     use excel_editor::OpenpyxlWorkerConfig;
-    use ooxml_patch::{copy_cell_region, CellRegionCopyRequest};
+    use ooxml_patch::{CellRegionCopyRequest, copy_cell_region};
     use std::fs::{self, File};
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
-    use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+    use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
     fn fake_input(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
@@ -3523,8 +3536,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires the packaged Openpyxl runtime; run explicitly for fallback verification"]
-    fn named_validation_uses_protected_openpyxl_fallback_for_unsupported_helper_relations(
-    ) -> Result<()> {
+    fn named_validation_uses_protected_openpyxl_fallback_for_unsupported_helper_relations()
+    -> Result<()> {
         let root = unique_test_root("named-validation-openpyxl-fallback")?;
         let template = root.join("template.xlsx");
         let working_copy = root.join("source-copy.xlsx");
@@ -4004,7 +4017,10 @@ mod tests {
         // Linux XLS is handled before this Windows fidelity backend.
         // None of its other automatic requests selects LibreOffice.
         for source in ["xls", "xlsm", "xlsb", "et", "ett", "xlsx"] {
-            assert_eq!(select_conversion_engine("auto", source, "xlsx", false), "pywin32");
+            assert_eq!(
+                select_conversion_engine("auto", source, "xlsx", false),
+                "pywin32"
+            );
         }
         // The retired Rust COM channel is only kept as a CLI alias.
         assert_eq!(

@@ -1,11 +1,11 @@
 //! Excel edit plans for the remaining first/second batch operations.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use excel_editor::{
-    inspect_xlsx_profile, CellValue, EditOperation, ExcelEditPlan, PreservationRequirement,
-    WorkbookFormat,
+    CellValue, EditOperation, ExcelEditPlan, PreservationRequirement, WorkbookFormat,
+    inspect_xlsx_profile,
 };
-use excel_reader::{read_workbook, SheetDump};
+use excel_reader::{read_matching_workbook_cells, SheetDump};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -14,6 +14,7 @@ use std::{
 
 const BRANCH_KEY: &str = "分机构";
 const VILLAGE_KEY: &str = "村镇银行";
+const VILLAGE_SOURCE_SHEETS: [&str; 3] = ["村镇银行本外币", "村镇银行人民币", "村镇银行外汇"];
 const SPLIT_NAMES: [&str; 2] = ["博罗长江村镇银行", "惠东惠民村镇银行"];
 const INST_KEYS: [&str; 2] = ["惠州市", "涉农贷款分机构"];
 const AREA_KEYS: [&str; 2] = ["本外币", "涉农贷款分地区"];
@@ -39,13 +40,20 @@ pub fn build_village_split_plan(
     target: &Path,
     output: &Path,
 ) -> Result<PlanBuildReport> {
-    let cur = read_workbook(current)
-        .with_context(|| format!("read current workbook {}", current.display()))?;
-    let prev = read_workbook(previous)
+    let cur = read_matching_workbook_cells(current, |name| {
+        VILLAGE_SOURCE_SHEETS.iter().any(|key| name.contains(key))
+    })
+    .with_context(|| format!("read current workbook {}", current.display()))?;
+    let previous_names = VILLAGE_SOURCE_SHEETS
+        .iter()
+        .filter_map(|key| cur.sheets.iter().find(|sheet| sheet.name.contains(key)))
+        .map(|sheet| sheet.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let prev = read_matching_workbook_cells(previous, |name| previous_names.contains(name))
         .with_context(|| format!("read previous workbook {}", previous.display()))?;
-    let target_dump = read_workbook(target)
+    let target_dump = read_matching_workbook_cells(target, |name| name.contains(BRANCH_KEY))
         .with_context(|| format!("read target workbook {}", target.display()))?;
-    let matrix = village_matrix(&cur, &prev);
+    let matrix = village_matrix(&cur.sheets, &prev.sheets);
     anyhow::ensure!(
         !(numeric_plan(&matrix[0][0]) == 0.0 && numeric_plan(&matrix[0][4]) == 0.0),
         "village-bank matrix is empty; no output plan created"
@@ -53,11 +61,7 @@ pub fn build_village_split_plan(
     let mut operations = Vec::new();
     let mut matched_sheets = 0;
     let mut warnings = Vec::new();
-    for sheet in target_dump
-        .sheets
-        .iter()
-        .filter(|sheet| sheet.name.contains(BRANCH_KEY))
-    {
+    for sheet in &target_dump.sheets {
         let kind = if sheet.name.contains("本外币") {
             0
         } else if sheet.name.contains("人民币") {
@@ -109,7 +113,10 @@ pub fn build_village_split_plan(
         }
         matched_sheets += 1;
     }
-    let changed_cells = operations.len();
+    let changed_cells = operations
+        .iter()
+        .filter(|operation| matches!(operation, EditOperation::SetCellValue { .. }))
+        .count();
     let plan = make_plan(target, output, operations, "split-village-bank")?;
     Ok(PlanBuildReport {
         input: target.into(),
@@ -158,14 +165,10 @@ pub fn find_foreign_bank_rows(
         !foreign_names.is_empty(),
         "foreign-institution mapping is empty"
     );
-    let dump = read_workbook(input)?;
+    let dump = read_matching_workbook_cells(input, |name| name.contains(BRANCH_KEY))?;
     let mut deletions = Vec::new();
     let mut matched_sheets = 0;
-    for sheet in dump
-        .sheets
-        .iter()
-        .filter(|sheet| sheet.name.contains(BRANCH_KEY))
-    {
+    for sheet in &dump.sheets {
         matched_sheets += 1;
         let mut rows = Vec::new();
         for row in 1..=used_rows(sheet) {
@@ -186,11 +189,16 @@ pub fn build_rural_loan_plan(
     previous: &Path,
     output: &Path,
 ) -> Result<(PlanBuildReport, RuralLoanSummary)> {
-    let current_dump = read_workbook(current)?;
-    let previous_dump = read_workbook(previous)?;
-    let current_inst = unique_sheet(&current_dump, &INST_KEYS)
+    let current_dump = read_matching_workbook_cells(current, |name| {
+        INST_KEYS.iter().all(|key| name.contains(key))
+            || AREA_KEYS.iter().all(|key| name.contains(key))
+    })?;
+    let previous_dump = read_matching_workbook_cells(previous, |name| {
+        INST_KEYS.iter().all(|key| name.contains(key))
+    })?;
+    let current_inst = unique_sheet(&current_dump.sheets, &INST_KEYS)
         .context("current workbook lacks a unique city institution sheet")?;
-    let previous_inst = unique_sheet(&previous_dump, &INST_KEYS)
+    let previous_inst = unique_sheet(&previous_dump.sheets, &INST_KEYS)
         .context("previous workbook lacks a unique city institution sheet")?;
     let current_area = current_dump
         .sheets
@@ -270,10 +278,13 @@ pub fn build_quarterly_rural_loan_plan(
     previous: &Path,
     output: &Path,
 ) -> Result<(PlanBuildReport, QuarterlyLoanSummary)> {
-    let current_dump = read_workbook(current)?;
-    let previous_dump = read_workbook(previous)?;
-    let current_sheets = region_sheets(&current_dump)?;
-    let previous_sheets = region_sheets(&previous_dump)?
+    let current_dump = read_matching_workbook_cells(current, |name| {
+        name.contains(QUARTER_INST_KEY) || name.contains(QUARTER_AREA_KEY)
+    })?;
+    let previous_dump =
+        read_matching_workbook_cells(previous, |name| name.contains(QUARTER_INST_KEY))?;
+    let current_sheets = region_sheets(&current_dump.sheets)?;
+    let previous_sheets = region_sheets(&previous_dump.sheets)?
         .into_iter()
         .collect::<HashMap<_, _>>();
     anyhow::ensure!(
@@ -442,21 +453,13 @@ pub struct QuarterlyLoanSummary {
     pub error: Option<String>,
 }
 
-fn village_matrix(
-    current: &excel_reader::WorkbookDump,
-    previous: &excel_reader::WorkbookDump,
-) -> Vec<Vec<CellValue>> {
-    let indicators = ["村镇银行本外币", "村镇银行人民币", "村镇银行外汇"];
+fn village_matrix(current: &[SheetDump], previous: &[SheetDump]) -> Vec<Vec<CellValue>> {
     let mut matrix = vec![vec![CellValue::Decimal("0".into()); 8]; 6];
-    for (index, indicator) in indicators.iter().enumerate() {
-        let Some(cur) = current
-            .sheets
-            .iter()
-            .find(|sheet| sheet.name.contains(indicator))
-        else {
+    for (index, indicator) in VILLAGE_SOURCE_SHEETS.iter().enumerate() {
+        let Some(cur) = current.iter().find(|sheet| sheet.name.contains(indicator)) else {
             continue;
         };
-        let Some(prev) = previous.sheets.iter().find(|sheet| sheet.name == cur.name) else {
+        let Some(prev) = previous.iter().find(|sheet| sheet.name == cur.name) else {
             continue;
         };
         for (offset, row) in [5usize, 6].iter().enumerate() {
@@ -510,9 +513,8 @@ fn institution_rows_in_order(rows: &HashMap<String, usize>) -> Vec<(String, usiz
     entries.sort_by_key(|(_, row)| *row);
     entries
 }
-fn unique_sheet<'a>(book: &'a excel_reader::WorkbookDump, keys: &[&str]) -> Option<&'a SheetDump> {
-    let hits = book
-        .sheets
+fn unique_sheet<'a>(sheets: &'a [SheetDump], keys: &[&str]) -> Option<&'a SheetDump> {
+    let hits = sheets
         .iter()
         .filter(|sheet| keys.iter().all(|key| sheet.name.contains(key)))
         .collect::<Vec<_>>();
@@ -522,11 +524,10 @@ fn unique_sheet<'a>(book: &'a excel_reader::WorkbookDump, keys: &[&str]) -> Opti
         None
     }
 }
-fn region_sheets<'a>(book: &'a excel_reader::WorkbookDump) -> Result<Vec<(String, &'a SheetDump)>> {
+fn region_sheets(sheets: &[SheetDump]) -> Result<Vec<(String, &SheetDump)>> {
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
-    for sheet in book
-        .sheets
+    for sheet in sheets
         .iter()
         .filter(|sheet| sheet.name.contains(QUARTER_INST_KEY))
     {

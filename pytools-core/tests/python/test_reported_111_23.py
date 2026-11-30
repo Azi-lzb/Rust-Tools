@@ -144,9 +144,10 @@ def main():
         return committed
 
     for style in ("alignment", "number_format", "fill", "protection", "border", "shared", "array"):
-        label = "1-1-aspose-" + style
+        label = "1-1-openpyxl-" + style
         directory = root / label
-        arguments, _, targets, sources = matrix.prepare(directory, "1-1", True)
+        arguments, _, targets, sources = matrix.prepare(directory, "1-1", False)
+        arguments[arguments.index("--modify-engine") + 1] = "openpyxl"
         target, source, config = targets[0], sources[0], directory / "config.xlsx"
         book = openpyxl.load_workbook(target); sheet = book["保留"]
         sheet["C5"] = 123.45
@@ -159,19 +160,20 @@ def main():
         if style in ("shared", "array"): inject(target, style)
         invoke(label, directory, arguments, source, target, config)
 
-    for kind, modes in (("empty", ("auto", "openpyxl", "aspose")), ("dependent", ("auto", "openpyxl", "aspose")), ("shared", ("aspose",)), ("array", ("aspose",))):
-        for mode in modes:
+    for kind in ("empty", "dependent", "shared", "array"):
+        for mode in ("auto", "openpyxl"):
             label = "2-3-" + kind + "-" + mode
             case = append.AppendCandidateRoutes("runTest"); case.root = root
             directory, source, target, config, expected = case.fixture(label)
             book = openpyxl.load_workbook(target); book.create_sheet("Keep")["A1"] = "keep"
             book.save(target); book.close()
             inject(target, kind)
-            keys = "2\n3\n" + {"auto": "1", "openpyxl": "2", "aspose": "3"}[mode] + "\n0\n"
-            committed = invoke(label, directory, ["menu", "--config", config, "--log-view", "developer"], source, target, config, keys)
-            if committed and mode in ("auto", "openpyxl"):
+            keys = "2\n3\n0\n"
+            command = ["menu", "--config", config, "--log-view", "developer", "--modify-engine", mode]
+            committed = invoke(label, directory, command, source, target, config, keys)
+            if committed:
                 before = {p: digest(p) for p in (source, target, config)}
-                repeat = subprocess.run([exe, "menu", "--config", str(config), "--log-view", "developer"],
+                repeat = subprocess.run([exe, *map(str, command)],
                                         input=keys, cwd=directory, env=dict(env, PYTOOLS_CONFIG_PATH=str(config)),
                                         capture_output=True, text=True, encoding="utf-8", timeout=180)
                 (directory / "repeat.stdout.txt").write_text(repeat.stdout, encoding="utf-8")

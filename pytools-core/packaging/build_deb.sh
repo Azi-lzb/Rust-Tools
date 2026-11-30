@@ -3,7 +3,7 @@
 # root (Windows-zip-style layout) plus FHS integration entries.
 #
 #   /opt/rusttools/RustTools          real binary (double-click/terminal entry)
-#   /opt/rusttools/config/config.xlsx default config; registered as a conffile
+#   /opt/rusttools/config/config.xlsx packaged config; registered as a conffile
 #                                     so upgrades never overwrite user edits
 #   /opt/rusttools/python/            bundled openpyxl runtime + worker, laid
 #                                     out for the ZIP-layout resolver
@@ -77,6 +77,10 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     check_output_location ZIG_LOCAL_CACHE_DIR "${ZIG_LOCAL_CACHE_DIR:-$WORKSPACE/.zig-cache}"
     check_output_location TMPDIR "${TMPDIR:-/tmp}"
 fi
+if [[ "${PACKAGE_USE_DEFAULT_CONFIG:-1}" == 0 && ! -f "$WORKSPACE/config.xlsx" ]]; then
+    echo "Project config.xlsx is required when PACKAGE_USE_DEFAULT_CONFIG=0" >&2
+    exit 1
+fi
 STAGING="$(mktemp -d /tmp/rusttools-deb-XXXXXX)"
 export CARGO_TARGET_DIR
 export PATH="/root/.cargo/bin:/root/.local/bin:$PATH"
@@ -123,16 +127,12 @@ mv "$APP_ROOT/python/worker/openpyxl_worker.py" "$APP_ROOT/python/openpyxl_worke
 mv "$APP_ROOT/python/worker/libreoffice_calc_worker.py" "$APP_ROOT/python/libreoffice_calc_worker.py"
 rmdir "$APP_ROOT/python/worker"
 
-# Optional, explicit Aspose selection; Auto keeps the existing engine routes.
-aspose_depends=""
-if [[ -n "${ASPOSE_WORKERS_SOURCE:-}" ]]; then
-    bash "$WORKSPACE/packaging/aspose/stage-linux-workers.sh" "$ASPOSE_WORKERS_SOURCE" "$APP_ROOT"
-    aspose_depends=", libstdc++6, libgcc-s1 | libgcc1, zlib1g, libssl3 | libssl1.1, libicu72 | libicu70 | libicu67 | libicu66 | libicu63 | libicu60 | libicu74 | libicu76 | libicu77 | libicu78"
-fi
+bash "$WORKSPACE/packaging/aspose/stage-linux-workers.sh" \
+    "${ASPOSE_WORKERS_SOURCE:?set ASPOSE_WORKERS_SOURCE to the published linux-x64 Aspose.Cells and ASPOSE RUST worker root}" "$APP_ROOT"
 
 # 默认与 Windows 一样生成配置模板。只有显式传 0 才打包项目根配置。
 # 注册为 conffile 后，配置冲突由 dpkg 提供保留或替换选项。
-if [[ "${PACKAGE_USE_DEFAULT_CONFIG:-1}" == 0 && -f "$WORKSPACE/config.xlsx" ]]; then
+if [[ "${PACKAGE_USE_DEFAULT_CONFIG:-1}" == 0 ]]; then
     install -m 0644 "$WORKSPACE/config.xlsx" "$APP_ROOT/config/config.xlsx"
     echo "config source: project root config.xlsx"
 else
@@ -175,7 +175,6 @@ echo "== protecting application files from group/other writes =="
 chmod -R go-w "$APP_ROOT"
 installed_size="$(du -sk --exclude=DEBIAN "$STAGING/opt" "$STAGING/usr" | awk '{s+=$1} END {print s}')"
 sed -e "s/@VERSION@/$VERSION/" -e "s/@INSTALLED_SIZE@/$installed_size/" \
-    -e "s/@ASPOSE_DEPENDS@/$aspose_depends/" \
     "$WORKSPACE/$CRATE/packaging/deb/control.in" > "$STAGING/DEBIAN/control"
 
 echo "== building deb =="
@@ -291,11 +290,53 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-if [[ -n "${ASPOSE_WORKERS_SOURCE:-}" ]]; then
-    echo "== smoke test: packaged Linux Aspose workers (no installed dotnet) =="
-    "$RUNTIME_PY" -I "$WORKSPACE/packaging/aspose/smoke-linux-package.py" \
-        "$smoke_dir/opt/rusttools" "$smoke_plan_dir/aspose"
-fi
+echo "== smoke test: automatic BIFF8 conversion and Rust fallback =="
+legacy="$WORKSPACE/$CRATE/tests/fixtures/timeline/wide_summary_legacy.xls"
+cp "$legacy" "$smoke_plan_dir/legacy.xls"
+env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
+    -u RUSTTOOLS_XLS_CONVERTER_EXE -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
+    XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
+    convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
+    --engine auto --output-dir "$smoke_plan_dir/independent-output" --log-view off \
+    "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/independent-result.json"
+env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
+    -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
+    RUSTTOOLS_XLS_CONVERTER_EXE="$smoke_plan_dir/unavailable-xls-converter" \
+    XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
+    convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
+    --engine auto --output-dir "$smoke_plan_dir/aspose-output" --log-view off \
+    "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/aspose-result.json"
+env -u PYTOOLS_CONVERT_ENGINES_DISABLED \
+    RUSTTOOLS_XLS_CONVERTER_EXE="$smoke_plan_dir/unavailable-xls-converter" \
+    RUSTTOOLS_ASPOSE_WORKER_EXE="$smoke_plan_dir/unavailable-aspose-worker" \
+    XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
+    convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
+    --engine auto --output-dir "$smoke_plan_dir/legacy-output" --log-view off \
+    "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/legacy-result.json"
+cmp "$legacy" "$smoke_plan_dir/legacy.xls"
+test ! -e "$smoke_dir/opt/rusttools/workers/aspose-words"
+"$RUNTIME_PY" -I - "$smoke_plan_dir" <<'PYEOF'
+import json
+from pathlib import Path
+import sys
+import openpyxl
+
+root = Path(sys.argv[1])
+for label, engines in (
+    ("independent", ["xls-independent"]),
+    ("aspose", ["xls-independent", "aspose"]),
+    ("legacy", ["xls-independent", "aspose", "xls-simple-full"]),
+):
+    report = json.loads((root / (label + "-result.json")).read_text(encoding="utf-8"))
+    assert report["converted"] == 1 and report["failed"] == 0, report
+    detail = json.loads(report["items"][0]["detail"])
+    assert [attempt["engine"] for attempt in detail["route_attempts"]] == engines, detail
+    with (root / (label + "-output") / "legacy.xlsx").open("rb") as stream:
+        workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+        assert workbook.sheetnames == ["Data"] and workbook["Data"]["B2"].value == 42
+        workbook.close()
+print("automatic BIFF8 conversion and Rust fallback: PASS")
+PYEOF
 
 # Installation/upgrade testing is explicitly separate: isolated_install_smoke.sh.
 rm -rf "$smoke_plan_dir" "$smoke_dir" "$STAGING"

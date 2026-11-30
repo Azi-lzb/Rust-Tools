@@ -1,11 +1,11 @@
 //! Business configuration types loaded from the tools configuration workbook.
 
 use crate::path_map::{
-    parse_col_spec_value as parse_column_spec, parse_col_specs_value as parse_column_specs,
-    ColumnSpecValue,
+    ColumnSpecValue, parse_col_spec_value as parse_column_spec,
+    parse_col_specs_value as parse_column_specs,
 };
-use anyhow::{anyhow, Context, Result};
-use excel_reader::{read_workbook, SheetDump, WorkbookDump};
+use anyhow::{Context, Result, anyhow};
+use excel_reader::{SheetDump, WorkbookDump, read_workbook};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};

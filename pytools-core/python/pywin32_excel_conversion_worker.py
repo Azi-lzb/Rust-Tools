@@ -218,10 +218,15 @@ def _formula_map(worksheet: Any, used: Any, notation: str = "Formula") -> dict[t
     return result
 
 
-def _snapshot(workbook: Any, notation: str = "Formula") -> list[dict[str, Any]]:
+def _snapshot(
+    workbook: Any, notation: str = "Formula", sheet_names: set[str] | None = None
+) -> list[dict[str, Any]]:
     sheets: list[dict[str, Any]] = []
     for index in range(1, int(workbook.Worksheets.Count) + 1):
         worksheet = workbook.Worksheets(index)
+        name = str(worksheet.Name)
+        if sheet_names is not None and name not in sheet_names:
+            continue
         used = worksheet.UsedRange
         rows = int(used.Rows.Count)
         columns = int(used.Columns.Count)
@@ -247,7 +252,7 @@ def _snapshot(workbook: Any, notation: str = "Formula") -> list[dict[str, Any]]:
                     value_cells[address] = value
 
         snapshot = {
-            "name": str(worksheet.Name),
+            "name": name,
             "formulas": formula_cells,
             "formula_values": formula_values,
             "values": value_cells,
@@ -1647,10 +1652,19 @@ class ConversionSession:
         if not operations:
             raise ValueError("XLS 追加计划为空")
         self._ensure_application()
-        workbook = None
+        application = self._application
+        seed = workbook = None
         stage = "打开 XLS 追加候选"
         try:
-            workbook = self._open_workbook(candidate, read_only=False, label="XLS 追加候选")
+            # Opening the first workbook can reset the application's calculation mode.
+            seed = application.Workbooks.Add()
+            manual = -4135  # xlCalculationManual
+            application.Calculation = manual
+            application.CalculateBeforeSave = False
+            workbook = application.Workbooks.Open(str(candidate), 0, False)
+            application.CalculateBeforeSave = False
+            if int(application.Calculation) != manual or application.CalculateBeforeSave:
+                raise RuntimeError("Excel/WPS 无法在不重算的情况下追加 XLS")
             if workbook.ReadOnly or int(workbook.FileFormat) != 56:
                 raise ValueError("需要可写的 BIFF8 XLS")
             if bool(workbook.HasVBProject):
@@ -1661,8 +1675,12 @@ class ConversionSession:
                 "sheets": [(sheet.Name, int(sheet.Visible)) for sheet in workbook.Sheets],
                 "active": workbook.ActiveSheet.Name,
             }
-            snapshots = _snapshot(workbook, notation="FormulaR1C1")
-            formulas = {sheet["name"]: sheet["formulas"] for sheet in snapshots}
+            target_sheets = {op["sheet"] for op in operations if op["operation"] != "create_sheet"}
+            snapshots = _snapshot(
+                workbook, notation="FormulaR1C1",
+                sheet_names=None if self.verify_content else target_sheets,
+            )
+            formulas = {sheet["name"]: sheet["formulas"] for sheet in snapshots} if self.verify_content else {}
             formula_sites = {name: [_cell_name(address) for address in sorted(cells)]
                              for name, cells in formulas.items()}
             last_rows = {
@@ -1746,7 +1764,7 @@ class ConversionSession:
             if not self.verify_content:
                 return {"ok": True, "verified": True, "application": self._application_name,
                         "process_id": self._process_id, "cells": len(touched)}
-            workbook = self._open_workbook(candidate, read_only=True, label="XLS 追加候选")
+            workbook = application.Workbooks.Open(str(candidate), 0, True)
             after = self._xls_append_structure(workbook)
             before["sheets"] += [(name, -1) for name in pending_sheets]
             before["comments"].update({name: [] for name in pending_sheets})
@@ -1769,6 +1787,11 @@ class ConversionSession:
             if workbook is not None:
                 try:
                     workbook.Close(SaveChanges=False)
+                except Exception:
+                    pass
+            if seed is not None:
+                try:
+                    seed.Close(SaveChanges=False)
                 except Exception:
                     pass
 

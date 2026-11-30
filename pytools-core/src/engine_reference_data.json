@@ -218,6 +218,28 @@
       ]
     },
     {
+      "context": "3-1-xls",
+      "baseline": "rust",
+      "reference_date": "2026-11-24",
+      "rounds": 3,
+      "routes": [
+        {
+          "engine": "rust",
+          "status": "PASS",
+          "files": 50,
+          "verified_outputs": 50,
+          "total_e2e_ms": 1555.4666
+        },
+        {
+          "engine": "com",
+          "status": "PASS",
+          "files": 50,
+          "verified_outputs": 50,
+          "total_e2e_ms": 30663.4154
+        }
+      ]
+    },
+    {
       "context": "4-4-xlsx",
       "baseline": "auto",
       "routes": [
@@ -239,18 +261,37 @@
     },
     {
       "context": "4-4-xls",
-      "baseline": "auto",
+      "baseline": "com",
+      "reference_date": "2026-11-24",
+      "rounds": 3,
       "routes": [
         {
           "engine": "aspose",
-          "status": "PREFLIGHT_FAILED"
+          "status": "PASS",
+          "files": 50,
+          "verified_outputs": 50,
+          "total_e2e_ms": 7013.8799
         },
         {
-          "engine": "auto",
+          "engine": "com",
           "status": "PASS",
-          "files": 5,
-          "verified_outputs": 5,
-          "total_e2e_ms": 8570.9985
+          "files": 50,
+          "verified_outputs": 50,
+          "total_e2e_ms": 30694.6246
+        },
+        {
+          "engine": "xls-simple-full",
+          "status": "PASS",
+          "files": 50,
+          "verified_outputs": 50,
+          "total_e2e_ms": 521.9587
+        },
+        {
+          "engine": "xls-simple",
+          "status": "PASS",
+          "files": 50,
+          "verified_outputs": 50,
+          "total_e2e_ms": 244.3458
         }
       ]
     },

@@ -1,12 +1,12 @@
 //! BetterOffice adapter for edit plans using its XLSX model and calculation engine.
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use betteroffice_xlsx::{self as bo, Op, SheetId};
 use excel_editor::{
     BackendCapability, BackendFailure, EditBackend, EditOperation, EditOperationKind,
     ExcelEditPlan, OutputValidator, WorkbookFormat,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};
 
 pub struct BetterOfficeAdapter {

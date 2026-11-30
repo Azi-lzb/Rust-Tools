@@ -27,6 +27,7 @@ pub use plan::{
     ExcelModifierError, ExcelModifierErrorKind, OutputValidator, PageMargins, PageOrientation,
     PageSettings, PreservationRequirement, RangeStyleMode, ValidationFailureObserver,
     ValidationReviewOutput, WorkbookFeature, WorkbookFormat, WorkbookProfile,
+    WorkbookValidationReceipt,
 };
 pub use umya_backend::{apply_umya_append_operations, UmyaXlsxBackend, UmyaXlsxValidator};
 pub use umya_spreadsheet::{BorderStyleValues, Cell, Workbook};
