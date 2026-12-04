@@ -31,7 +31,8 @@ pub use plan::{
 };
 pub use umya_backend::{apply_umya_append_operations, UmyaXlsxBackend, UmyaXlsxValidator};
 pub use umya_spreadsheet::{BorderStyleValues, Cell, Workbook};
-pub use workbook_profile::inspect_xlsx_profile;
+pub use workbook_profile::{inspect_ooxml_workbook_profile, inspect_xlsx_profile};
+pub use workbook_profile::inspect_ooxml_workbook_profile as inspect_import_source_profile;
 
 /// Opens an existing XLSX workbook with umya-spreadsheet.
 pub fn open_xlsx(path: impl AsRef<Path>) -> Result<Workbook> {

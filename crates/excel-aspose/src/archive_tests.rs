@@ -117,6 +117,7 @@ fn input_audit_captures_each_request_input_and_marks_business_scope_incomplete()
         "run",
         "task",
         "Modify",
+        "aspose_worker",
         [source.as_path(), binary.as_path()].into_iter(),
     )
     .unwrap();
@@ -133,10 +134,15 @@ fn input_audit_captures_each_request_input_and_marks_business_scope_incomplete()
         "run",
         "task",
         "Modify",
+        "aspose_rust",
         [source.as_path()].into_iter(),
     )
     .unwrap();
     assert_ne!(record, another);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(another).unwrap()).unwrap()["engine"],
+        "aspose_rust"
+    );
     assert_eq!(
         trace,
         serde_json::from_slice::<Value>(&fs::read(record).unwrap()).unwrap()

@@ -156,6 +156,60 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the verified Windows Worker from REA report 597"]
+fn unified_worker_builds_static_print_candidate_without_seed_sheet() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let source = root.path().join("打印 源.xlsx");
+    let target = root.path().join("printed.xlsx");
+    let config =
+        create_print_config_with_settings(root.path(), &source, &target, "1", "B2:D4", "是", 1)?;
+    create_print_source(&source)?;
+    let source_before = fs::read(&source)?;
+    let output = run_menu(&config, "3\n1\n4\n0\n0\n")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && target.is_file(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+    let workbook = read_workbook(&target)?;
+    assert_eq!(workbook.sheets.len(), 1);
+    assert!(!workbook.sheets[0].name.contains("Seed"));
+    assert!(workbook.sheets[0].formulas.is_empty());
+    assert!(!workbook.sheets[0].values.is_empty());
+    assert_eq!(fs::read(&source)?, source_before);
+    let committed = fs::read(&target)?;
+    let repeated = run_menu(&config, "3\n1\n4\n0\n0\n")?;
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("执行失败"));
+    assert_eq!(fs::read(&target)?, committed);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_menu_prints_read_only_xlsm_through_aspose_rust() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let source = root.path().join("打印 源.xlsm");
+    let target = root.path().join("printed.xlsx");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vba_config/VbaV2.4.2.xlsm");
+    let mut archive = zip::ZipArchive::new(fs::File::open(fixture)?)?;
+    let project = root.path().join("vbaProject.bin");
+    std::io::copy(&mut archive.by_name("xl/vbaProject.bin")?, &mut fs::File::create(&project)?)?;
+    create_print_source_with_vba(&source, Some(&project))?;
+    let original = fs::read(&source)?;
+    let config = create_print_config(root.path(), &source, &target)?;
+    let output = run_menu(&config, "3\n1\n4\n0\n0\n")?;
+    assert!(output.status.success() && target.is_file(), "{}\n{}",
+        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let book = read_workbook(&target)?;
+    assert_eq!(book.sheets.len(), 1);
+    assert_eq!(book.sheets[0].values["A3"]["value"], 3.0);
+    assert_eq!(book.sheets[0].merges, ["B2:C2"]);
+    assert!(book.sheets[0].formulas.is_empty());
+    let zip = zip::ZipArchive::new(fs::File::open(&target)?)?;
+    assert!(!zip.file_names().any(|name| name.ends_with("/vbaProject.bin")));
+    assert_eq!(fs::read(&source)?, original);
+    Ok(())
+}
+
 #[test]
 fn configured_static_print_failure_shows_reason_and_returns_to_menu() -> Result<()> {
     let root = TestDirectory::new()?;
@@ -464,7 +518,14 @@ fn v2_print_menu_hides_removed_pdf_entry() -> Result<()> {
 }
 
 fn create_print_source(path: &Path) -> Result<()> {
+    create_print_source_with_vba(path, None)
+}
+
+fn create_print_source_with_vba(path: &Path, vba: Option<&Path>) -> Result<()> {
     let mut workbook = rust_xlsxwriter::Workbook::new();
+    if let Some(vba) = vba {
+        workbook.add_vba_project(vba)?;
+    }
     let sheet = workbook.add_worksheet();
     sheet.set_name("Marked")?;
     sheet.write_string(0, 0, "Report")?;

@@ -36,18 +36,11 @@ while IFS= read -r -d '' file; do
     is_elf "$file" || continue
     check_elf "$file"
 done < <(find "$source" -type f -print0)
-converter="$source_root/xls-converter/xlsx-research"
-[[ ! -L "$source_root/xls-converter" && ! -L "$converter" && -f "$converter" ]] ||
-    fail "missing independent XLS converter: $converter"
-is_elf "$converter" || fail "independent XLS converter is not ELF"
-check_elf "$converter"
 install -d -m 0755 "$app_root/workers"
 cp -a -- "$source_root/$directory" "$app_root/workers/$directory"
 # NTFS publish directories can appear as 0777 in WSL. Never ship that mode.
 find "$app_root/workers/$directory" -type d -exec chmod 0755 {} +
 find "$app_root/workers/$directory" -type f -exec chmod 0644 {} +
 chmod 0755 "$app_root/workers/$directory/$name"
-install -d -m 0755 "$app_root/workers/xls-converter"
-install -m 0755 "$converter" "$app_root/workers/xls-converter/xlsx-research"
-(cd "$app_root/workers"; find aspose xls-converter -type f -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256)
-echo "Aspose.Cells and ASPOSE RUST linux-x64 workers staged"
+(cd "$app_root/workers"; find aspose -type f -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256)
+echo "Aspose.Cells linux-x64 worker staged"

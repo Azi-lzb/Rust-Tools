@@ -141,13 +141,14 @@ Rust 业务规则、统计和结果判定始终由 Rust 承担。普通读取用
 | 5-1 至 5-7 的专用业务修改 | 按 PyCode 实际入口和输入格式路由：PyCode 对 `.xls` 使用 COM 的功能可实现对应的专用 pywin32 Excel/WPS COM 操作；`.xlsx` 默认走 Openpyxl/OOXML，只有 PyCode 对该功能确有 COM 分支时才对齐该专用分支。每项均须独立实现和验收，不是通用修改器 | 不支持 COM；按具体功能的 Openpyxl/OOXML 能力处理 `.xlsx`，`.xls` 先在 Windows 处理或通过 4-4 转成 `.xlsx` |
 | 其他既有 BIFF `.xls` 修改，且功能需要 Openpyxl/OOXML | 先由用户通过 4-4 转成 `.xlsx`，再修改 | 不支持；先在 Windows 转成 `.xlsx` 再使用 |
 | 4-5 按配置改 Sheet 名，输入为 BIFF `.xls` | 专用 pywin32 worker 调用 Excel/WPS COM 改名；不是通用 COM 编辑能力 | 不支持；可先在 Windows 通过 4-4 转为 `.xlsx`，再使用 4-5 |
-| 4-4 普通 BIFF8 XLS → XLSX 自动路由 | ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全） | ASPOSE RUST → Aspose .NET → Rust 转换（全） |
-| 4-4 含 VBA 的 BIFF8 XLS → XLSM 自动路由 | ASPOSE RUST → Aspose .NET → Rust 转换（全） | ASPOSE RUST → Aspose .NET → Rust 转换（全） |
+| 4-4 普通 BIFF8 XLS → XLSX 自动路由 | ASPOSE RUST crate 直连 → Aspose .NET → Excel/WPS COM → Rust 转换（全） | ASPOSE RUST crate 直连 → Aspose .NET → Rust 转换（全） |
+| 4-4 含 VBA 的 BIFF8 XLS → XLSM 自动路由 | ASPOSE RUST crate 直连 → Aspose .NET → Rust 转换（全） | ASPOSE RUST crate 直连 → Aspose .NET → Rust 转换（全） |
 | `.xlsx` 扩展名但内容不是 OOXML ZIP | OLE/BIFF `.xls` 内容仅改了 `.xlsx` 后缀时，复制到隔离目录并暂存为 `.xls`，由 pywin32 调用 Excel/WPS COM `SaveAs`；COM FileFormat 必须确认是旧 Excel BIFF。其他无法识别的非 ZIP 内容明确拒绝 | 不支持；先在 Windows 正确转换为 OOXML `.xlsx` |
 | 1-4 命名校验区域重算 | pywin32 调用 Microsoft Excel/WPS COM，在隔离副本上计算 | LibreOffice Calc，在 OOXML 复制好的隔离校验副本上计算并保存缓存；之后由 Calamine 提取结果 |
 
 约束：
 
+- 4-4 经 ASPOSE RUST 直连转换得到的 XLSX 和 XLSM 优先用 ASPOSE RUST 重算公式，无法安全回填时改用 BetterOffice。两者均无法完成时保留原缓存。重算只回填缓存，保留公式、VBA 部件及其他工作簿内容。
 - Calamine 负责普通值读取；OOXML 专属字段由定点补读补充，不重复整簿读取。新建 XLSX 走 `rust_xlsxwriter` + 必要 OOXML；既有 OOXML XLSX 修改走 Openpyxl + 必要 OOXML，均不承载 PyTools 业务规则。
 - Windows COM 可用于已实现的 1-4 公式计算、4-4 格式转换、4-5 专用 `.xls` Sheet 改名，以及经本轮明确授权后逐项开发的 5-1 至 5-7 功能专用业务操作；5-x 业务 COM 路径必须对应 PyCode 功能，不能扩成通用修改器，并逐项注明实现和验收状态。LO 当前只按 Linux 1-4 公式计算任务调用；其保存仅作用于已准备好的临时重算副本。两种引擎都不是未授权功能的隐式回退。Windows COM 应优先复用批次会话，并兼容 WPS `KET.Application`。
 - Linux 上的一般 `.xls` 修改和 4-5 工作表改名须先通过 4-4 转换副本。Linux 公式计算按已验收的专用路由调用用户提供的隔离 LibreOffice 环境。

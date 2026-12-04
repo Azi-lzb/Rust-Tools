@@ -61,7 +61,7 @@ fn interactive_dedup_menu_routes_four_v2_actions_without_committing_edits() -> R
     assert!(!menu_text.contains("按批注"));
 
     let source_dump = read_workbook(&source)?;
-    let config_check = run_menu(&config, "2\n1\n0\n")?;
+    let config_check = run_menu(&config, "2\n1\n3\n0\n")?;
     assert!(config_check.status.success());
     let config_check_stdout = String::from_utf8_lossy(&config_check.stdout);
     assert!(
@@ -107,7 +107,7 @@ fn interactive_dedup_menu_routes_four_v2_actions_without_committing_edits() -> R
         "in-place marking must modify the source workbook"
     );
 
-    let config_delete = run_menu(&config, "2\n2\n0\n")?;
+    let config_delete = run_menu(&config, "2\n2\n3\n0\n")?;
     assert!(config_delete.status.success());
     let delete_stdout = String::from_utf8_lossy(&config_delete.stdout);
     assert!(delete_stdout.contains("执行成功"), "{delete_stdout}");
@@ -261,7 +261,7 @@ fn configured_duplicate_check_marks_formula_workbook_in_place() -> Result<()> {
     create_duplicate_source_with_formula(&source)?;
     let source_before = fs::read(&source)?;
 
-    let output = run_menu(&config, "2\n1\n0\n")?;
+    let output = run_menu(&config, "2\n1\n3\n0\n")?;
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -280,6 +280,86 @@ fn configured_duplicate_check_marks_formula_workbook_in_place() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn aspose_rust_mark_runs_without_external_worker() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    create_duplicate_source_with_formula(&source)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_RustTools"));
+    command.env("RUSTTOOLS_ASPOSE_RUST_WORKBOOK_WORKER_EXE", &source)
+        .env("PYTOOLS_OPENPYXL_PYTHON", root.path().join("missing-python.exe"));
+    let output = run_menu_command(command, &config, "2\n1\n2\n0\n", "developer")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("标记重复行数：1"), "{stdout}");
+    assert_eq!(cell_fill(&source, "C3")?.as_deref(), Some("FFFF0000"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn aspose_rust_mark_preserves_formulas_and_cached_values() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let folder = root.path().join("含 空格");
+    fs::create_dir(&folder)?;
+    let config = create_dedup_config(&folder)?;
+    let source = folder.join("source.xlsx");
+    create_duplicate_source_with_formula(&source)?;
+    let original = read_workbook(&source)?;
+    for route in ["1", "2"] {
+        create_duplicate_source_with_formula(&source)?;
+        let output = run_menu_with_view(&config, &format!("2\n1\n{route}\n0\n"), "developer")?;
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("技术路径 ASPOSE RUST"), "{stdout}");
+        assert!(!stdout.contains("切换 Openpyxl"), "{stdout}");
+        assert!(stdout.contains("标记重复行数：1"), "{stdout}");
+        assert!(stdout.contains("已修改：1 个工作簿"), "{stdout}");
+        let saved = read_workbook(&source)?;
+        assert_eq!(original.sheets[0].formulas, saved.sheets[0].formulas);
+        assert_eq!(original.sheets[0].values, saved.sheets[0].values);
+        assert!(saved.sheets[0].formulas.contains_key("C3"));
+        assert!(saved.sheets[0].values.contains_key("C3"));
+        for address in ["A3", "B3", "C3"] {
+            assert_eq!(cell_fill(&source, address)?.as_deref(), Some("FFFF0000"));
+        }
+        assert!(cell_fill(&source, "A2")?.is_none());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn aspose_rust_mark_leaves_protected_workbook_unchanged() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.set_name("Commented")?;
+    sheet.write_string(0, 0, "ID")?;
+    sheet.write_string(0, 1, "名称")?;
+    for row in 1..3 {
+        sheet.write_string(row, 0, "A")?;
+        sheet.write_string(row, 1, "重复")?;
+    }
+    sheet.protect();
+    workbook.save(&source)?;
+    let original = fs::read(&source)?;
+    let output = run_menu_with_view(&config, "2\n1\n2\n0\n", "developer")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ASPOSE RUST"), "{stdout}");
+    assert!(
+        stdout.contains("UNSUPPORTED") && stdout.contains("执行失败"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(&source)?, original);
+    Ok(())
+}
+
 #[test]
 fn configured_duplicate_check_marks_comment_workbook_in_place() -> Result<()> {
     // 带批注的工作簿同样就地标记；检查本身不删除批注或内容。
@@ -289,7 +369,7 @@ fn configured_duplicate_check_marks_comment_workbook_in_place() -> Result<()> {
     create_duplicate_source(&source)?;
     let source_before = fs::read(&source)?;
 
-    let output = run_menu(&config, "2\n1\n0\n")?;
+    let output = run_menu(&config, "2\n1\n3\n0\n")?;
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -308,7 +388,7 @@ fn configured_duplicate_delete_keeps_surviving_formulas() -> Result<()> {
     create_duplicate_source_with_formula(&source)?;
     let config_before = fs::read(&config)?;
 
-    let output = run_menu(&config, "2\n2\n0\n")?;
+    let output = run_menu(&config, "2\n2\n3\n0\n")?;
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("删除重复行数：1"), "{stdout}");
@@ -328,6 +408,26 @@ fn configured_duplicate_delete_keeps_surviving_formulas() -> Result<()> {
     assert_eq!(sheet.formulas["C3"].trim_start_matches('='), "15+15");
     assert!(!sheet.formulas.contains_key("C4"));
     assert_eq!(fs::read(&config)?, config_before);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_engine_deletes_duplicate_rows_via_menu() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    create_pure_data_duplicate_source(&source)?;
+    let original = read_workbook(&source)?;
+    let output = run_menu_with_view(&config, "2\n2\n2\n0\n", "developer")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("技术路径 ASPOSE RUST"), "{stdout}");
+    assert!(stdout.contains("删除重复行数：1"), "{stdout}");
+    let saved = read_workbook(&source)?;
+    assert_eq!(saved.sheets[0].values.get("C3"), original.sheets[0].values.get("C4"));
+    assert!(!saved.sheets[0].values.contains_key("A4"));
+    assert_eq!(cell_number_format(&source, "B2")?.as_deref(), Some("000000"));
     Ok(())
 }
 
@@ -364,7 +464,7 @@ fn interactive_dedup_append_directly_creates_a_new_target() -> Result<()> {
     create_reviewed_intermediate(&source)?;
     let source_before = fs::read(&source)?;
 
-    let menu_input = "2\n3\n0\n";
+    let menu_input = "2\n3\n3\n0\n";
     let output = run_menu_with_view(&config, &menu_input, "developer")?;
     assert!(
         output.status.success(),
@@ -452,7 +552,7 @@ fn interactive_dedup_append_repeated_run_filters_existing_target_rows() -> Resul
     create_reviewed_intermediate(&source)?;
     let source_before = fs::read(&source)?;
 
-    let first = run_menu(&config, "2\n3\n0\n")?;
+    let first = run_menu(&config, "2\n3\n3\n0\n")?;
     assert!(first.status.success());
     let first_stdout = String::from_utf8_lossy(&first.stdout);
     assert!(!first_stdout.contains("确认提交上述追加"));
@@ -465,7 +565,7 @@ fn interactive_dedup_append_repeated_run_filters_existing_target_rows() -> Resul
     );
     let target_after_first = fs::read(&target)?;
 
-    let second = run_menu(&config, "2\n3\n0\n")?;
+    let second = run_menu(&config, "2\n3\n3\n0\n")?;
     assert!(second.status.success());
     let second_stdout = String::from_utf8_lossy(&second.stdout);
     assert!(!second_stdout.contains("确认提交上述追加"));
@@ -501,7 +601,7 @@ fn interactive_dedup_append_reports_each_config_row_once_for_a_shared_target() -
     create_duplicate_source(&source)?;
     fs::copy(&source, root.path().join("other.xlsx"))?;
     create_initial_target(&root.path().join("target.xlsx"))?;
-    let output = run_menu(&config, "2\n3\n0\n")?;
+    let output = run_menu(&config, "2\n3\n3\n0\n")?;
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     for expected in [
@@ -548,8 +648,10 @@ fn interactive_dedup_append_directly_updates_existing_target_without_capability(
     let source_before = fs::read(&source)?;
     let target_before = fs::read(&target)?;
 
-    let menu_input = "2\n3\n0\n";
-    let output = run_menu_with_view(&config, menu_input, "developer")?;
+    let menu_input = "2\n3\n3\n0\n";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_RustTools"));
+    command.env(pytools_core::excel_edit_router::ROUTE_ENV, "rustnative");
+    let output = run_menu_command(command, &config, menu_input, "developer")?;
     assert!(
         output.status.success(),
         "direct append failed: {}",
@@ -605,6 +707,75 @@ fn interactive_dedup_append_directly_updates_existing_target_without_capability(
 }
 
 #[test]
+#[cfg(windows)]
+fn interactive_dedup_append_auto_uses_linked_engine_without_worker_or_python() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    let target = root.path().join("target.xlsx");
+    create_duplicate_source(&source)?;
+    create_initial_target(&target)?;
+    let source_before = fs::read(&source)?;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_RustTools"));
+    command.env("RUSTTOOLS_ASPOSE_RUST_WORKBOOK_WORKER_EXE", &source)
+        .env("PYTOOLS_OPENPYXL_PYTHON", root.path().join("missing-python.exe"));
+    let output = run_menu_command(command, &config, "2\n3\n1\n0\n", "developer")?;
+    let report = output_json(&output)?;
+    assert!(output.status.success());
+    assert_eq!(report[0]["status"], "succeeded", "{report}");
+    assert_eq!(report[0]["execution_result"]["engine"], "aspose_rust");
+    assert_eq!(report[0]["appended_rows"], 1);
+    assert_eq!(fs::read(&source)?, source_before);
+    let book = read_workbook(&target)?;
+    assert_eq!(book.sheets[0].values["C3"]["value"], 30.0);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_engine_appends_to_existing_target_via_menu() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    let target = root.path().join("target.xlsx");
+    create_duplicate_source(&source)?;
+    create_initial_target(&target)?;
+    let input_before = fs::read(&source)?;
+    let output = run_menu_with_view(&config, "2\n3\n2\n0\n", "developer")?;
+    let result = output_json(&output)?;
+    assert!(output.status.success());
+    assert_eq!(result[0]["status"], "succeeded", "{result}");
+    assert_eq!(result[0]["appended_rows"], 1);
+    assert_eq!(fs::read(&source)?, input_before);
+    let saved = read_workbook(&target)?;
+    assert_eq!(saved.sheets[0].values["C3"]["value"], 30.0);
+    Ok(())
+}
+
+#[test]
+fn interactive_dedup_append_route_menu_returns_without_writing() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    let target = root.path().join("target.xlsx");
+    create_duplicate_source(&source)?;
+    create_initial_target(&target)?;
+    let original = fs::read(&target)?;
+
+    let output = run_menu(&config, "2\n3\n0\n0\n0\n")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for label in ["1  自动路由（ASPOSE RUST → Openpyxl）", "2  ASPOSE RUST", "3  Openpyxl"] {
+        assert!(stdout.contains(label), "{stdout}");
+    }
+    assert_eq!(stdout.matches("------ 数据去重与追加 ------").count(), 2);
+    assert_eq!(fs::read(&target)?, original);
+    assert!(!root.path().join("output").exists());
+    Ok(())
+}
+
+#[test]
 fn interactive_dedup_append_direct_preserves_comments_merges_and_names() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_dedup_config(root.path())?;
@@ -617,7 +788,7 @@ fn interactive_dedup_append_direct_preserves_comments_merges_and_names() -> Resu
     let before_names = excel_reader::read_defined_names(&target)?;
     let before_comments = excel_reader::read_ooxml_comments(&target)?;
 
-    let output = run_menu_with_view(&config, "2\n3\n0\n", "developer")?;
+    let output = run_menu_with_view(&config, "2\n3\n3\n0\n", "developer")?;
     assert!(output.status.success());
     let report = output_json(&output)?;
     assert_eq!(report[0]["status"], "succeeded", "{report}");
@@ -661,7 +832,7 @@ fn interactive_dedup_append_preserves_formula_cache_and_rich_features() -> Resul
     let target_before = fs::read(&target)?;
     let before = read_workbook(&target)?;
 
-    let output = run_menu_with_view(&config, "2\n3\n0\n", "developer")?;
+    let output = run_menu_with_view(&config, "2\n3\n3\n0\n", "developer")?;
     assert!(output.status.success());
     let report = output_json(&output)?;
     assert_eq!(report[0]["status"], "succeeded", "{report}");
@@ -687,7 +858,7 @@ fn interactive_dedup_append_preserves_formula_cache_and_rich_features() -> Resul
     assert_eq!(untouched.merges, untouched_before.merges);
     assert_eq!(fs::read(&source)?, source_before);
     let target_after_append = fs::read(&target)?;
-    let repeat = run_menu_with_view(&config, "2\n3\n0\n", "developer")?;
+    let repeat = run_menu_with_view(&config, "2\n3\n3\n0\n", "developer")?;
     assert!(repeat.status.success());
     let repeated_report = output_json(&repeat)?;
     assert_eq!(repeated_report[0]["execution"], "no_changes");
@@ -709,7 +880,7 @@ fn interactive_dedup_append_direct_copies_source_formula_and_summarizes() -> Res
     create_initial_target(&target)?;
     let source_before = fs::read(&source)?;
 
-    let output = run_menu(&config, "2\n3\n0\n")?;
+    let output = run_menu(&config, "2\n3\n3\n0\n")?;
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("确认提交上述追加"));
@@ -735,11 +906,21 @@ fn interactive_dedup_append_direct_copies_source_formula_and_summarizes() -> Res
 
 #[test]
 fn interactive_dedup_append_creates_missing_sheet_in_existing_target() -> Result<()> {
+    check_append_creates_missing_sheet("3", "openpyxl_worker")
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_append_creates_missing_sheet_in_existing_target() -> Result<()> {
+    check_append_creates_missing_sheet("2", "aspose_rust")
+}
+
+fn check_append_creates_missing_sheet(route: &str, engine: &str) -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_dedup_config(root.path())?;
     let source = root.path().join("source.xlsx");
     let target = root.path().join("target.xlsx");
-    create_duplicate_source(&source)?;
+    create_duplicate_source_with_formula(&source)?;
     let mut workbook = rust_xlsxwriter::Workbook::new();
     let sheet = workbook.add_worksheet();
     sheet.set_name("Existing")?;
@@ -747,10 +928,11 @@ fn interactive_dedup_append_creates_missing_sheet_in_existing_target() -> Result
     workbook.save(&target)?;
     let source_before = fs::read(&source)?;
 
-    let output = run_menu_with_view(&config, "2\n3\n0\n", "developer")?;
+    let output = run_menu_with_view(&config, &format!("2\n3\n{route}\n0\n"), "developer")?;
     assert!(output.status.success());
     let report = output_json(&output)?;
     assert_eq!(report[0]["status"], "succeeded", "{report}");
+    assert_eq!(report[0]["execution_result"]["engine"], engine, "{report}");
     assert_eq!(report[0]["appended_rows"], 2);
     assert_eq!(report[0]["duplicate_rows_filtered"], 1);
     let saved = read_workbook(&target)?;
@@ -765,6 +947,8 @@ fn interactive_dedup_append_creates_missing_sheet_in_existing_target() -> Result
     assert_eq!(saved.sheets[0].values["A1"]["value"], "保留原表");
     assert_eq!(saved.sheets[1].values["B2"]["value"], "A");
     assert_eq!(saved.sheets[1].values["B3"]["value"], "B");
+    assert_eq!(saved.sheets[1].formulas["C2"].trim_start_matches('='), "5+5");
+    assert_eq!(saved.sheets[1].formulas["C3"].trim_start_matches('='), "15+15");
     assert_eq!(fs::read(&source)?, source_before);
     Ok(())
 }
@@ -830,7 +1014,7 @@ fn interactive_dedup_append_continues_to_another_target_when_configured() -> Res
     create_initial_target(&good)?;
     let bad_before = fs::read(&bad)?;
     create_duplicate_source(&root.path().join("source.xlsx"))?;
-    let output = run_menu(&config, "2\n3\n0\n")?;
+    let output = run_menu(&config, "2\n3\n3\n0\n")?;
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -849,6 +1033,86 @@ fn interactive_dedup_append_continues_to_another_target_when_configured() -> Res
     );
     assert_eq!(fs::read(&bad)?, bad_before);
     assert_eq!(read_workbook(&good)?.sheets[0].values["B3"]["value"], "B");
+    Ok(())
+}
+
+#[test]
+fn interactive_dedup_append_reports_save_failure_when_worker_did_not_time_out() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_dedup_config(root.path())?;
+    let source = root.path().join("source.xlsx");
+    let target = root.path().join("target.xlsx");
+    create_duplicate_source(&source)?;
+    create_initial_target(&target)?;
+    let source_before = fs::read(&source)?;
+    let target_before = fs::read(&target)?;
+    let worker = root.path().join("save_failure.py");
+    fs::write(
+        &worker,
+        r#"
+import json
+from pathlib import Path
+import sys
+
+if "--version" in sys.argv:
+    print("pytools-openpyxl-worker protocol=1")
+    print("openpyxl=3.1.5")
+    sys.exit(0)
+
+request = Path(sys.argv[sys.argv.index("--request") + 1])
+response = Path(sys.argv[sys.argv.index("--response") + 1])
+response.write_text(json.dumps({
+    "schema_version": 1,
+    "request_id": json.loads(request.read_text(encoding="utf-8"))["request_id"],
+    "status": "failed",
+    "error": {"kind": "save_failed", "message": "[Errno 28] No space left on device"},
+}), encoding="utf-8")
+sys.exit(1)
+"#,
+    )?;
+    let python = excel_editor::OpenpyxlWorkerConfig::resolve_runtime(
+        &std::env::current_exe()?,
+        "pytools",
+    )?
+    .python_executable;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["menu", "--config"])
+        .arg(config)
+        .env("PYTOOLS_EXCEL_EDIT_ROUTE", "openpyxl")
+        .env("PYTOOLS_OPENPYXL_PYTHON", python)
+        .env("PYTOOLS_OPENPYXL_WORKER", worker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .context("missing menu stdin")?
+        .write_all(b"2\n3\n3\n0\n")?;
+    let output = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("保存候选文件时磁盘空间不足，结果未提交"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("写入超时"), "{stdout}");
+    let summary_path = fs::read_dir(root.path().join("logs"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("2-3_") && name.ends_with(".run.json"))
+        })
+        .context("missing 2-3 run summary")?;
+    let summary: Value = serde_json::from_slice(&fs::read(summary_path)?)?;
+    assert_eq!(summary["error_summary"]["stage"], "direct_append_candidate");
+    assert!(summary["error_summary"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("超时=否") && message.contains("No space left")));
+    assert_eq!(fs::read(target)?, target_before);
+    assert_eq!(fs::read(source)?, source_before);
     Ok(())
 }
 
@@ -883,7 +1147,7 @@ fn interactive_dedup_append_accepts_pytools_header_spacing_and_extra_target_colu
     sheet.write_string(1, 3, "保留备注")?;
     workbook.save(&target)?;
     let source_before = fs::read(&source)?;
-    let menu_input = "2\n3\n0\n";
+    let menu_input = "2\n3\n3\n0\n";
     let output = run_menu(&config, menu_input)?;
     assert!(
         output.status.success(),
@@ -952,7 +1216,7 @@ fn interactive_dedup_append_commits_existing_target_with_matching_capability() -
         serde_json::to_vec_pretty(&capability_for(edit_plan))?,
     )?;
 
-    let menu_input = "2\n3\n0\n";
+    let menu_input = "2\n3\n3\n0\n";
     let output = run_menu_with_capability(
         &config,
         menu_input,
@@ -1013,7 +1277,7 @@ fn interactive_dedup_append_uses_openpyxl_without_legacy_capability() -> Result<
 
     let output = run_menu_with_capability(
         &config,
-        "2\n3\n0\n",
+        "2\n3\n3\n0\n",
         &capability_path,
         "synthetic-pt-2-5-menu-test",
     )?;
@@ -1040,7 +1304,7 @@ fn interactive_dedup_menu_reports_in_place_marking_without_json() -> Result<()> 
     let source = root.path().join("source.xlsx");
     create_pure_data_duplicate_source(&source)?;
 
-    let developer = run_menu_with_view(&config, "2\n1\n0\n", "developer")?;
+    let developer = run_menu_with_view(&config, "2\n1\n3\n0\n", "developer")?;
     assert!(
         developer.status.success(),
         "developer menu failed: {}",
@@ -1051,7 +1315,7 @@ fn interactive_dedup_menu_reports_in_place_marking_without_json() -> Result<()> 
     assert!(stdout.contains("标记重复行数：1"), "{stdout}");
     assert!(!stdout.contains("\"execution\""), "{stdout}");
 
-    let off = run_menu_with_view(&config, "2\n1\n0\n", "off")?;
+    let off = run_menu_with_view(&config, "2\n1\n3\n0\n", "off")?;
     assert!(off.status.success());
     Ok(())
 }
@@ -1307,7 +1571,21 @@ fn read_2_3_events(root: &Path) -> Result<Vec<Value>> {
 }
 
 fn run_menu_with_view(config: &Path, input: &str, log_view: &str) -> Result<Output> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+    run_menu_command(
+        Command::new(env!("CARGO_BIN_EXE_RustTools")),
+        config,
+        input,
+        log_view,
+    )
+}
+
+fn run_menu_command(
+    mut command: Command,
+    config: &Path,
+    input: &str,
+    log_view: &str,
+) -> Result<Output> {
+    let mut child = command
         .arg("menu")
         .arg("--config")
         .arg(config)

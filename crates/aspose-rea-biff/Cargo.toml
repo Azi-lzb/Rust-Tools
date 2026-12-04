@@ -1,0 +1,20 @@
+[package]
+name = "aspose-rea-biff"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+test = false
+
+[dependencies]
+anyhow.workspace = true
+calamine = { package = "calamine-report475", path = "vendor/calamine-report475" }
+cfb = "0.15"
+roxmltree.workspace = true
+rust_xlsxwriter.workspace = true
+zip.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("formula-calc"))'] }

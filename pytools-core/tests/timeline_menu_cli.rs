@@ -97,6 +97,7 @@ fn interactive_v2_data_menu_routes_compare_wide_summary_and_precheck() -> Result
             "1
 1
 3
+3
 {};{}
 0
 ",
@@ -209,7 +210,7 @@ fn wide_summary_menu_current_folder_mode_excludes_nested_sources() -> Result<()>
     let current_source_before = fs::read(&current_source)?;
     let nested_source_before = fs::read(&nested_source)?;
 
-    let output = run_menu(&config, &format!("1\n1\n2\n{}\n0\n", source_dir.display()))?;
+    let output = run_menu(&config, &format!("1\n1\n3\n2\n{}\n0\n", source_dir.display()))?;
     assert!(
         output.status.success(),
         "current-folder wide summary menu failed: {}",
@@ -1325,7 +1326,7 @@ fn interactive_wide_summary_writes_the_configured_intermediate_for_later_dedup()
     let completed = run_menu_with_view(
         &config,
         "developer",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(
         completed.status.success(),
@@ -1406,6 +1407,7 @@ fn interactive_wide_summary_rewrites_existing_intermediate_directly() -> Result<
         &format!(
             "1
 1
+3
 1
 {}
 0
@@ -1426,6 +1428,7 @@ fn interactive_wide_summary_rewrites_existing_intermediate_directly() -> Result<
         &format!(
             "1
 1
+3
 1
 {}
 0
@@ -1465,7 +1468,7 @@ fn wide_summary_appends_rows_to_matching_existing_sheet() -> Result<()> {
     let first = run_menu_with_view(
         &config,
         "developer",
-        &format!("1\n1\n1\n{}\n0\n", first_source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", first_source.display()),
     )?;
     assert!(
         first.status.success(),
@@ -1547,7 +1550,7 @@ fn wide_summary_appends_rows_to_matching_existing_sheet() -> Result<()> {
     let second = run_menu_with_view(
         &config,
         "developer",
-        &format!("1\n1\n1\n{}\n0\n", second_source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", second_source.display()),
     )?;
     assert!(second.status.success());
     let report = latest_menu_json_report(&second)?;
@@ -1611,6 +1614,7 @@ fn wide_summary_appends_rows_to_matching_existing_sheet() -> Result<()> {
         &format!(
             "1
 1
+3
 1
 {}
 0
@@ -1681,6 +1685,7 @@ fn wide_summary_fills_preexisting_blank_target_sheet() -> Result<()> {
         &format!(
             "1
 1
+3
 1
 {}
 0
@@ -1765,7 +1770,7 @@ fn wide_summary_refuses_header_mismatch_without_clearing_target() -> Result<()> 
     let completed = run_menu_with_view(
         &config,
         "developer",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(completed.status.success(), "menu must stay usable");
     let report = latest_menu_json_report(&completed)?;
@@ -1799,7 +1804,7 @@ fn interactive_wide_summary_intermediate_preserves_negative_date_serial() -> Res
     let completed = run_menu_with_view(
         &config,
         "developer",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(
         completed.status.success(),
@@ -1859,7 +1864,7 @@ fn wide_summary_matches_filenames_before_reading_and_reports_counts() -> Result<
         &config,
         "user",
         &format!(
-            "1\n1\n1\n{};{}\n0\n",
+            "1\n1\n3\n1\n{};{}\n0\n",
             matched.display(),
             unmatched.display()
         ),
@@ -1924,7 +1929,7 @@ fn wide_summary_menu_logging_views_record_progress_and_respect_off() -> Result<(
     let user = run_menu_with_view(
         &config,
         "user",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(
         user.status.success(),
@@ -1987,7 +1992,7 @@ fn wide_summary_menu_logging_views_record_progress_and_respect_off() -> Result<(
     let developer = run_menu_with_view(
         &developer_config,
         "developer",
-        &format!("1\n1\n1\n{}\n0\n", developer_source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", developer_source.display()),
     )?;
     assert!(
         developer.status.success(),
@@ -2028,7 +2033,7 @@ fn wide_summary_menu_logging_views_record_progress_and_respect_off() -> Result<(
     let off = run_menu_with_view(
         &config,
         "off",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(
         off.status.success(),
@@ -2054,7 +2059,7 @@ fn wide_summary_menu_failure_history_identifies_read_stage_without_source_data()
     let failure = run_menu_with_view(
         &config,
         "user",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(!failure.status.success());
     let user_stderr = String::from_utf8_lossy(&failure.stderr);
@@ -2084,7 +2089,7 @@ fn wide_summary_continue_policy_explains_read_failure_without_leaking_input() ->
     let completed = run_menu_with_view(
         &config,
         "user",
-        &format!("1\n1\n1\n{}\n0\n", source.display()),
+        &format!("1\n1\n3\n1\n{}\n0\n", source.display()),
     )?;
     assert!(
         completed.status.success(),

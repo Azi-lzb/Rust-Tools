@@ -29,7 +29,7 @@ pub enum WorkbookFormat {
 }
 
 impl WorkbookFormat {
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Self::Xlsx => "xlsx",
             Self::Xlsm => "xlsm",
@@ -769,6 +769,11 @@ impl ExcelEditPlan {
         if self.format != self.workbook.format {
             bail!("edit plan format does not match the inspected workbook format");
         }
+        if self.format == WorkbookFormat::Xlsm
+            && self.workbook.features_present.contains(&WorkbookFeature::DigitalSignatures)
+        {
+            bail!("含数字签名的 XLSM 不支持修改，以免破坏签名");
+        }
         if self.operations.is_empty() {
             bail!("edit plan must contain at least one operation");
         }
@@ -826,6 +831,7 @@ impl ExcelEditPlan {
 #[serde(rename_all = "snake_case")]
 pub enum EngineId {
     AsposeWorker,
+    AsposeRust,
     OoxmlPatch,
     RustNativeOoxml,
     UmyaSpreadsheet,
@@ -838,6 +844,7 @@ impl std::fmt::Display for EngineId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::AsposeWorker => "aspose_worker",
+            Self::AsposeRust => "aspose_rust",
             Self::OoxmlPatch => "ooxml_patch",
             Self::RustNativeOoxml => "rust_native_ooxml",
             Self::UmyaSpreadsheet => "umya_spreadsheet",
@@ -1295,7 +1302,7 @@ impl ExcelModifier {
         for (attempt_index, (backend, engine)) in eligible.iter().enumerate() {
             let backend = *backend;
             let engine = *engine;
-            let openpyxl_fallback_available = engine != EngineId::OpenpyxlWorker
+            let openpyxl_fallback_available = !matches!(engine, EngineId::OpenpyxlWorker | EngineId::AsposeRust)
                 && eligible[attempt_index + 1..]
                     .iter()
                     .any(|(_, candidate)| *candidate == EngineId::OpenpyxlWorker);

@@ -26,6 +26,7 @@ pub enum InPlaceEngine {
     RustNative,
     Composite,
     Aspose,
+    AsposeRust,
 }
 
 impl InPlaceEngine {
@@ -37,6 +38,7 @@ impl InPlaceEngine {
             Self::RustNative => "rust-native-ooxml",
             Self::Composite => "in-memory-composite",
             Self::Aspose => "aspose_worker",
+            Self::AsposeRust => "aspose_rust",
         }
     }
 
@@ -48,6 +50,7 @@ impl InPlaceEngine {
             Self::RustNative => EngineId::RustNativeOoxml,
             Self::Composite => EngineId::Composite,
             Self::Aspose => EngineId::AsposeWorker,
+            Self::AsposeRust => EngineId::AsposeRust,
         }
     }
 
@@ -59,6 +62,7 @@ impl InPlaceEngine {
             EngineId::RustNativeOoxml => Self::RustNative,
             EngineId::Composite => Self::Composite,
             EngineId::AsposeWorker => Self::Aspose,
+            EngineId::AsposeRust => Self::AsposeRust,
             EngineId::OoxmlPatch => {
                 unreachable!("OOXML patch is not an ExcelEditPlan route engine")
             }
@@ -78,6 +82,7 @@ impl InPlaceEngine {
             }
             Self::Openpyxl => matches!(extension.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm"),
             Self::Aspose => extension == "xlsx",
+            Self::AsposeRust => matches!(extension.as_str(), "xlsx" | "xlsm"),
         }
     }
 
@@ -274,6 +279,32 @@ fn execute_in_place_with_engine(
     let execution_plan = plan_for_engine(plan, engine);
     let capability = capability_for(&execution_plan, engine);
     let (execution, commit) = apply_plan_in_place(&execution_plan, &[capability], &platform_id())?;
+    Ok(InPlaceOutcome {
+        target: commit.target.clone(),
+        execution,
+        commit,
+    })
+}
+
+/// Use the menu's Openpyxl selection and the workbook hash from planning.
+pub fn execute_openpyxl_at_snapshot(
+    plan: &ExcelEditPlan,
+    expected_hash: &str,
+) -> Result<InPlaceOutcome> {
+    let engine = InPlaceEngine::Openpyxl;
+    anyhow::ensure!(
+        engine.accepts(&plan.input),
+        "{}",
+        engine.unsupported_hint(&plan.input)
+    );
+    let plan = plan_for_engine(plan, engine);
+    let capability = capability_for(&plan, engine);
+    let (execution, commit) = crate::edit_plan::apply_plan_in_place_at_snapshot(
+        &plan,
+        &[capability],
+        &platform_id(),
+        expected_hash,
+    )?;
     Ok(InPlaceOutcome {
         target: commit.target.clone(),
         execution,

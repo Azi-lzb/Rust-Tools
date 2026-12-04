@@ -71,10 +71,9 @@ class AppendCandidateRoutes(unittest.TestCase):
         return root, source, target, config, [tuple(headers)] + rows
 
     def run_menu(self, root, config, route):
-        env = os.environ.copy()
-        env["PYTOOLS_EXCEL_EDIT_ROUTE"] = route
+        selection = {"Auto": "1", "Openpyxl": "3"}[route]
         result = subprocess.run([EXE, "menu", "--config", str(config), "--log-view", "developer"],
-                                input="2\n3\n1\n0\n", cwd=root, env=env, capture_output=True,
+                                input=f"2\n3\n{selection}\n0\n", cwd=root, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.last_terminal = result.stdout + result.stderr
@@ -93,8 +92,8 @@ class AppendCandidateRoutes(unittest.TestCase):
             finally:
                 book.close()
 
-    def test_empty_name_container_append_and_repeat_across_three_routes(self):
-        for route in ("RustNativeOnly", "Auto", "UMYAOnly"):
+    def test_empty_name_container_append_and_repeat_in_auto_and_openpyxl(self):
+        for route in ("Auto", "Openpyxl"):
             with self.subTest(route=route):
                 root, source, target, config, expected = self.fixture(route)
                 before = (digest(source), digest(config))
@@ -110,10 +109,10 @@ class AppendCandidateRoutes(unittest.TestCase):
                 self.assert_rows(target, expected)
                 self.assertEqual((digest(source), digest(config)), before)
 
-    def test_umya_preserves_real_names_print_area_and_freeze_panes(self):
-        root, source, target, config, expected = self.fixture("UMYAOnly", named=True)
+    def test_openpyxl_preserves_real_names_print_area_and_freeze_panes(self):
+        root, source, target, config, expected = self.fixture("Openpyxl", named=True)
         before = digest(source)
-        result = self.run_menu(root, config, "UMYAOnly")
+        result = self.run_menu(root, config, "Openpyxl")
         self.assertEqual(result["metrics"]["committed_targets"], 1, self.last_terminal)
         self.assert_rows(target, expected)
         book = openpyxl.load_workbook(target)
@@ -128,14 +127,20 @@ class AppendCandidateRoutes(unittest.TestCase):
             book.close()
         self.assertEqual(digest(source), before)
 
-    def test_umya_unsupported_chart_refusal_leaves_all_inputs_unchanged(self):
-        root, source, target, config, _ = self.fixture("UMYAOnly", chart=True)
-        before = {path: digest(path) for path in (source, target, config)}
-        result = self.run_menu(root, config, "UMYAOnly")
-        self.assertEqual(result["metrics"]["committed_targets"], 0, result)
-        self.assertEqual(result["metrics"]["failed_targets"], 1, result)
+    def test_auto_falls_back_to_openpyxl_and_preserves_chart(self):
+        root, source, target, config, expected = self.fixture("Auto", chart=True)
+        before = {path: digest(path) for path in (source, config)}
+        result = self.run_menu(root, config, "Auto")
+        self.assertEqual(result["metrics"]["committed_targets"], 1, self.last_terminal)
+        self.assertEqual(result["metrics"]["failed_targets"], 0, result)
+        self.assertIn('"engine": "openpyxl_worker"', self.last_terminal)
+        self.assert_rows(target, expected)
+        book = openpyxl.load_workbook(target)
+        try:
+            self.assertEqual(len(book["Combined"]._charts), 1)
+        finally:
+            book.close()
         self.assertEqual({path: digest(path) for path in before}, before)
-        self.assertFalse(list(root.rglob("*candidate*.xlsx")))
 
 
 if __name__ == "__main__":

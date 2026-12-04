@@ -25,6 +25,7 @@ pub enum StaticPrintEngine {
     Openpyxl,
     Com,
     Aspose,
+    AsposeRust,
 }
 
 impl StaticPrintEngine {
@@ -34,6 +35,7 @@ impl StaticPrintEngine {
             Self::Openpyxl => "Openpyxl",
             Self::Com => "Excel/WPS COM 补 XLS 版式，Calamine 读取已保存缓存",
             Self::Aspose => "Aspose .NET (evaluation copy)",
+            Self::AsposeRust => "ASPOSE RUST",
         }
     }
 }
@@ -1370,6 +1372,7 @@ pub fn run_configured_static_print_with_python(
             StaticPrintEngine::RustWriter => run_rust_print_engine(&tasks),
             StaticPrintEngine::Com => run_com_print_engine(&tasks),
             StaticPrintEngine::Aspose => run_aspose_print_engine(&tasks),
+            StaticPrintEngine::AsposeRust => run_aspose_print_engine_impl(&tasks, true),
             StaticPrintEngine::Openpyxl => run_openpyxl_with_xls_sources(&tasks, python_override),
         }?
     };
@@ -1516,19 +1519,43 @@ fn run_openpyxl_with_xls_sources(
 /// Independent inspection outputs. Rust retains print configuration semantics;
 /// the Worker receives only the resulting generic edit primitives.
 pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
+    run_aspose_print_engine_impl(tasks, false)
+}
+
+fn run_aspose_print_engine_impl(tasks: &[PrintTask], rust: bool) -> Result<StaticPrintRun> {
     use excel_editor::{
         EditOperation as Op, ExcelEditPlan, PageOrientation, PageSettings,
         PreservationRequirement as P, RangeStyleMode, WorkbookFormat,
     };
     use std::collections::{BTreeMap, BTreeSet};
-    let _scope =
-        crate::aspose_edit::ModifyExecutionScope::enter(crate::aspose_edit::ModifyMode::Aspose)?;
+    let (mode, engine, engine_name) = if rust {
+        (
+            crate::aspose_edit::ModifyMode::AsposeRustStaticPrint,
+            crate::inplace_edit::InPlaceEngine::AsposeRust,
+            "aspose_rust",
+        )
+    } else {
+        (
+            crate::aspose_edit::ModifyMode::Aspose,
+            crate::inplace_edit::InPlaceEngine::Aspose,
+            "aspose_worker",
+        )
+    };
+    let _scope = if rust {
+        crate::aspose_edit::ModifyExecutionScope::enter_menu(mode)?
+    } else {
+        crate::aspose_edit::ModifyExecutionScope::enter(mode)?
+    };
     let mut run = StaticPrintRun::default();
     let mut groups: BTreeMap<PathBuf, Vec<&PrintTask>> = BTreeMap::new();
     for task in tasks.iter().filter(|t| t.enabled) {
         if let Some(target) = &task.target_wb {
             groups
-                .entry(aspose_output_path(target))
+                .entry(if rust {
+                    target.clone()
+                } else {
+                    aspose_output_path(target)
+                })
                 .or_default()
                 .push(task);
         } else {
@@ -1589,6 +1616,9 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
             let mut order = Vec::<String>::new();
             let mut setups = BTreeMap::<String, PageSettings>::new();
             let mut snapshots = BTreeMap::new();
+            let mut source_styles = BTreeMap::new();
+            let mut source_names = BTreeMap::new();
+            let mut source_dumps = BTreeMap::new();
             for task in &group {
                 let checkpoint = (
                     operations.clone(),
@@ -1603,22 +1633,47 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                     ensure!(
                         source
                             .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
-                        "Aspose 打印输入仅启用 XLSX"
+                            .is_some_and(|e| {
+                                e.eq_ignore_ascii_case("xlsx")
+                                    || (rust && e.eq_ignore_ascii_case("xlsm"))
+                            }),
+                        "当前打印引擎不支持此输入格式"
                     );
-                    snapshots
-                        .entry(source.clone())
-                        .or_insert(crate::file_commit::sha256_file(&source)?);
-                    let dump = excel_reader::read_workbook(&source)?;
-                    let sheet = dump
-                        .sheets
-                        .iter()
-                        .find(|s| s.name == task.source_ws)
-                        .context("打印源工作表不存在")?;
-                    let styles = crate::ooxml_cell_styles::SourceStyles::load(&source)?;
-                    let layout = styles.sheet_layout(&source, &task.source_ws)?;
+                    if !snapshots.contains_key(&source) {
+                        snapshots.insert(source.clone(), crate::file_commit::sha256_file(&source)?);
+                        source_styles.remove(&source);
+                        source_names.remove(&source);
+                        source_dumps.remove(&source);
+                    }
+                    let names = match source_names.entry(source.clone()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(excel_reader::read_xlsx_sheet_names_ooxml(&source)?)
+                        }
+                    };
+                    ensure!(names.contains(&task.source_ws), "打印源工作表不存在");
+                    let styles = match source_styles.entry(source.clone()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(crate::ooxml_cell_styles::SourceStyles::load(&source)?)
+                        }
+                    };
+                    let layout = (!rust && task.mode != 3)
+                        .then(|| styles.sheet_layout(&source, &task.source_ws))
+                        .transpose()?;
                     let mut ranges = parse_ranges(&task.source_ranges)?;
                     if ranges.is_empty() {
+                        let dump = match source_dumps.entry(source.clone()) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(excel_reader::read_workbook(&source)?)
+                            }
+                        };
+                        let sheet = dump
+                            .sheets
+                            .iter()
+                            .find(|s| s.name == task.source_ws)
+                            .context("打印源工作表不存在")?;
                         let mut rows = Vec::new();
                         let mut cols = Vec::new();
                         let indices = styles.cell_style_indices(&source, &task.source_ws)?;
@@ -1680,28 +1735,28 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                             },
                             copy_comments: task.mode != 3 && !task.drop_comments,
                             copy_merges: true,
-                            copy_row_heights: false,
-                            copy_column_widths: false,
+                            copy_row_heights: rust && task.mode == 1,
+                            copy_column_widths: rust && task.mode != 3,
                             copy_row_hidden: false,
                             copy_column_hidden: false,
                             copy_outline_levels: false,
                             copy_all_row_dimensions: false,
                             copy_all_column_dimensions: false,
-                            materialize_blank_cells: true,
+                            materialize_blank_cells: !rust,
                             hide_zero: task.hide_zero,
                         });
-                        if task.mode == 1 {
-                            for row in r1..=r2 {
-                                if let Some(height) = layout.row_heights.get(&(row as u32)) {
-                                    operations.push(Op::SetRowHeight {
-                                        sheet: name.clone(),
-                                        row_index: (next + row - r1) as u32,
-                                        height: *height,
-                                    });
+                        if let Some(layout) = &layout {
+                            if task.mode == 1 {
+                                for row in r1..=r2 {
+                                    if let Some(height) = layout.row_heights.get(&(row as u32)) {
+                                        operations.push(Op::SetRowHeight {
+                                            sheet: name.clone(),
+                                            row_index: (next + row - r1) as u32,
+                                            height: *height,
+                                        });
+                                    }
                                 }
                             }
-                        }
-                        if task.mode != 3 {
                             for col in c1..=c2 {
                                 operations.push(Op::SetColumnWidth {
                                     sheet: name.clone(),
@@ -1747,14 +1802,10 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                         run.issues
                             .push(format!("打印配置第 {} 行：{error:#}", task.row_no));
                         run.events.push(
-                            DiagEvent::new(
-                                "aspose_worker",
-                                DiagStage::CopySheet,
-                                DiagOutcome::Failed,
-                            )
-                            .with_row(task.row_no)
-                            .with_sheet(task.source_ws.clone())
-                            .with_message(format!("{error:#}")),
+                            DiagEvent::new(engine_name, DiagStage::CopySheet, DiagOutcome::Failed)
+                                .with_row(task.row_no)
+                                .with_sheet(task.source_ws.clone())
+                                .with_message(format!("{error:#}")),
                         );
                     }
                 }
@@ -1763,7 +1814,12 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
             operations.push(Op::DeleteSheet { name: seed_name });
             for (index, name) in order.iter().enumerate() {
                 let mut settings = setups.remove(name).context("missing print setup")?;
-                settings.footer = Some(format!("第 {} 页 / 共 {} 页", index + 1, order.len()));
+                let alignment = if rust { "&C" } else { "" };
+                settings.footer = Some(format!(
+                    "{alignment}第 {} 页 / 共 {} 页",
+                    index + 1,
+                    order.len()
+                ));
                 operations.push(Op::SetPageSettings {
                     sheet: name.clone(),
                     settings,
@@ -1794,10 +1850,7 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                 .iter()
                 .next()
                 .map(|(source, hash)| crate::review_output::ReviewOriginScope::enter(source, hash));
-            crate::inplace_edit::execute_candidate(
-                &plan,
-                crate::inplace_edit::InPlaceEngine::Aspose,
-            )?;
+            crate::inplace_edit::execute_candidate(&plan, engine)?;
             for (path, hash) in snapshots {
                 crate::file_commit::verify_planning_snapshot(&path, Some(&hash))?;
             }
@@ -1809,7 +1862,7 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                 run.task_ok += accepted_tasks;
                 run.outputs.push(target.clone());
                 run.events.push(
-                    DiagEvent::new("aspose_worker", DiagStage::SaveOutput, DiagOutcome::Ok)
+                    DiagEvent::new(engine_name, DiagStage::SaveOutput, DiagOutcome::Ok)
                         .with_file(target.to_string_lossy().into_owned())
                         .with_elapsed_ms(started.elapsed().as_millis()),
                 );
@@ -1818,7 +1871,7 @@ pub fn run_aspose_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                 run.task_failed += group.len().saturating_sub(rejected_tasks);
                 run.issues.push(format!("{}：{e:#}", target.display()));
                 run.events.push(
-                    DiagEvent::new("aspose_worker", DiagStage::SaveOutput, DiagOutcome::Failed)
+                    DiagEvent::new(engine_name, DiagStage::SaveOutput, DiagOutcome::Failed)
                         .with_file(target.to_string_lossy().into_owned())
                         .with_message(format!("{e:#}")),
                 );

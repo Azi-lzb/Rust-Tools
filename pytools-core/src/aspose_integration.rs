@@ -16,6 +16,7 @@ pub enum ValidationCalcMode {
     Com,
     BetterOffice,
     Aspose,
+    AsposeRust,
 }
 impl ValidationCalcMode {
     pub fn parse(value: &str) -> Result<Self> {
@@ -24,7 +25,8 @@ impl ValidationCalcMode {
             "com" => Ok(Self::Com),
             "betteroffice" => Ok(Self::BetterOffice),
             "aspose" => Ok(Self::Aspose),
-            _ => bail!("--calc-engine 仅支持 auto、com、betteroffice、aspose"),
+            "aspose-rust" => Ok(Self::AsposeRust),
+            _ => bail!("--calc-engine 仅支持 auto、com、betteroffice、aspose-rust、aspose"),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -33,6 +35,7 @@ impl ValidationCalcMode {
             Self::Com => "com",
             Self::BetterOffice => "betteroffice",
             Self::Aspose => "aspose",
+            Self::AsposeRust => "aspose-rust",
         }
     }
     pub fn label(self) -> &'static str {
@@ -41,6 +44,7 @@ impl ValidationCalcMode {
             Self::Com => "Excel/WPS COM",
             Self::BetterOffice => "betteroffice (pure Rust)",
             Self::Aspose => "Aspose.Cells .NET（评估模式）",
+            Self::AsposeRust => "ASPOSE RUST",
         }
     }
     pub fn preflight(self) -> Result<()> {

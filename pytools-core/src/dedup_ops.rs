@@ -2,6 +2,10 @@
 
 use crate::config::DedupTask;
 use anyhow::{Context, Result, bail, ensure};
+use excel_aspose::{
+    AsposeWorkerBackend, CandidateWorkbook, ModifyEngine, ModifyRequest, WorkbookOperation,
+    WorkbookRequest,
+};
 use excel_editor::{
     CellValue, EditExecutionReport, EditOperation, EngineId, ExcelEditPlan, OutputValidator,
     PreservationRequirement, WorkbookFeature, WorkbookFormat, inspect_xlsx_profile,
@@ -18,7 +22,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 type DateIsoMap = std::collections::HashMap<(String, String), String>;
@@ -1039,8 +1043,8 @@ pub fn build_append_by_config_plans(
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         anyhow::ensure!(
-            matches!(target_ext.as_str(), "xlsx" | "xls"),
-            "2-5 Rust append targets accept .xlsx or .xls: {}",
+            matches!(target_ext.as_str(), "xlsx" | "xlsm" | "xls"),
+            "2-5 Rust append targets accept .xlsx, .xlsm or .xls: {}",
             target.display()
         );
         let target_existed = target.is_file();
@@ -1382,7 +1386,7 @@ pub fn build_append_by_config_plans(
                     .collect::<Result<_, _>>()?,
             );
         } else if target_existed && !operations.is_empty() {
-            let profile = inspect_xlsx_profile(&target)?;
+            let profile = excel_editor::inspect_ooxml_workbook_profile(&target)?;
             // Object-model writers may reserialize known OOXML parts. Require
             // semantic preservation of the listed workbook features rather
             // than byte-identical package-part preservation; unknown parts are
@@ -1405,7 +1409,7 @@ pub fn build_append_by_config_plans(
                 ),
                 input: target.clone(),
                 output: candidate.clone(),
-                format: WorkbookFormat::Xlsx,
+                format: profile.format,
                 workbook: profile,
                 operations,
                 preserve,
@@ -1441,66 +1445,10 @@ pub fn write_existing_append_candidate_with_engine(
 pub fn write_existing_append_candidate_with_execution(
     plan: &AppendTargetPlan,
 ) -> Result<EditExecutionReport> {
-    anyhow::ensure!(
-        plan.target_existed,
-        "direct append requires an existing target"
-    );
-    anyhow::ensure!(
-        plan.replacement_workbook.is_none(),
-        "direct append cannot replace a target worksheet"
-    );
-    let expected_hash = plan
-        .target_sha256
-        .as_deref()
-        .context("目标快照缺失，请重新读取配置后再追加")?;
-    crate::file_commit::verify_planning_snapshot(&plan.target, Some(expected_hash))
-        .context("目标工作簿在去重期间发生变化，未执行追加")?;
-    let edit_plan = plan.edit_plan.as_ref().context("已有目标缺少追加操作")?;
-    anyhow::ensure!(
-        edit_plan.input == plan.target && edit_plan.output == plan.candidate,
-        "追加计划的目标或候选路径不一致"
-    );
-    edit_plan.validate().context("校验目标追加操作失败")?;
-    anyhow::ensure!(
-        edit_plan.format == WorkbookFormat::Xlsx,
-        "直接追加仅支持 .xlsx 目标工作簿"
-    );
-    // 结构清单必须完整：未知部件无法确认保真，任何引擎都不应改写。
-    anyhow::ensure!(
-        edit_plan.workbook.inventory_complete,
-        "目标工作簿包含无法确认的结构，未执行追加"
-    );
-
-    let snapshot = crate::file_commit::snapshot_workbook(&plan.target, expected_hash)?;
+    let (snapshot, edit_plan) = prepare_existing_xlsx_append(plan)?;
     let mut stable_plan = edit_plan.clone();
     stable_plan.input = snapshot.path().to_path_buf();
     let edit_plan = &stable_plan;
-    let selected_sheets = edit_plan
-        .operations
-        .iter()
-        .filter_map(|operation| match operation {
-            EditOperation::SetCellValue { sheet, .. }
-            | EditOperation::SetFormulaText { sheet, .. } => Some(sheet.as_str()),
-            _ => None,
-        })
-        .collect();
-    let selected = read_selected_workbook_cells(snapshot.path(), &selected_sheets)
-        .context("读取追加目标工作表失败")?;
-    validate_append_scope(&edit_plan.operations, &selected.sheets)?;
-
-    if let Some(parent) = plan
-        .candidate
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建候选目录失败：{}", parent.display()))?;
-    }
-    anyhow::ensure!(
-        !plan.candidate.exists(),
-        "拒绝覆盖已有候选文件：{}",
-        plan.candidate.display()
-    );
 
     let result = (|| -> Result<EditExecutionReport> {
         let scoped_route = crate::aspose_edit::route_override();
@@ -1517,7 +1465,8 @@ pub fn write_existing_append_candidate_with_execution(
                 )
                 .context("按 ExcelEditPlan 路由生成目标追加候选文件失败")
             } else {
-                let capability = crate::inplace_edit::openpyxl_worker_capability_for_plan(edit_plan);
+                let capability =
+                    crate::inplace_edit::openpyxl_worker_capability_for_plan(edit_plan);
                 crate::edit_plan::apply_plan(
                     edit_plan,
                     &[capability],
@@ -1546,36 +1495,7 @@ pub fn write_existing_append_candidate_with_execution(
                 None,
             )?;
         }
-        let before_names = read_defined_names(snapshot.path())?;
-        let before_comments = read_ooxml_comments(snapshot.path())?;
-        let actual_names = read_defined_names(&plan.candidate)?;
-        anyhow::ensure!(
-            comparable_defined_names(&before_names)? == comparable_defined_names(&actual_names)?,
-            "目标工作簿名称定义发生变化"
-        );
-        let after_comments = read_ooxml_comments(&plan.candidate)?;
-        for sheet in &before.sheets {
-            anyhow::ensure!(
-                before_comments.get(&sheet.name) == after_comments.get(&sheet.name),
-                "目标工作表 {:?} 的批注或作者发生变化",
-                sheet.name
-            );
-        }
-        let candidate_profile = inspect_xlsx_profile(&plan.candidate)?;
-        anyhow::ensure!(
-            edit_plan
-                .workbook
-                .features_present
-                .is_subset(&candidate_profile.features_present),
-            "目标候选文件丢失了原工作簿结构：{:?}",
-            edit_plan
-                .workbook
-                .features_present
-                .difference(&candidate_profile.features_present)
-                .collect::<Vec<_>>()
-        );
-        // Candidate content has passed validation. Final publication checks the
-        // snapshot and saves a conflict copy if the destination changed meanwhile.
+        validate_append_preservation(edit_plan, snapshot.path(), &plan.candidate, &before, false)?;
         Ok(execution)
     })();
     let execution = match result {
@@ -1599,6 +1519,444 @@ pub fn write_existing_append_candidate_with_execution(
         }
     };
     Ok(execution)
+}
+
+fn prepare_existing_xlsx_append(
+    plan: &AppendTargetPlan,
+) -> Result<(crate::file_commit::InputWorkbookSnapshot, &ExcelEditPlan)> {
+    anyhow::ensure!(
+        plan.target_existed,
+        "direct append requires an existing target"
+    );
+    anyhow::ensure!(
+        plan.replacement_workbook.is_none(),
+        "direct append cannot replace a target worksheet"
+    );
+    let expected_hash = plan
+        .target_sha256
+        .as_deref()
+        .context("目标快照缺失，请重新读取配置后再追加")?;
+    crate::file_commit::verify_planning_snapshot(&plan.target, Some(expected_hash))
+        .context("目标工作簿在去重期间发生变化，未执行追加")?;
+    let edit_plan = plan.edit_plan.as_ref().context("已有目标缺少追加操作")?;
+    anyhow::ensure!(
+        edit_plan.input == plan.target && edit_plan.output == plan.candidate,
+        "追加计划的目标或候选路径不一致"
+    );
+    edit_plan.validate().context("校验目标追加操作失败")?;
+    anyhow::ensure!(
+        matches!(edit_plan.format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm),
+        "直接追加要求已有 .xlsx 或 .xlsm 目标工作簿"
+    );
+    // 结构清单必须完整：未知部件无法确认保真，任何引擎都不应改写。
+    anyhow::ensure!(
+        edit_plan.workbook.inventory_complete,
+        "目标工作簿包含无法确认的结构，未执行追加"
+    );
+
+    let snapshot = crate::file_commit::snapshot_workbook(&plan.target, expected_hash)?;
+    let selected_sheets = edit_plan
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            EditOperation::SetCellValue { sheet, .. }
+            | EditOperation::SetFormulaText { sheet, .. } => Some(sheet.as_str()),
+            _ => None,
+        })
+        .collect();
+    let selected = read_selected_workbook_cells(snapshot.path(), &selected_sheets)
+        .context("读取追加目标工作表失败")?;
+    validate_append_scope(&edit_plan.operations, &selected.sheets)?;
+
+    if let Some(parent) = plan
+        .candidate
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("创建候选目录失败：{}", parent.display()))?;
+    }
+    anyhow::ensure!(
+        !plan.candidate.exists(),
+        "拒绝覆盖已有候选文件：{}",
+        plan.candidate.display()
+    );
+
+    Ok((snapshot, edit_plan))
+}
+
+fn validate_append_preservation(
+    edit_plan: &ExcelEditPlan,
+    snapshot: &Path,
+    candidate: &Path,
+    before: &WorkbookDump,
+    allow_calc_chain_removal: bool,
+) -> Result<()> {
+    let before_names = read_defined_names(snapshot)?;
+    let before_comments = read_ooxml_comments(snapshot)?;
+    let actual_names = read_defined_names(candidate)?;
+    anyhow::ensure!(
+        comparable_defined_names(&before_names)? == comparable_defined_names(&actual_names)?,
+        "目标工作簿名称定义发生变化"
+    );
+    let after_comments = read_ooxml_comments(candidate)?;
+    for sheet in &before.sheets {
+        anyhow::ensure!(
+            before_comments.get(&sheet.name) == after_comments.get(&sheet.name),
+            "目标工作表 {:?} 的批注或作者发生变化",
+            sheet.name
+        );
+    }
+    let candidate_profile = excel_editor::inspect_ooxml_workbook_profile(candidate)?;
+    let missing: Vec<_> = edit_plan
+        .workbook
+        .features_present
+        .difference(&candidate_profile.features_present)
+        .filter(|feature| !allow_calc_chain_removal || **feature != WorkbookFeature::CalcChain)
+        .collect();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "目标候选文件丢失了原工作簿结构：{missing:?}"
+    );
+    Ok(())
+}
+
+pub const ASPOSE_RUST_APPEND_ENGINE: &str = "aspose_rust";
+pub const ASPOSE_RUST_APPEND_WORKER_ENV: &str = "RUSTTOOLS_ASPOSE_RUST_APPEND_WORKER_EXE";
+
+/// One linked backend per menu run, shared by eligible targets.
+pub struct AsposeRustAppendPilot {
+    run_id: String,
+    diagnostics_dir: PathBuf,
+    worker: Option<AsposeWorkerBackend>,
+}
+
+impl AsposeRustAppendPilot {
+    pub fn new(run_id: String, log_dir: &Path) -> Self {
+        Self {
+            diagnostics_dir: log_dir.join("aspose-rust-append").join(&run_id),
+            run_id,
+            worker: None,
+        }
+    }
+
+    pub fn supports(plan: &AppendTargetPlan) -> bool {
+        plan.target_existed
+            && plan.replacement_workbook.is_none()
+            && plan.edit_plan.as_ref().is_some_and(|edit| {
+                matches!(edit.format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm)
+                    && edit.workbook.inventory_complete
+                    && !edit.operations.is_empty()
+                    && edit.operations.iter().all(|op| {
+                        matches!(
+                            op,
+                            EditOperation::SetCellValue { .. }
+                                | EditOperation::SetFormulaText { .. }
+                        ) || (edit.format == WorkbookFormat::Xlsx && matches!(op, EditOperation::CreateSheet { .. }))
+                    })
+            })
+    }
+
+    pub fn supports_auto(plan: &AppendTargetPlan) -> bool {
+        use WorkbookFeature::*;
+        Self::supports(plan)
+            && plan.edit_plan.as_ref().is_some_and(|edit| {
+                edit.workbook.features_present.iter().all(|feature| {
+                    matches!(
+                        feature,
+                        Comments
+                            | MergedCells
+                            | DefinedNames
+                            | Formulas
+                            | Relationships
+                            | HeadersFooters
+                            | FreezePanes
+                            | AutoFilter
+                            | CellMetadata
+                            | CalcChain
+                            | Macros
+                    )
+                })
+            })
+    }
+
+    pub fn preflight(&mut self) -> Result<()> {
+        self.worker().map(|_| ())
+    }
+
+    fn worker(&mut self) -> Result<&mut AsposeWorkerBackend> {
+        if self.worker.is_none() {
+            self.worker = Some(crate::rea_workbook::start_linked(&self.diagnostics_dir)?);
+        }
+        Ok(self.worker.as_mut().expect("verified worker initialized"))
+    }
+
+    pub fn append(
+        &mut self,
+        plan: &AppendTargetPlan,
+    ) -> Result<(
+        CandidateWorkbook,
+        crate::file_commit::TargetCommitReport,
+        u128,
+    )> {
+        let started = Instant::now();
+        let (outcome, candidate_hash) = self
+            .write_candidate(plan)
+            .context("stage=rea_append_candidate")?;
+        let candidate_elapsed_ms = started.elapsed().as_millis();
+        let expected_hash = plan.target_sha256.as_deref().context("目标快照缺失")?;
+        let commit = crate::file_commit::commit_validated_candidate_with_sha256(
+            &outcome.path,
+            &plan.target,
+            expected_hash,
+            &candidate_hash,
+        )
+        .context("stage=target_commit")?;
+        Ok((outcome, commit, candidate_elapsed_ms))
+    }
+
+    fn write_candidate(&mut self, plan: &AppendTargetPlan) -> Result<(CandidateWorkbook, String)> {
+        ensure!(Self::supports(plan), "追加计划超出 ASPOSE RUST 试点范围");
+        let (snapshot, edit_plan) = prepare_existing_xlsx_append(plan)?;
+        let parent = fs::canonicalize(plan.candidate.parent().context("候选缺少父目录")?)?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let scratch = parent.join(format!(".rea-append-{}-{stamp}", std::process::id()));
+        fs::create_dir(&scratch).context("创建 ASPOSE RUST 隔离候选目录失败")?;
+        let _scratch_guard = crate::conversion_engine::TempDirGuard(scratch.clone());
+        let candidate = scratch.join("candidate").with_extension(edit_plan.format.extension());
+        let operations = edit_plan
+            .operations
+            .iter()
+            .map(|operation| {
+                Ok(WorkbookOperation::EditPlanOperation {
+                    write_mode: None,
+                    operation: serde_json::to_value(operation)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let request = ModifyRequest {
+            workbook: WorkbookRequest {
+                run_id: self.run_id.clone(),
+                input: snapshot.path().to_owned(),
+                candidate: candidate.clone(),
+            },
+            operations,
+        };
+        let mut outcome = self
+            .worker()?
+            .modify(&request)
+            .context("ASPOSE RUST 追加失败")?;
+        let candidate_hash = crate::file_commit::sha256_file(&candidate)?;
+        let checked = (|| -> Result<()> {
+            ensure!(
+                !outcome.evaluation_output
+                    && outcome.source_active_index == outcome.output_active_index,
+                "ASPOSE RUST 候选的评估标记或活动工作表异常"
+            );
+            let before = read_workbook(snapshot.path()).context("读回追加前快照失败")?;
+            let after = read_workbook(&candidate).context("读回 ASPOSE RUST 候选失败")?;
+            let array_results = excel_editor::ArrayFormulaResults::read(snapshot.path())?;
+            validate_append_candidate(
+                &edit_plan.operations,
+                &before,
+                &after,
+                &array_results,
+                true,
+                None,
+            )?;
+            // Adding formulas invalidates the old calculation chain.
+            let adds_formulas = edit_plan
+                .operations
+                .iter()
+                .any(|op| matches!(op, EditOperation::SetFormulaText { .. }));
+            validate_append_preservation(
+                edit_plan,
+                snapshot.path(),
+                &candidate,
+                &before,
+                adds_formulas,
+            )?;
+            validate_rea_append_date_formats(&candidate, &edit_plan.operations)?;
+            validate_rea_original_formula_caches(&before, &after)?;
+            validate_rea_append_package(
+                snapshot.path(),
+                &candidate,
+                &edit_plan.operations,
+                adds_formulas,
+            )?;
+            crate::file_commit::verify_planning_snapshot(&candidate, Some(&candidate_hash))
+                .context("ASPOSE RUST 候选在校验期间发生变化")?;
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            return Err(crate::review_output::retain_validation_error(
+                &plan.target,
+                &candidate,
+                &edit_plan.request_id,
+                error,
+            ));
+        }
+        fs::hard_link(&candidate, &plan.candidate).context("发布已校验的 ASPOSE RUST 候选失败")?;
+        outcome.path = plan.candidate.clone();
+        Ok((outcome, candidate_hash))
+    }
+}
+
+fn validate_rea_original_formula_caches(before: &WorkbookDump, after: &WorkbookDump) -> Result<()> {
+    // The append validator already established identical order and existing formulas.
+    for (original, saved) in before.sheets.iter().zip(&after.sheets) {
+        for cell in original.formulas.keys() {
+            let left = original.values.get(cell);
+            let right = saved.values.get(cell);
+            ensure!(
+                left == right || left.zip(right).is_some_and(|(a, b)| same_probe_value(a, b)),
+                "ASPOSE RUST 候选的原有公式缓存发生变化：{}!{cell}",
+                original.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_rea_append_package(
+    input: &Path,
+    output: &Path,
+    edits: &[EditOperation],
+    adds_formulas: bool,
+) -> Result<()> {
+    use std::io::Read;
+
+    let edited_sheets: HashSet<_> = edits
+        .iter()
+        .filter_map(|op| match op {
+            EditOperation::SetCellValue { sheet, .. }
+            | EditOperation::SetFormulaText { sheet, .. } => Some(sheet.as_str()),
+            _ => None,
+        })
+        .collect();
+    let new_sheets: HashSet<_> = edits.iter().filter_map(|op| match op {
+        EditOperation::CreateSheet { name } => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    let before_sheets: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(input)?.into_iter().collect();
+    let after_sheets: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(output)?.into_iter().collect();
+    ensure!(
+        before_sheets.iter().all(|(sheet, part)| after_sheets.get(sheet) == Some(part))
+            && after_sheets.len() == before_sheets.len() + new_sheets.len()
+            && new_sheets.iter().all(|name| after_sheets.contains_key(*name)),
+        "ASPOSE RUST 候选的工作表部件映射超出追加范围"
+    );
+    let editable_parts: HashSet<_> = before_sheets.iter()
+        .filter_map(|(sheet, part)| edited_sheets.contains(sheet.as_str()).then_some(part.as_str()))
+        .collect();
+    let expected_additions: BTreeSet<_> = new_sheets
+        .iter()
+        .filter_map(|name| after_sheets.get(*name))
+        .cloned()
+        .collect();
+    let has_dates = edits.iter().any(|op| {
+        matches!(
+            op,
+            EditOperation::SetCellValue {
+                value: CellValue::DateTime { .. },
+                ..
+            }
+        )
+    });
+    let mut before = zip::ZipArchive::new(fs::File::open(input)?)?;
+    let mut after = zip::ZipArchive::new(fs::File::open(output)?)?;
+    let before_parts: BTreeSet<_> = before.file_names().map(str::to_owned).collect();
+    let after_parts: BTreeSet<_> = after.file_names().map(str::to_owned).collect();
+    let removed_chain = adds_formulas && before_parts.contains("xl/calcChain.xml");
+    ensure!(
+        before_parts.len() == before.len()
+            && after_parts.len() == after.len()
+            && after_parts.difference(&before_parts).eq(expected_additions.iter())
+            && before_parts
+                .difference(&after_parts)
+                .all(|part| removed_chain && part == "xl/calcChain.xml")
+            && (!removed_chain || !after_parts.contains("xl/calcChain.xml")),
+        "ASPOSE RUST 候选的包部件清单超出追加范围"
+    );
+
+    let mut left_bytes = vec![0; 64 * 1024];
+    let mut right_bytes = vec![0; 64 * 1024];
+    for part in after_parts {
+        if expected_additions.contains(&part)
+            || editable_parts.contains(part.as_str())
+            || (has_dates && part == "xl/styles.xml")
+            || (!new_sheets.is_empty()
+                && matches!(
+                    part.as_str(),
+                    "xl/workbook.xml" | "docProps/app.xml" | "[Content_Types].xml" | "xl/_rels/workbook.xml.rels"
+                ))
+            || (removed_chain
+                && matches!(
+                    part.as_str(),
+                    "[Content_Types].xml" | "xl/_rels/workbook.xml.rels"
+                ))
+        {
+            continue;
+        }
+        let mut left = before.by_name(&part)?;
+        let mut right = after.by_name(&part)?;
+        let mut remaining = left.size();
+        ensure!(
+            remaining == right.size(),
+            "ASPOSE RUST 候选改动了未编辑部件：{part}"
+        );
+        while remaining != 0 {
+            let bytes = remaining.min(left_bytes.len() as u64) as usize;
+            left.read_exact(&mut left_bytes[..bytes])?;
+            right.read_exact(&mut right_bytes[..bytes])?;
+            ensure!(
+                left_bytes[..bytes] == right_bytes[..bytes],
+                "ASPOSE RUST 候选改动了未编辑部件：{part}"
+            );
+            remaining -= bytes as u64;
+        }
+    }
+    Ok(())
+}
+
+fn validate_rea_append_date_formats(candidate: &Path, operations: &[EditOperation]) -> Result<()> {
+    let mut expected = BTreeMap::new();
+    let mut requests = Vec::new();
+    for op in operations {
+        if let EditOperation::SetCellValue {
+            sheet,
+            cell,
+            value: CellValue::DateTime { number_format, .. },
+        } = op
+        {
+            expected.insert((sheet.as_str(), cell.as_str()), number_format.as_str());
+            requests.push(CellNumberFormatRequest {
+                sheet_name: sheet.clone(),
+                cell_reference: cell.clone(),
+            });
+        }
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let actual = read_xlsx_effective_cell_number_formats(candidate, &requests)?;
+    ensure!(
+        actual.len() == expected.len(),
+        "ASPOSE RUST 候选的日期格式校验不完整"
+    );
+    for info in actual {
+        ensure!(
+            expected
+                .get(&(info.sheet_name.as_str(), info.cell_reference.as_str()))
+                .copied()
+                == info.format_code.as_deref()
+                && info.format_code.is_some(),
+            "追加日期的数字格式回读不一致：{}!{}",
+            info.sheet_name,
+            info.cell_reference
+        );
+    }
+    Ok(())
 }
 
 pub fn write_existing_xls_append_candidate(
@@ -2068,7 +2426,7 @@ fn validate_append_candidate(
     Ok(())
 }
 
-fn appended_value_matches(expected: &CellValue, actual: Option<&serde_json::Value>) -> bool {
+pub(crate) fn appended_value_matches(expected: &CellValue, actual: Option<&serde_json::Value>) -> bool {
     match expected {
         CellValue::Blank => actual.is_none_or(probe_value_is_blank),
         CellValue::Text(text) if text.is_empty() => actual.is_none_or(probe_value_is_blank),
@@ -2428,14 +2786,9 @@ fn append_candidate_path(target: &Path, output_dir: &Path) -> PathBuf {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     target.hash(&mut hasher);
     let path_key = hasher.finish();
-    let extension = if target
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
-    {
-        "xls"
-    } else {
-        "xlsx"
-    };
+    let extension = target.extension().and_then(|ext| ext.to_str())
+        .filter(|ext| ext.eq_ignore_ascii_case("xls") || ext.eq_ignore_ascii_case("xlsm"))
+        .unwrap_or("xlsx");
     let mut candidate = output_dir.join(format!(
         "{stem}_dedup_candidate_{stamp}_{path_key:08x}.{extension}"
     ));
@@ -2909,7 +3262,7 @@ fn make_plan(
         request_id: format!("pytools-{request}"),
         input: input.to_path_buf(),
         output: output.to_path_buf(),
-        format: WorkbookFormat::Xlsx,
+        format: profile.format,
         workbook: profile,
         operations,
         preserve,
@@ -4043,12 +4396,162 @@ pub fn mark_duplicates_in_place(tasks: &[DedupTask]) -> Result<MarkDuplicatesRun
 
 pub fn mark_duplicates_in_place_with_progress<F>(
     tasks: &[DedupTask],
+    on_task_start: F,
+) -> Result<MarkDuplicatesRun>
+where
+    F: FnMut(&DedupTask),
+{
+    mark_duplicates_with_fill_worker(tasks, None, false, on_task_start)
+}
+
+pub const ASPOSE_RUST_FILL_WORKER_ENV: &str = "RUSTTOOLS_ASPOSE_RUST_FILL_WORKER_EXE";
+// REA report 593, Windows default Release.
+
+pub struct AsposeRustFillPilot {
+    run_id: String,
+    diagnostics: PathBuf,
+    worker: Option<AsposeWorkerBackend>,
+    allow_fallback: bool,
+}
+
+impl AsposeRustFillPilot {
+    pub fn new(run_id: &str, log_dir: &Path, allow_fallback: bool) -> Self {
+        Self {
+            run_id: run_id.to_owned(),
+            diagnostics: log_dir.join("aspose-rust-fill").join(run_id),
+            worker: None,
+            allow_fallback,
+        }
+    }
+
+    fn worker(&mut self) -> Result<&mut AsposeWorkerBackend> {
+        if self.worker.is_none() {
+            self.worker = Some(crate::rea_workbook::start_linked(&self.diagnostics)?);
+        }
+        Ok(self
+            .worker
+            .as_mut()
+            .expect("verified fill worker initialized"))
+    }
+
+    fn execute(
+        &mut self,
+        plan: &ExcelEditPlan,
+        original_hash: &str,
+    ) -> Result<(crate::file_commit::TargetCommitReport, serde_json::Value)> {
+        ensure!(
+            matches!(plan.format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm)
+                && plan.workbook.inventory_complete,
+            "ASPOSE RUST 填色要求结构清单完整的 XLSX 或 XLSM"
+        );
+        let operations = plan
+            .operations
+            .iter()
+            .map(|operation| {
+                ensure!(
+                    matches!(operation, EditOperation::SetCellFillColor { .. }),
+                    "ASPOSE RUST 填色试点仅支持单元格填色"
+                );
+                Ok(WorkbookOperation::EditPlanOperation {
+                    operation: serde_json::to_value(operation)?,
+                    write_mode: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let run_id = self.run_id.clone();
+        let worker = self
+            .worker()
+            .context(crate::rea_overwrite::ReaWorkerUnavailable)?;
+        let snapshot = crate::file_commit::snapshot_workbook(&plan.input, original_hash)?;
+        let parent = plan
+            .output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let scratch = parent.join(format!(".rea-fill-{}-{stamp}", std::process::id()));
+        fs::create_dir(&scratch).context("创建 ASPOSE RUST 填色候选目录失败")?;
+        let _scratch = crate::conversion_engine::TempDirGuard(scratch.clone());
+        let candidate = scratch.join("candidate").with_extension(plan.format.extension());
+        let request = ModifyRequest {
+            workbook: WorkbookRequest {
+                run_id,
+                input: snapshot.path().to_owned(),
+                candidate: candidate.clone(),
+            },
+            operations,
+        };
+        let outcome = worker
+            .modify(&request)
+            .context("ASPOSE RUST 填色写入失败")?;
+        let sheet_count = outcome.output_sheets.len();
+        let receipt = outcome.fill.context("ASPOSE RUST 填色回执缺失")?;
+        let validated = (|| -> Result<()> {
+            ensure!(
+                outcome.source_active_index == outcome.output_active_index,
+                "填色改变了活动工作表"
+            );
+            let mut readback_plan = plan.clone();
+            readback_plan.input = snapshot.path().to_owned();
+            excel_editor::OpenpyxlXlsxValidator.validate(&readback_plan, &candidate)?;
+            let before = read_workbook(snapshot.path())?;
+            let after = read_workbook(&candidate)?;
+            ensure!(
+                before.sheets.len() == sheet_count
+                    && after.sheets.len() == sheet_count
+                    && before
+                        .sheets
+                        .iter()
+                        .zip(&after.sheets)
+                        .all(|(source, saved)| source.values == saved.values),
+                "填色候选的单元格值或公式缓存发生变化"
+            );
+            crate::file_commit::verify_planning_snapshot(
+                &candidate,
+                Some(&receipt.candidate_sha256.to_ascii_lowercase()),
+            )
+        })();
+        validated.map_err(|error| {
+            crate::review_output::retain_validation_error(
+                &plan.input,
+                &candidate,
+                &plan.request_id,
+                error,
+            )
+            .context("ASPOSE RUST 填色候选校验失败")
+        })?;
+        let commit = crate::file_commit::commit_validated_candidate_with_sha256(
+            &candidate,
+            &plan.input,
+            original_hash,
+            &receipt.candidate_sha256.to_ascii_lowercase(),
+        )
+        .context("ASPOSE RUST 填色安全提交失败")?;
+        Ok((
+            commit,
+            serde_json::json!({
+                "fill_cells": receipt.fill_cells,
+                "formula_cache": receipt.formula_cache,
+                "worker_pid": outcome.worker_pid,
+                "worker_validation_ms": receipt.validation_ms,
+            }),
+        ))
+    }
+}
+
+pub fn mark_duplicates_with_fill_worker<F>(
+    tasks: &[DedupTask],
+    mut fill_worker: Option<&mut AsposeRustFillPilot>,
+    openpyxl_only: bool,
     mut on_task_start: F,
 ) -> Result<MarkDuplicatesRun>
 where
     F: FnMut(&DedupTask),
 {
-    let mark_engine = if crate::aspose_edit::aspose_selected() {
+    let mark_engine = if fill_worker.is_some() {
+        "aspose_rust"
+    } else if !openpyxl_only && crate::aspose_edit::aspose_selected() {
         "aspose_worker"
     } else {
         "openpyxl"
@@ -4089,7 +4592,14 @@ where
             .and_then(|ext| ext.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if crate::aspose_edit::xlsx_only_selection() && extension != "xlsx" {
+        let explicit_rust = fill_worker
+            .as_ref()
+            .is_some_and(|worker| !worker.allow_fallback);
+        if (explicit_rust
+            || openpyxl_only
+            || (fill_worker.is_none() && crate::aspose_edit::xlsx_only_selection()))
+            && !matches!(extension.as_str(), "xlsx" | "xlsm")
+        {
             run.task_skipped += group.len();
             let message = "所选修改模式仅支持 XLSX；未回退 COM，原文件未修改";
             run.issues.push(format!("{}：{message}", path.display()));
@@ -4117,7 +4627,7 @@ where
             }
             continue;
         }
-        if extension != "xlsx" {
+        if !matches!(extension.as_str(), "xlsx" | "xlsm") {
             run.task_skipped += group.len();
             let message = if extension == "xlsm" {
                 "xlsm 就地标记暂不支持，已跳过".to_owned()
@@ -4221,7 +4731,7 @@ where
         let mut edit_engine = None;
         if !operations.is_empty() {
             let preflight = snapshot_duplicate_edit(&path, &group, &dump)
-                .and_then(|hash| Ok((hash, inspect_xlsx_profile(&path)?)));
+                .and_then(|hash| Ok((hash, excel_editor::inspect_ooxml_workbook_profile(&path)?)));
             let (original_hash, profile) = match preflight {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
@@ -4235,7 +4745,8 @@ where
                         .with_file(path.to_string_lossy().into_owned())
                         .with_message(format!("准备去重写入失败：{error:#}")),
                     );
-                    run.issues.push(format!("{}：准备去重写入失败：{error:#}", path.display()));
+                    run.issues
+                        .push(format!("{}：准备去重写入失败：{error:#}", path.display()));
                     continue;
                 }
             };
@@ -4277,13 +4788,10 @@ where
                         crate::engine_diag::DiagOutcome::Failed,
                     )
                     .with_file(path.to_string_lossy().into_owned())
-                    .with_message(format!("校验 Openpyxl 标记计划失败：{error:#}")),
+                    .with_message(format!("校验标记计划失败：{error:#}")),
                 );
-                run.issues.push(format!(
-                    "{}：校验 Openpyxl 标记计划失败：{error:#}",
-                    path.display()
-                ));
-                let _ = fs::remove_file(&candidate);
+                run.issues
+                    .push(format!("{}：校验标记计划失败：{error:#}", path.display()));
                 continue;
             }
             if let Err(error) =
@@ -4303,78 +4811,105 @@ where
                     "{}：源工作簿在规划期间发生变化，未执行标记：{error:#}",
                     path.display()
                 ));
-                let _ = fs::remove_file(&candidate);
                 continue;
             }
-            match crate::inplace_edit::execute_candidate(
-                &plan,
-                crate::inplace_edit::InPlaceEngine::Openpyxl,
-            ) {
-                Ok(execution) => match crate::file_commit::commit_edit_execution(
-                    &execution,
-                    &path,
-                    &original_hash,
-                ) {
-                    Ok(commit) => {
-                        edit_engine = Some(execution.engine.to_string());
-                        run.saved_books.push(commit.target.clone());
-                        if let Some(notice) = commit.conflict_notice() {
-                            run.issues.push(notice);
-                        }
+            use crate::engine_diag::{DiagEvent, DiagOutcome, DiagStage};
+            let rust_result = fill_worker.as_deref_mut().and_then(|worker| {
+                match worker.execute(&plan, &original_hash) {
+                    Err(error)
+                        if worker.allow_fallback && plan.format == WorkbookFormat::Xlsx
+                            && crate::rea_overwrite::can_fallback(&error) =>
+                    {
                         run.events.push(
-                            crate::engine_diag::DiagEvent::new(
-                                edit_engine.as_deref().unwrap_or(mark_engine),
-                                crate::engine_diag::DiagStage::SaveOutput,
-                                crate::engine_diag::DiagOutcome::Ok,
+                            DiagEvent::new(
+                                "aspose_rust",
+                                DiagStage::ModifyWorkbook,
+                                DiagOutcome::Skipped,
                             )
                             .with_file(path.to_string_lossy().into_owned())
-                            .with_details(serde_json::to_value(&commit).unwrap_or_default())
+                            .with_details(serde_json::json!({"fallback": "openpyxl"}))
+                            .with_message(format!("ASPOSE RUST 未写入，切换 Openpyxl：{error:#}")),
+                        );
+                        None
+                    }
+                    result => Some(
+                        result
+                            .map(|(commit, details)| {
+                                (commit, "aspose_rust".to_owned(), Some(details))
+                            })
+                            .map_err(|error| (DiagStage::ModifyWorkbook, error)),
+                    ),
+                }
+            });
+            let attempted_engine =
+                if rust_result.is_none() && (fill_worker.is_some() || openpyxl_only) {
+                    "openpyxl"
+                } else {
+                    mark_engine
+                };
+            let result = if let Some(result) = rust_result {
+                result
+            } else if fill_worker.is_some() || openpyxl_only {
+                crate::inplace_edit::execute_openpyxl_at_snapshot(&plan, &original_hash)
+                    .map(|outcome| (outcome.commit, outcome.execution.engine.to_string(), None))
+                    .map_err(|error| (DiagStage::ModifyWorkbook, error))
+            } else {
+                let result = crate::inplace_edit::execute_candidate(
+                    &plan,
+                    crate::inplace_edit::InPlaceEngine::Openpyxl,
+                )
+                .map_err(|error| (DiagStage::ModifyWorkbook, error))
+                .and_then(|execution| {
+                    crate::file_commit::commit_edit_execution(&execution, &path, &original_hash)
+                        .map(|commit| (commit, execution.engine.to_string(), None))
+                        .map_err(|error| (DiagStage::SaveOutput, error))
+                });
+                let _ = fs::remove_file(&candidate);
+                result
+            };
+            match result {
+                Ok((commit, engine, worker_details)) => {
+                    let mut details = serde_json::to_value(&commit).unwrap_or_default();
+                    if let Some(worker_details) = worker_details {
+                        details["worker"] = worker_details;
+                    }
+                    run.events.push(
+                        DiagEvent::new(&engine, DiagStage::SaveOutput, DiagOutcome::Ok)
+                            .with_file(path.to_string_lossy().into_owned())
+                            .with_details(details)
                             .with_message(
                                 commit.conflict_notice().unwrap_or_else(|| {
                                     format!("已就地标记重复行 {marked_rows} 行")
                                 }),
                             ),
-                        );
+                    );
+                    if let Some(notice) = commit.conflict_notice() {
+                        run.issues.push(notice);
                     }
-                    Err(error) => {
-                        run.task_failed += task_duplicate_rows.len() + task_failures;
-                        run.events.push(
-                            crate::engine_diag::DiagEvent::new(
-                                mark_engine,
-                                crate::engine_diag::DiagStage::SaveOutput,
-                                crate::engine_diag::DiagOutcome::Failed,
-                            )
-                            .with_file(path.to_string_lossy().into_owned())
-                            .with_message(format!("安全替换源工作簿失败：{error:#}")),
-                        );
-                        run.issues.push(format!(
-                            "{}：安全替换源工作簿失败，原文件未提交：{error:#}",
-                            path.display()
-                        ));
-                        let _ = fs::remove_file(&candidate);
-                        continue;
-                    }
-                },
-                Err(error) => {
+                    run.saved_books.push(commit.target);
+                    edit_engine = Some(engine);
+                }
+                Err((stage, error)) => {
+                    let (code, label) = match stage {
+                        DiagStage::SaveOutput => {
+                            ("dedup_mark_commit_failed", "安全替换源工作簿失败")
+                        }
+                        _ => ("dedup_mark_modify_failed", "修改引擎执行标记失败"),
+                    };
                     run.task_failed += task_duplicate_rows.len() + task_failures;
                     run.events.push(
-                        crate::engine_diag::DiagEvent::new(
-                            mark_engine,
-                            crate::engine_diag::DiagStage::ModifyWorkbook,
-                            crate::engine_diag::DiagOutcome::Failed,
-                        )
-                        .with_file(path.to_string_lossy().into_owned())
-                        .with_message(format!("修改引擎生成标记候选失败：{error:#}")),
+                        DiagEvent::new(attempted_engine, stage, DiagOutcome::Failed)
+                            .with_file(path.to_string_lossy().into_owned())
+                            .with_details(serde_json::json!({ "code": code }))
+                            .with_message(format!("{label}：{error:#}")),
                     );
                     run.issues.push(format!(
-                        "{}：修改引擎生成标记候选失败，源文件未提交：{error:#}",
+                        "{}：{label}，源文件未提交：{error:#}",
                         path.display()
                     ));
-                    let _ = fs::remove_file(&candidate);
                     continue;
                 }
             }
-            let _ = fs::remove_file(&candidate);
         }
         let succeeded_tasks = task_duplicate_rows.len();
         run.task_failed += task_failures;

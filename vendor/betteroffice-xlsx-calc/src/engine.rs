@@ -20,8 +20,42 @@ use xlsx_model::{
 };
 
 use crate::array::{Spill, charged_spill, evaluate_spill};
-use crate::eval::{EvalContext, EvaluationBudget, evaluate, max_recalculation_visits};
+use crate::eval::{EvalContext, EvaluationBudget, eval_binary, evaluate, max_recalculation_visits};
 use crate::graph::{DepGraph, ReaderIndex};
+use crate::parser::{BinaryOp, Expr};
+
+thread_local! {
+    static EXCEL_FINAL_CANCELLATION: Flag<bool> = const { Flag::new(false) };
+    static RETAINED_FORMULA_CACHES: Flag<Option<usize>> = const { Flag::new(None) };
+}
+
+/// Count formula cells whose existing result was kept without recalculation.
+pub fn with_retained_formula_cache_count<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RETAINED_FORMULA_CACHES.set(self.0);
+        }
+    }
+    let _restore = Restore(RETAINED_FORMULA_CACHES.replace(Some(0)));
+    let result = operation();
+    (result, RETAINED_FORMULA_CACHES.get().unwrap_or_default())
+}
+
+/// Enable Excel desktop's final add/subtract cancellation rule for this
+/// thread's validation recalculation. Other callers keep their usual arithmetic.
+pub fn with_excel_final_cancellation<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a Flag<bool>, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    EXCEL_FINAL_CANCELLATION.with(|mode| {
+        let _restore = Restore(mode, mode.replace(true));
+        operation()
+    })
+}
 
 #[cfg(feature = "test-counters")]
 thread_local! {
@@ -532,7 +566,11 @@ impl Pass<'_> {
                 }
             }
             Some(NodeValue::Refused) => refuse(wb, u, &self.budget, &mut self.changed),
-            None => {}
+            None => {
+                if let Some(count) = RETAINED_FORMULA_CACHES.get() {
+                    RETAINED_FORMULA_CACHES.set(Some(count + 1));
+                }
+            }
         }
     }
 }
@@ -712,6 +750,32 @@ fn cell_random_seed(seed: u32, cell: Key) -> u64 {
     mix_random_seed(mix_random_seed(seed_sheet) ^ row_col)
 }
 
+fn wrapped_in_parentheses(formula: &str) -> bool {
+    use crate::lexer::TokKind;
+
+    let formula = formula.trim().trim_start_matches('=').trim();
+    if !formula.starts_with('(') {
+        return false;
+    }
+    let Ok(tokens) = crate::lexer::lex(formula) else {
+        return true;
+    };
+    let mut depth = 0;
+    for token in tokens {
+        match token.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return token.end == formula.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// evaluate one formula node; `None` keeps the cached value, because the cell
 /// has no formula, it no longer parses, or an engine gap reached the result.
 fn eval_node(
@@ -757,7 +821,20 @@ fn eval_node_with(
     ctx.spill_index = Some(graph);
     let value = match authored {
         Some(_) => NodeValue::Spill(evaluate_spill(&expr, &ctx, cell, authored)),
-        None => NodeValue::Scalar(computed(evaluate(&expr, &ctx))),
+        None => {
+            let scalar = match expr.as_ref() {
+                Expr::Binary { op: op @ (BinaryOp::Add | BinaryOp::Sub), lhs, rhs }
+                    if EXCEL_FINAL_CANCELLATION.with(Flag::get)
+                        && wb.sheet(u.0).and_then(|sheet| sheet.cell(cell))
+                            .and_then(|cell| cell.formula.as_deref())
+                            .is_some_and(|formula| !wrapped_in_parentheses(formula)) =>
+                {
+                    eval_binary(*op, lhs, rhs, &ctx, true)
+                }
+                _ => evaluate(&expr, &ctx),
+            };
+            NodeValue::Scalar(computed(scalar))
+        }
     };
     let unsupported = ctx.has_unhandled_unsupported_function();
     let refused = ctx.has_unhandled_budget_error();
@@ -1550,6 +1627,47 @@ mod tests {
                 value: ErrorValue::Ref
             }
         );
+    }
+
+    #[test]
+    fn cell_address_supplies_the_first_local_reference_to_indirect() {
+        let (mut wb, local) = one_sheet();
+        wb.sheets.push(Sheet::new("Data"));
+        put_num(&mut wb, SheetId(1), "C3", 42.0);
+        put_formula(&mut wb, local, "A1", "CELL(\"AdDrEsS\",C3:D5)");
+        put_formula(&mut wb, local, "A2", "INDIRECT(\"Data!\"&CELL(\"address\",C3))");
+        put_formula(&mut wb, local, "A3", "CELL(\"address\",INDEX(C3:D5,2,2))");
+        rebuild_and_recalc_all(&mut wb, None);
+        assert_eq!(value(&wb, local, "A1"), CellValue::Text { value: "$C$3".into() });
+        assert_eq!(value(&wb, local, "A2"), num(42.0));
+        assert_eq!(value(&wb, local, "A3"), CellValue::Text { value: "$D$4".into() });
+    }
+
+    #[test]
+    fn excel_final_cancellation_is_scoped_and_keeps_nonzero_boundary_results() {
+        let (mut wb, sheet) = one_sheet();
+        let formula = "10540.86-(10543.65+0-2.79)";
+        put_formula(&mut wb, sheet, "A1", formula);
+        put_formula(&mut wb, sheet, "A2", &format!("({formula})"));
+        put_formula(&mut wb, sheet, "A3", &format!("ABS({formula})"));
+        put_formula(&mut wb, sheet, "A4", "(1+7*2^-52)-1");
+        put_formula(&mut wb, sheet, "A5", "(1+8*2^-52)-1");
+        put_formula(&mut wb, sheet, "A6", "2-(2-15*2^-52)");
+        put_formula(&mut wb, sheet, "A7", "2-(2-16*2^-52)");
+        rebuild_and_recalc_all(&mut wb, None);
+        let residual = value(&wb, sheet, "A1");
+        assert_ne!(residual, num(0.0));
+        with_excel_final_cancellation(|| rebuild_and_recalc_all(&mut wb, None));
+        assert_eq!(value(&wb, sheet, "A1"), num(0.0));
+        assert_eq!(value(&wb, sheet, "A2"), residual);
+        assert_eq!(value(&wb, sheet, "A3"), residual);
+        for address in ["A4", "A6"] {
+            assert_eq!(value(&wb, sheet, address), num(0.0), "{address}");
+        }
+        assert_eq!(value(&wb, sheet, "A5"), num(8.0 * f64::EPSILON));
+        assert_eq!(value(&wb, sheet, "A7"), num(16.0 * f64::EPSILON));
+        rebuild_and_recalc_all(&mut wb, None);
+        assert_eq!(value(&wb, sheet, "A1"), residual);
     }
 
     #[test]

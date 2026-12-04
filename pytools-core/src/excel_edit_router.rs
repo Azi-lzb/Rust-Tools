@@ -25,6 +25,8 @@ pub enum RouteMode {
     BetterOfficeOnly,
     RustNativeOnly,
     AsposeOnly,
+    AsposeRustOnly,
+    AsposeRustAuto,
     Auto,
 }
 
@@ -43,6 +45,8 @@ impl RouteMode {
             Self::BetterOfficeOnly => "BetterOfficeOnly",
             Self::RustNativeOnly => "RustNativeOnly",
             Self::AsposeOnly => "AsposeOnly",
+            Self::AsposeRustOnly => "AsposeRustOnly",
+            Self::AsposeRustAuto => "AsposeRustAuto",
             Self::Auto => "Auto",
         }
     }
@@ -55,6 +59,8 @@ impl RouteMode {
             Self::RustNativeOnly => "4",
             Self::Auto => "5",
             Self::AsposeOnly => "6",
+            Self::AsposeRustOnly => "7",
+            Self::AsposeRustAuto => "8",
         }
     }
 }
@@ -76,6 +82,8 @@ impl std::str::FromStr for RouteMode {
                 bail!("BetterOffice 仅保留用于计算，请重新选择 Excel 修改路由")
             }
             "rustnativeonly" | "rustnative" | "native" => Ok(Self::RustNativeOnly),
+            "asposerustonly" | "asposerust" => Ok(Self::AsposeRustOnly),
+            "asposerustauto" => Ok(Self::AsposeRustAuto),
             "auto" => Ok(Self::Auto),
             "asposeonly" | "aspose" => {
                 bail!("Aspose 仅保留用于 XLS→XLSX 转换，请重新选择 Excel 修改路由")
@@ -164,6 +172,11 @@ pub fn route_plan(plan: &ExcelEditPlan, config: &RouteConfig) -> Result<RouteSel
                 "explicit Aspose Worker route",
             )
         }
+        RouteMode::AsposeRustOnly => (EngineId::AsposeRust, false, "explicit ASPOSE RUST route"),
+        RouteMode::AsposeRustAuto if plan.format == WorkbookFormat::Xlsm => {
+            (EngineId::AsposeRust, false, "ASPOSE RUST with XLSM preservation")
+        }
+        RouteMode::AsposeRustAuto => (EngineId::AsposeRust, true, "ASPOSE RUST with Openpyxl fallback"),
         RouteMode::Auto => auto_route(plan)?,
     };
 
@@ -493,7 +506,7 @@ fn execution_plan_for(
     route_config: &RouteConfig,
     engine: EngineId,
 ) -> ExcelEditPlan {
-    let mut execution_plan = if engine == EngineId::OpenpyxlWorker {
+    let mut execution_plan = if engine == EngineId::OpenpyxlWorker || route_config.mode == RouteMode::AsposeRustAuto {
         crate::inplace_edit::plan_for_engine(plan, InPlaceEngine::Openpyxl)
     } else {
         plan.clone()
@@ -527,7 +540,7 @@ fn emit_route_result(
     config: &RouteConfig,
     file_path: &Path,
 ) {
-    if execution.engine == EngineId::AsposeWorker {
+    if execution.engine == EngineId::AsposeWorker || crate::aspose_edit::menu_route_selected() {
         return;
     }
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");

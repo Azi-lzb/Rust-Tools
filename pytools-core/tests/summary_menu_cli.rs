@@ -238,7 +238,7 @@ fn user_corrupt_input_logging_keeps_file_identity_without_internal_errors() -> R
         } else {
             corrupt.display().to_string()
         };
-        let output = run_menu_view(&config, &format!("1\n2\n{paths}\n0\n"), "user")?;
+        let output = run_menu_view(&config, &format!("1\n2\n1\n{paths}\n0\n"), "user")?;
         assert!(!output.status.success());
         let terminal = String::from_utf8_lossy(&output.stderr);
         assert!(terminal.contains("damaged-source.xlsx"), "{terminal}");
@@ -316,7 +316,7 @@ fn user_batch_logging_matches_saved_output_at_four_batch_sizes() -> Result<()> {
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(";");
-        let output = run_menu_view(&config, &format!("1\n2\n{paths}\n0\n"), "user")?;
+        let output = run_menu_view(&config, &format!("1\n2\n1\n{paths}\n0\n"), "user")?;
         let terminal = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{terminal}");
         assert!(!terminal.contains("private-source-"), "{terminal}");
@@ -462,6 +462,7 @@ fn interactive_menu_routes_used_range_summary_through_global_config() -> Result<
     let input = format!(
         r#"1
 2
+1
 {};{}
 0
 "#,
@@ -1605,6 +1606,7 @@ fn interactive_menu_returns_failure_when_summary_input_is_corrupt() -> Result<()
     let input = format!(
         r#"1
 2
+1
 {}
 "#,
         corrupt.display()
@@ -1654,6 +1656,55 @@ fn create_used_range_source(path: &Path, area: &str, amount: f64) -> Result<()> 
     workbook
         .save(path)
         .context("save interactive used-range workbook")
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_menu_quick_summary_replaces_only_the_selected_sheet() -> Result<()> {
+    check_quick_summary_replaces_only_selected_sheet("2", "aspose_rust")
+}
+
+#[test]
+fn openpyxl_menu_quick_summary_replaces_only_the_selected_sheet() -> Result<()> {
+    check_quick_summary_replaces_only_selected_sheet("3", "openpyxl_worker")
+}
+
+fn check_quick_summary_replaces_only_selected_sheet(route: &str, engine: &str) -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_app_config(root.path())?;
+    let source = root.path().join("数据 来源.xlsx");
+    let target = root.path().join("目标 汇总.xlsx");
+    create_used_range_source(&source, "北区", 11.0)?;
+    let original_source = fs::read(&source)?;
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    workbook.add_worksheet().set_name("前表")?.write_string(0, 0, "保留")?;
+    let replaced = workbook.add_worksheet().set_name("指定汇总")?;
+    replaced.write_string(0, 0, "旧记录")?;
+    replaced.set_column_width(0, 33)?;
+    let untouched = workbook.add_worksheet().set_name("后表")?;
+    if engine == "aspose_rust" {
+        untouched.write_formula(0, 0, rust_xlsxwriter::Formula::new("40+2").set_result("42"))?;
+    } else {
+        // Openpyxl's existing range preflight refuses saved formula caches.
+        untouched.write_number(0, 0, 42)?;
+    }
+    workbook.save(&target)?;
+    let keys = format!("1\n2\n2\n{}\n{route}\n{}\n指定汇总\n0\n", source.display(), target.display());
+    let output = run_menu_view(&config, &keys, "developer")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!("已使用 {engine} 替换工作表")), "{stderr}");
+    let book = excel_reader::read_workbook(&target)?;
+    assert_eq!(book.sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["前表", "指定汇总", "后表"]);
+    assert_eq!(book.sheets[0].values["A1"]["value"], "保留");
+    assert!(book.sheets[1].values.values().any(|cell| cell["value"] == "北区"));
+    assert!(book.sheets[1].values.values().any(|cell| cell["value"] == 11.0));
+    assert_eq!(book.sheets[2].values["A1"]["value"], 42.0);
+    if engine == "aspose_rust" {
+        assert_eq!(book.sheets[2].formulas["A1"], "40+2");
+    }
+    assert_eq!(fs::read(&source)?, original_source);
+    Ok(())
 }
 
 fn create_named_range_template(path: &Path) -> Result<()> {

@@ -130,6 +130,22 @@ mod target_access_tests {
     }
 
     #[test]
+    fn new_target_rejects_changes_after_candidate_validation() {
+        let fixture = LongFixture::new("validated-digest");
+        let candidate = fixture.0.join("candidate.xlsx");
+        let target = fixture.0.join("target.xlsx");
+        workbook(&candidate, "first version");
+        let validated_hash = sha256_file(&candidate).unwrap();
+        verify_readable_workbook(&candidate).unwrap();
+        workbook(&candidate, "second version");
+        let error = create_target_from_validated_candidate(&candidate, &target, &validated_hash)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("candidate SHA-256 changed"));
+        assert!(!target.exists());
+        verify_readable_workbook(&candidate).unwrap();
+    }
+
+    #[test]
     fn long_paths_keep_originals_on_validation_failure_and_locked_replacement() {
         let fixture = LongFixture::new("failure");
         let directory = fixture.directory();
@@ -294,6 +310,14 @@ pub fn verify_planning_snapshot(path: &Path, expected_sha256: Option<&str>) -> R
 /// which appeared after planning.
 pub fn create_target_from_candidate(candidate: &Path, target: &Path) -> Result<TargetCommitReport> {
     create_workbook_target(candidate, target, None)
+}
+
+pub(crate) fn create_target_from_validated_candidate(
+    candidate: &Path,
+    target: &Path,
+    candidate_sha256: &str,
+) -> Result<TargetCommitReport> {
+    create_workbook_target(candidate, target, Some(candidate_sha256))
 }
 
 fn create_workbook_target(
@@ -531,6 +555,16 @@ pub fn commit_validated_candidate(
     expected_sha256: &str,
 ) -> Result<TargetCommitReport> {
     commit_workbook_candidate(candidate, target, expected_sha256, None)
+}
+
+/// Publish a candidate using the digest of the bytes already validated by its caller.
+pub(crate) fn commit_validated_candidate_with_sha256(
+    candidate: &Path,
+    target: &Path,
+    expected_sha256: &str,
+    candidate_sha256: &str,
+) -> Result<TargetCommitReport> {
+    commit_workbook_candidate(candidate, target, expected_sha256, Some(candidate_sha256))
 }
 
 /// Reuse integrity evidence produced by the engine for this exact output.

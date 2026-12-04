@@ -85,14 +85,6 @@ try {
     New-Item -ItemType Directory -Path $cellsDestination -Force | Out-Null
     Get-ChildItem -LiteralPath $cells -File | Where-Object { $_.Extension -ne '.pdb' } |
         Copy-Item -Destination $cellsDestination
-    $xlsConverter = Join-Path $workers 'xls-converter/xlsx-research.exe'
-    if (-not (Test-Path -LiteralPath $xlsConverter -PathType Leaf)) {
-        throw "Missing verified ASPOSE RUST worker: $xlsConverter"
-    }
-    $xlsDestination = Join-Path $stage 'workers/xls-converter'
-    New-Item -ItemType Directory -Path $xlsDestination | Out-Null
-    Copy-Item -LiteralPath $xlsConverter -Destination $xlsDestination
-
     $stageDoc = Join-Path $stage 'doc'
     New-Item -ItemType Directory -Path $stageDoc -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $ProjectRoot 'README.md') -Destination (Join-Path $stageDoc 'README.md')

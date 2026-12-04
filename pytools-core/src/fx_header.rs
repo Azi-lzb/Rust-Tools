@@ -28,9 +28,7 @@ pub struct FxHeaderInspection {
 
 /// Builds a modification plan for every worksheet whose name contains 外汇.
 ///
-/// The caller must supply a complete workbook feature inventory. The
-/// candidate currently accepts only XLSX; XLSM/VBA preservation remains
-/// unsupported by this edit-plan route.
+/// The caller supplies the workbook inventory and a candidate of the same format.
 pub fn build_fx_header_plan(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -39,11 +37,11 @@ pub fn build_fx_header_plan(
 ) -> Result<FxHeaderInspection> {
     let input = input.as_ref();
     let output = output.as_ref();
-    if !has_extension(input, "xlsx") || !has_extension(output, "xlsx") {
-        bail!("FX header candidate currently accepts only .xlsx files");
-    }
-    if workbook.format != WorkbookFormat::Xlsx {
-        bail!("FX header candidate requires an XLSX workbook profile");
+    let format = workbook.format;
+    if !matches!(format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm)
+        || !has_extension(input, format.extension()) || !has_extension(output, format.extension())
+    {
+        bail!("FX header requires matching XLSX or XLSM paths and workbook profile");
     }
 
     let inventory = read_header_inventory(input)?;
@@ -91,9 +89,9 @@ pub fn build_fx_header_plan(
             request_id: request_id.into(),
             input: PathBuf::from(input),
             output: PathBuf::from(output),
-            format: WorkbookFormat::Xlsx,
+            format,
             workbook: WorkbookProfile {
-                format: WorkbookFormat::Xlsx,
+                format,
                 inventory_complete: workbook.inventory_complete,
                 features_present,
             },

@@ -278,6 +278,7 @@ fn real_worker_rotates_before_multi_workbook_request_budget() -> Result<()> {
         assert_eq!(result.worker_attempts, index + 1);
     }
     let operations = [first, second].iter().enumerate().map(|(i, path)| WorkbookOperation::EditPlanOperation {
+        write_mode: None,
         operation: serde_json::json!({"operation":"import_range","source_workbook":path,"source_sheet":"外汇数据","source_range":"A1:A1","target_sheet":"外汇数据","target_start":format!("B{}",20+i),"copy_values":true,"copy_formulas":false,"style_mode":"none","copy_comments":false,"copy_merges":false}),
     }).collect();
     let result = backend.modify(&ModifyRequest {
@@ -372,7 +373,7 @@ fn modifier_menu_goes_to_file_selection_and_cancel_never_saves_config() -> Resul
             .stdin
             .take()
             .unwrap()
-            .write_all(format!("5\n{sub}\n0\n0\n").as_bytes())?;
+            .write_all(format!("5\n{sub}\n1\n0\n0\n0\n").as_bytes())?;
         let out = child.wait_with_output()?;
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
@@ -438,13 +439,9 @@ fn explicit_openpyxl_rejects_xls_before_legacy_com() -> Result<()> {
     ensure_success(&o)?;
     let v: serde_json::Value = serde_json::from_slice(&o.stdout)?;
     assert_eq!(v["failed_files"], 1, "{v}");
-    assert!(
-        v["items"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("所选修改模式仅支持 XLSX"),
-        "{v}"
-    );
+    assert_eq!(v["items"][0]["error_stage"], "input_validation", "{v}");
+    let error = v["items"][0]["error"].as_str().unwrap();
+    assert!(error.contains("要求 XLSX 或 XLSM") && error.contains("未回退 COM"), "{v}");
     assert_eq!(fs::read(&p)?, original);
     let _scope = ModifyExecutionScope::enter(ModifyMode::Openpyxl)?;
     let task = pytools_core::config::DedupTask {

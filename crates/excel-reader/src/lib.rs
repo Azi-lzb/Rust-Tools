@@ -743,7 +743,8 @@ pub fn read_matching_workbook_cells(
     matches: impl Fn(&str) -> bool,
 ) -> Result<SelectedWorkbookCells> {
     let mut iso_dates = HashMap::new();
-    let (dump, date_1904) = read_workbook_impl(path.as_ref(), Some(&matches), &mut iso_dates)?;
+    let (dump, date_1904) =
+        read_workbook_impl(path.as_ref(), Some(&matches), false, &mut iso_dates)?;
     Ok(SelectedWorkbookCells {
         sheets: dump.sheets,
         iso_dates,
@@ -752,13 +753,21 @@ pub fn read_matching_workbook_cells(
 }
 
 pub fn read_workbook(path: impl AsRef<Path>) -> Result<WorkbookDump> {
-    let (dump, _) = read_workbook_impl(path.as_ref(), None, &mut HashMap::new())?;
+    let (dump, _) = read_workbook_impl(path.as_ref(), None, true, &mut HashMap::new())?;
+    Ok(dump)
+}
+
+/// Read a subset with the same worksheet metadata as a full workbook read.
+pub fn read_workbook_sheets(path: &Path, names: &BTreeSet<&str>) -> Result<WorkbookDump> {
+    let matches = |name: &str| names.contains(name);
+    let (dump, _) = read_workbook_impl(path, Some(&matches), true, &mut HashMap::new())?;
     Ok(dump)
 }
 
 fn read_workbook_impl(
     path: &Path,
     selected: Option<&dyn Fn(&str) -> bool>,
+    load_metadata: bool,
     iso_dates: &mut HashMap<(String, String), String>,
 ) -> Result<(WorkbookDump, bool)> {
     validate_legacy_xls_signature(path)?;
@@ -771,8 +780,8 @@ fn read_workbook_impl(
         .and_then(|e| e.to_str())
         .map(|e| matches!(e.to_ascii_lowercase().as_str(), "xlsx" | "xlsm" | "xlam"))
         .unwrap_or(false);
-    let metadata_by_sheet = if is_ooxml && selected.is_none() {
-        extract_ooxml_metadata(path)?
+    let metadata_by_sheet = if is_ooxml && load_metadata {
+        extract_selected_ooxml_metadata(path, selected)?
     } else {
         BTreeMap::new()
     };
@@ -788,8 +797,11 @@ fn read_workbook_impl(
         let mut values = BTreeMap::new();
         for (local_row, local_col, value) in range.cells() {
             if let Some(v) = value_json(value) {
-                let address = coord(start_row as usize + local_row, start_col as usize + local_col);
-                if selected.is_some() {
+                let address = coord(
+                    start_row as usize + local_row,
+                    start_col as usize + local_col,
+                );
+                if !load_metadata {
                     if let Data::DateTime(datetime) = value {
                         if datetime.is_datetime() {
                             let (year, month, day, hour, minute, second, millisecond) =
@@ -831,7 +843,7 @@ fn read_workbook_impl(
             conditional_formatting_status,
             data_validations,
             data_validations_status,
-        ) = if selected.is_some() {
+        ) = if !load_metadata {
             (
                 BTreeMap::new(),
                 "not_requested".to_owned(),
@@ -878,10 +890,10 @@ fn read_workbook_impl(
             data_validations_status,
         });
     }
-    let date_1904 = match (&workbook, selected) {
-        (Sheets::Xlsx(_), Some(_)) if is_ooxml => read_ooxml_1904_date_system(path)?,
-        (Sheets::Xls(reader), Some(_)) => reader.has_1904_epoch(),
-        (Sheets::Xlsb(reader), Some(_)) => reader.has_1904_epoch(),
+    let date_1904 = match (&workbook, load_metadata) {
+        (Sheets::Xlsx(_), false) if is_ooxml => read_ooxml_1904_date_system(path)?,
+        (Sheets::Xls(reader), false) => reader.has_1904_epoch(),
+        (Sheets::Xlsb(reader), false) => reader.has_1904_epoch(),
         _ => false,
     };
     Ok((
@@ -2161,11 +2173,21 @@ fn xml_element_value(node: roxmltree::Node<'_, '_>) -> Value {
 // Comments, conditional formatting, and data validations are not exposed by Calamine. This
 // namespace-aware supplement follows package relationships and records normalized XML structure.
 fn extract_ooxml_metadata(path: &Path) -> Result<BTreeMap<String, OoxmlSheetMetadata>> {
+    extract_selected_ooxml_metadata(path, None)
+}
+
+fn extract_selected_ooxml_metadata(
+    path: &Path,
+    selected: Option<&dyn Fn(&str) -> bool>,
+) -> Result<BTreeMap<String, OoxmlSheetMetadata>> {
     let file = fs::File::open(path)?;
     let mut zip = ZipArchive::new(file)?;
     let worksheets = ooxml_worksheet_parts(&mut zip)?;
     let mut result = BTreeMap::new();
     for (sheet_name, sheet_part) in worksheets {
+        if selected.is_some_and(|matches| !matches(&sheet_name)) {
+            continue;
+        }
         let sheet_xml = zip_read(&mut zip, &sheet_part)?;
         let sheet_doc = Document::parse(&sheet_xml)
             .with_context(|| format!("parse worksheet part {sheet_part}"))?;

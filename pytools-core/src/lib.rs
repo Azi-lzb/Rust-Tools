@@ -32,6 +32,8 @@ pub mod file_sort_prefix;
 pub mod fx_header;
 pub mod inplace_edit;
 pub mod institution_normalize;
+pub mod rea_overwrite;
+pub mod rea_workbook;
 pub mod local_filename_map;
 pub mod ooxml_cell_styles;
 pub mod path_map;

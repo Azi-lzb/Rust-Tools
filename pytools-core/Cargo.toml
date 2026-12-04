@@ -1,10 +1,11 @@
 [package]
 name = "pytools-core"
-version = "1.4.0"
+version = "1.5.0"
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aspose-rea-biff = { path = "../crates/aspose-rea-biff" }
 excel-summary-rust = { path = "simple-summary" }
 excel-aspose.workspace = true
 anyhow.workspace = true

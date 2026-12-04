@@ -30,10 +30,6 @@ class LinuxAsposeStageTests(unittest.TestCase):
                 (location / leaf).write_bytes(b"\x7fELFparser-fixture")
             (location / (name + ".dll")).write_bytes(b"managed-fixture")
             (location / (name + ".runtimeconfig.json")).write_text("{}")
-        converter = self.source / "xls-converter/xlsx-research"
-        converter.parent.mkdir()
-        converter.write_bytes(b"\x7fELFparser-fixture")
-
     def run_stage(self, **variables):
         env = dict(os.environ, PATH=str(self.tools) + os.pathsep + os.environ["PATH"], **variables)
         return subprocess.run(["bash", str(SCRIPT), str(self.source), str(self.app)],
@@ -50,8 +46,8 @@ class LinuxAsposeStageTests(unittest.TestCase):
                 self.assertEqual((self.app / "workers/aspose/libcoreclr.so").stat().st_mode & 0o777, 0o644)
                 self.assertEqual((self.app / "workers/aspose/AsposeWorker").stat().st_mode & 0o777, 0o755)
                 self.assertTrue((self.app / "workers/MANIFEST.sha256").is_file())
-                self.assertEqual((self.app / "workers/xls-converter/xlsx-research").stat().st_mode & 0o777, 0o755)
-                self.assertIn("xls-converter/xlsx-research", (self.app / "workers/MANIFEST.sha256").read_text())
+                self.assertFalse((self.app / "workers/xls-converter").exists())
+                self.assertIn("aspose/AsposeWorker", (self.app / "workers/MANIFEST.sha256").read_text())
                 self.assertFalse((self.app / "workers/aspose-words").exists())
 
     def test_newer_unknown_glibc_and_wrong_arch_fail_before_copy(self):

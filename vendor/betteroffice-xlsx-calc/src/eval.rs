@@ -712,7 +712,7 @@ pub fn evaluate(expr: &Expr, ctx: &EvalContext<'_>) -> CellValue {
             None => evaluate_defined_name(scope, name, ctx),
         },
         Expr::Unary { op, expr } => coerced(&evaluate(expr, ctx), ctx, |v| apply_unary(*op, v)),
-        Expr::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, ctx),
+        Expr::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, ctx, false),
         Expr::Percent(inner) => coerced(&evaluate(inner, ctx), ctx, apply_percent),
         Expr::Literal(value) => kept(ctx, normalize_provider_value(value.clone())),
         Expr::ArrayLiteral { .. } => crate::array::evaluate_array(expr, ctx).into_scalar(),
@@ -935,7 +935,9 @@ pub(crate) fn apply_percent(v: &CellValue) -> CellValue {
     }
 }
 
-fn eval_binary(op: BinaryOp, lhs: &Expr, rhs: &Expr, ctx: &EvalContext<'_>) -> CellValue {
+pub(crate) fn eval_binary(
+    op: BinaryOp, lhs: &Expr, rhs: &Expr, ctx: &EvalContext<'_>, compensate_cancellation: bool,
+) -> CellValue {
     let lv = evaluate(lhs, ctx);
     if let CellValue::Error { value } = lv {
         return err(value);
@@ -944,7 +946,7 @@ fn eval_binary(op: BinaryOp, lhs: &Expr, rhs: &Expr, ctx: &EvalContext<'_>) -> C
     if let CellValue::Error { value } = rv {
         return err(value);
     }
-    apply_binary(op, &lv, &rv, ctx)
+    apply_binary_inner(op, &lv, &rv, ctx, compensate_cancellation)
 }
 
 /// the operator itself, over values already evaluated; errors propagate
@@ -954,6 +956,12 @@ pub(crate) fn apply_binary(
     lv: &CellValue,
     rv: &CellValue,
     ctx: &EvalContext<'_>,
+) -> CellValue {
+    apply_binary_inner(op, lv, rv, ctx, false)
+}
+
+fn apply_binary_inner(
+    op: BinaryOp, lv: &CellValue, rv: &CellValue, ctx: &EvalContext<'_>, compensate_cancellation: bool,
 ) -> CellValue {
     if let CellValue::Error { value } = lv {
         return err(*value);
@@ -971,6 +979,16 @@ pub(crate) fn apply_binary(
                 Ok(n) => n,
                 Err(e) => return err(e),
             };
+            if compensate_cancellation && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                let result = if op == BinaryOp::Add { a + b } else { a - b };
+                let magnitude = a.abs().max(b.abs());
+                let ulp = magnitude.next_up() - magnitude;
+                // MATCH Excel's observed final add/subtract boundary. Interior
+                // operations and explicit outer parentheses keep their residual.
+                if magnitude.is_normal() && ulp.is_finite() && result.abs() < 8.0 * ulp {
+                    return num(0.0);
+                }
+            }
             arithmetic(op, a, b)
         }
         BinaryOp::Concat => {

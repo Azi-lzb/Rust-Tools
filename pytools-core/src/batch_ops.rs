@@ -797,16 +797,13 @@ fn make_plan(
     if operations.is_empty() {
         return Ok(None);
     }
+    let workbook = excel_editor::inspect_ooxml_workbook_profile(input)?;
+    let format = workbook.format;
     anyhow::ensure!(
-        input
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
-            && output
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
-        "batch edit plans currently accept .xlsx only"
+        (format == WorkbookFormat::Xlsx
+            || (request == "adjust-rural-loan" && format == WorkbookFormat::Xlsm))
+            && output.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(format.extension())),
+        "batch edit requires matching XLSX paths, or matching XLSM paths for rural loan value updates"
     );
     let preserve = BTreeSet::from([
         PreservationRequirement::CellValuesAndTypes,
@@ -826,8 +823,8 @@ fn make_plan(
         request_id: format!("pytools-{request}"),
         input: input.into(),
         output: output.into(),
-        format: WorkbookFormat::Xlsx,
-        workbook: inspect_xlsx_profile(input)?,
+        format,
+        workbook,
         operations,
         preserve,
         drop_allowed: Default::default(),

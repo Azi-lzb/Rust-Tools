@@ -19,6 +19,19 @@ pub fn inspect_xlsx_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
             .is_some_and(|value| value.eq_ignore_ascii_case("xlsx")),
         "the current package inspector accepts .xlsx only"
     );
+    inspect_ooxml_profile(path, WorkbookFormat::Xlsx)
+}
+
+/// Inventory an XLSX or XLSM workbook for an edit or a read-only range import.
+pub fn inspect_ooxml_workbook_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
+    let path = path.as_ref();
+    if path.extension().is_some_and(|value| value.eq_ignore_ascii_case("xlsm")) {
+        return inspect_ooxml_profile(path, WorkbookFormat::Xlsm);
+    }
+    inspect_xlsx_profile(path)
+}
+
+fn inspect_ooxml_profile(path: &Path, format: WorkbookFormat) -> Result<WorkbookProfile> {
     let mut archive =
         ZipArchive::new(File::open(path).with_context(|| format!("open {}", path.display()))?)?;
     let mut names = Vec::with_capacity(archive.len());
@@ -68,7 +81,10 @@ pub fn inspect_xlsx_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
             }
         } else if lower.starts_with("xl/media/") {
             features.insert(WorkbookFeature::Images);
-        } else if lower.starts_with("_xmlsignatures/") || lower.starts_with("xl/_xmlsignatures/") {
+        } else if lower.starts_with("_xmlsignatures/")
+            || lower.contains("/_xmlsignatures/")
+            || lower.contains("vbaprojectsignature")
+        {
             features.insert(WorkbookFeature::DigitalSignatures);
         }
 
@@ -143,7 +159,7 @@ pub fn inspect_xlsx_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
     }
 
     Ok(WorkbookProfile {
-        format: WorkbookFormat::Xlsx,
+        format,
         inventory_complete,
         features_present: features,
     })
@@ -188,7 +204,8 @@ fn known_part(name: &str) -> bool {
         || name.starts_with("xl/activex/")
         || name == "xl/vbaproject.bin"
         || name.starts_with("_xmlsignatures/")
-        || name.starts_with("xl/_xmlsignatures/")
+        || name.contains("/_xmlsignatures/")
+        || name.contains("vbaprojectsignature")
         || name.starts_with("customxml/")
 }
 

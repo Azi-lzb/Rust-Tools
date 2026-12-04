@@ -1158,6 +1158,118 @@ fn interactive_menu_allows_full_sheet_tasks_without_capability_files() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn linked_menu_imports_full_sheet_styles_into_a_new_workbook() -> anyhow::Result<()> {
+    check_menu_imports_full_sheet_with_style("2", "aspose_rust", false, false)
+}
+
+#[test]
+fn openpyxl_menu_imports_full_sheet_styles_into_a_new_workbook() -> anyhow::Result<()> {
+    check_menu_imports_full_sheet_with_style("3", "openpyxl_worker", false, false)
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_menu_imports_styles_from_a_read_only_xlsm() -> anyhow::Result<()> {
+    check_menu_imports_full_sheet_with_style("2", "aspose_rust", true, false)
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_menu_appends_full_sheet_with_styles_to_existing_output() -> anyhow::Result<()> {
+    check_menu_imports_full_sheet_with_style("2", "aspose_rust", false, true)
+}
+
+#[test]
+fn openpyxl_menu_appends_full_sheet_with_styles_to_existing_output() -> anyhow::Result<()> {
+    check_menu_imports_full_sheet_with_style("3", "openpyxl_worker", false, true)
+}
+
+fn check_menu_imports_full_sheet_with_style(
+    route: &str,
+    engine: &str,
+    macro_source: bool,
+    append: bool,
+) -> anyhow::Result<()> {
+    let root = temporary_directory("sheet-extract-linked-style");
+    let extension = if macro_source { "xlsm" } else { "xlsx" };
+    let source = root.join(format!("样式 source.{extension}"));
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    if macro_source {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vba_config/VbaV2.4.2.xlsm");
+        let mut archive = zip::ZipArchive::new(fs::File::open(fixture)?)?;
+        let project_path = root.join("vbaProject.bin");
+        std::io::copy(
+            &mut archive.by_name("xl/vbaProject.bin")?,
+            &mut fs::File::create(&project_path)?,
+        )?;
+        workbook.add_vba_project(project_path)?;
+    }
+    let sheet = workbook.add_worksheet().set_name("数据 表")?;
+    let format = rust_xlsxwriter::Format::new().set_num_format("0.0000");
+    sheet.write_number_with_format(0, 0, 12.345, &format)?;
+    sheet.write_formula(0, 1, rust_xlsxwriter::Formula::new("A1+2").set_result("14.345"))?;
+    sheet.merge_range(1, 0, 1, 1, "合并", &format)?;
+    sheet.set_column_width(0, 22)?;
+    workbook.save(&source)?;
+    let original = fs::read(&source)?;
+    let mut tasks = load_tasks(&cases());
+    tasks.truncate(1);
+    tasks[0].workbook_keywords = "source".to_owned();
+    tasks[0].sheet_keywords = "数据".to_owned();
+    tasks[0].area_spec.clear();
+    tasks[0].exclude_keywords.clear();
+    tasks[0].target_sheet.clear();
+    tasks[0].output_folder.clear();
+    tasks[0].output_name = "styled.xlsx".to_owned();
+    let config = create_menu_config(&root, &tasks);
+    let path = root.join("app/output/styled.xlsx");
+    if append {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let mut existing = rust_xlsxwriter::Workbook::new();
+        existing.add_worksheet().set_name("保留")?.write_formula(
+            0, 0, rust_xlsxwriter::Formula::new("40+2").set_result("42"),
+        )?;
+        existing.save(&path)?;
+    }
+    let output_mode = if append { "ys" } else { "s" };
+    let output = run_menu_with_view(
+        &config,
+        &format!("5\n6\n{output_mode}\n{route}\n{}\n", source.display()),
+        "developer",
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(path.is_file(), "{stdout}\n{stderr}");
+    let book = excel_reader::read_workbook(&path)?;
+    if append {
+        assert_eq!(book.sheets[0].name, "保留");
+        assert_eq!(book.sheets[0].values["A1"]["value"], 42.0);
+        assert_eq!(book.sheets[0].formulas["A1"], "40+2");
+    }
+    let imported = &book.sheets[usize::from(append)];
+    assert_eq!(imported.values["A1"]["value"], 12.345);
+    assert_eq!(imported.values["B1"]["value"], 14.345);
+    assert!(imported.formulas.is_empty());
+    assert_eq!(imported.merges, ["A2:B2"]);
+    assert!(stderr.contains(&format!("\"actual_engine\":\"{engine}\"")), "{stderr}");
+    let formats = read_xlsx_cell_number_formats(&path, &[CellNumberFormatRequest {
+        sheet_name: "数据 表".to_owned(),
+        cell_reference: "A1".to_owned(),
+    }])?;
+    assert_eq!(formats[0].format_code.as_deref(), Some("0.0000"));
+    if macro_source {
+        let output = zip::ZipArchive::new(fs::File::open(&path)?)?;
+        assert!(!output.file_names().any(|name| name.ends_with("/vbaProject.bin")));
+    }
+    assert_eq!(fs::read(&source)?, original);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn interactive_menu_appends_after_confirmation_without_capability_files() -> anyhow::Result<()> {
     let root = temporary_directory("sheet-extract-append-menu");
@@ -1183,7 +1295,7 @@ fn interactive_menu_appends_after_confirmation_without_capability_files() -> any
     };
     let config = create_menu_config(&root, &[task]);
 
-    let appended = run_menu(&config, &format!("5\n6\nyes\n{}\n", source.display()));
+    let appended = run_menu(&config, &format!("5\n6\nyes\n3\n{}\n", source.display()));
     assert!(
         appended.status.success(),
         "menu append failed: {}",

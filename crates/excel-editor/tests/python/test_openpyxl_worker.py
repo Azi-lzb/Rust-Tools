@@ -789,8 +789,85 @@ class OpenpyxlWorkerTests(unittest.TestCase):
         self.assertEqual(columns(output), source_columns)
         self.assertNotIn(b"style=", columns(output))
 
-    def test_header_footer_ooxml_is_preserved_with_only_planned_text_replaced(self):
+    @unittest.skipUnless(os.name == "nt", "requires Windows file sharing")
+    def test_column_dimension_restore_when_windows_denies_candidate_rename(self):
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = (
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        )
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        invalid_handle = ctypes.c_void_p(-1).value
+        share_read, share_write = 1, 2
+        generic_read, open_existing = 0x80000000, 3
+
+        worker = load_worker()
+        self._add_unstyled_column_range(self.source)
+        input_sha256 = digest(self.source)
+        original_replace = os.replace
+
+        for write_allowed in (True, False):
+            with self.subTest(write_allowed=write_allowed):
+                output = self.root / f"column-candidate-{write_allowed}.xlsx"
+                plan = self.base_plan(output, [operation(
+                    "set_cell_value", sheet="Data", cell="A3",
+                    value={"type": "text", "value": "追加"},
+                )])
+                handles = []
+                rename_errors = []
+
+                def replace_with_reader(source, target):
+                    if str(source).endswith(".worksheet-layout.tmp"):
+                        handle = kernel.CreateFileW(
+                            str(target), generic_read,
+                            share_read | (share_write if write_allowed else 0),
+                            None, open_existing, 0, None,
+                        )
+                        self.assertNotEqual(handle, invalid_handle, ctypes.get_last_error())
+                        handles.append(handle)
+                    try:
+                        original_replace(source, target)
+                    except OSError as error:
+                        rename_errors.append(error.winerror)
+                        raise
+
+                try:
+                    with patch.object(worker.os, "replace", side_effect=replace_with_reader):
+                        if write_allowed:
+                            response = worker._apply(worker_request(plan, output))
+                            self.assertEqual(response["status"], "applied")
+                        else:
+                            with self.assertRaises(worker.WorkerError) as failure:
+                                worker._apply(worker_request(plan, output))
+                            self.assertEqual(failure.exception.kind, "save_failed")
+                finally:
+                    for handle in handles:
+                        kernel.CloseHandle(handle)
+                self.assertEqual(len(rename_errors), 1)
+                self.assertIn(rename_errors[0], (5, 32))
+                self.assertEqual(digest(self.source), input_sha256)
+                if write_allowed:
+                    with zipfile.ZipFile(self.source) as source, zipfile.ZipFile(output) as saved:
+                        sheet = "xl/worksheets/sheet1.xml"
+                        self.assertEqual(
+                            worker._column_dimension_match(source.read(sheet)).group(0),
+                            worker._column_dimension_match(saved.read(sheet)).group(0),
+                        )
+                    workbook = openpyxl.load_workbook(output)
+                    try:
+                        self.assertEqual(workbook["Data"]["A3"].value, "追加")
+                        self.assertEqual(workbook["Data"]["C2"].value, '=A1&"!"')
+                    finally:
+                        workbook.close()
+
+    def test_column_and_header_footer_fragments_are_restored_in_one_rewrite(self):
         sheet_part = "xl/worksheets/sheet1.xml"
+        self._add_unstyled_column_range(self.source)
         original_fragment = (
             b'<headerFooter alignWithMargins="0" scaleWithDoc="0">'
             b'<oddHeader>&amp;L\n Unit=OldUnit\n</oddHeader>'
@@ -823,13 +900,30 @@ class OpenpyxlWorkerTests(unittest.TestCase):
                 )
             ],
         )
-        process, response = run_worker(plan, output)
+        worker = load_worker()
+        source_hash = digest(self.source)
+        with patch.object(
+            worker, "_replace_workbook_candidate", wraps=worker._replace_workbook_candidate
+        ) as replace_candidate:
+            response = worker._apply(worker_request(plan, output))
 
-        self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(response["status"], "applied", response)
+        layout_replacements = [
+            call.args[0].name
+            for call in replace_candidate.call_args_list
+            if call.args[0].name.endswith(
+                (".column-dimensions.tmp", ".header-footers.tmp", ".worksheet-layout.tmp")
+            )
+        ]
+        self.assertEqual(layout_replacements, [output.name + ".worksheet-layout.tmp"])
+        self.assertEqual(digest(self.source), source_hash)
         expected_fragment = original_fragment.replace(b"OldUnit", b"NewUnit", 1)
         with zipfile.ZipFile(output, "r") as saved:
             saved_xml = saved.read(sheet_part)
+            self.assertEqual(
+                worker._column_dimension_match(saved_xml).group(0),
+                worker._column_dimension_match(worksheet_xml).group(0),
+            )
             self.assertIn(expected_fragment, saved_xml)
             notes_xml = saved.read("xl/worksheets/sheet2.xml")
             self.assertNotIn(b"<headerFooter", notes_xml)

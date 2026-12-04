@@ -66,7 +66,7 @@ fn user_fx_header_batch_reports_committed_workbooks_without_success_names() -> R
         .join(";");
     let output = run_menu(
         &config,
-        &format!("5\n4\n{selected}\n0\n"),
+        &format!("5\n4\n1\n{selected}\n0\n"),
         &["--log-view".into(), "user".into()],
     )?;
     assert!(
@@ -143,7 +143,7 @@ fn fx_header_cli_command_defaults_to_plan_only() -> Result<()> {
 }
 
 #[test]
-fn fx_header_menu_uses_openpyxl_without_capability_and_skips_xlsm() -> Result<()> {
+fn fx_header_auto_modifies_xlsx_and_preserves_invalid_xlsm() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
     let fixture =
@@ -159,7 +159,7 @@ fn fx_header_menu_uses_openpyxl_without_capability_and_skips_xlsm() -> Result<()
     let output = run_menu(
         &config,
         &format!(
-            "5\n4\n{};{}\n0\n",
+            "5\n4\n1\n{};{}\n0\n",
             target.display(),
             unsupported.display()
         ),
@@ -172,17 +172,16 @@ fn fx_header_menu_uses_openpyxl_without_capability_and_skips_xlsm() -> Result<()
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("4  修改外汇工作表页眉单位"));
-    assert!(stdout.contains("不修改 XLSM"));
     assert!(stdout.contains("将直接修改"));
     assert_ne!(fs::read(&target)?, original);
     assert_eq!(fs::read(&unsupported)?, unsupported_original);
 
     let result = parse_result(&stdout, "PT-7-4")?;
     assert_eq!(result["mode"], "in_place");
-    assert_eq!(result["files"], 1);
+    assert_eq!(result["files"], 2);
     assert_eq!(result["planned_files"], 0);
     assert_eq!(result["committed_files"], 1);
-    assert_eq!(result["failed_files"], 0);
+    assert_eq!(result["failed_files"], 1);
     assert!(result["events"]
         .as_array()
         .is_some_and(|events| !events.is_empty()));
@@ -221,7 +220,7 @@ fn fx_header_menu_matches_python_baseline_without_external_capability() -> Resul
     let original = fs::read(&target)?;
     let output = run_menu(
         &config,
-        &format!("5\n4\n{}\n0\n", target.display()),
+        &format!("5\n4\n1\n{}\n0\n", target.display()),
         &["--log-view".to_owned(), "developer".to_owned()],
     )?;
     assert!(
@@ -247,8 +246,8 @@ fn fx_header_menu_matches_python_baseline_without_external_capability() -> Resul
         "expected a safe-commit event; stderr={stderr}\nstdout={stdout}"
     );
     assert!(
-        stderr.contains("\"actual_engine\":\"ooxml_patch\""),
-        "expected OOXML primary execution; stderr={stderr}\nstdout={stdout}"
+        stderr.contains("\"actual_engine\":\"aspose_rust\""),
+        "expected ASPOSE RUST primary execution; stderr={stderr}\nstdout={stdout}"
     );
 
     let result = parse_result(&stdout, "PT-7-4")?;
@@ -259,7 +258,7 @@ fn fx_header_menu_matches_python_baseline_without_external_capability() -> Resul
     assert_eq!(result["committed_files"], 1);
     assert_eq!(result["fx_sheets"], 2);
     assert_eq!(result["modified_sheets"], 1);
-    assert_eq!(result["items"][0]["execution"]["engine"], "ooxml_patch");
+    assert_eq!(result["items"][0]["execution"]["engine"], "aspose_rust");
     assert_ne!(fs::read(&target)?, original, "target was not committed");
     let target_commit = &result["items"][0]["target_commit"];
     assert_eq!(target_commit["operation"], "replaced");
@@ -331,7 +330,7 @@ fn fx_header_menu_matches_python_baseline_without_external_capability() -> Resul
     let history: Value = serde_json::from_slice(&fs::read(history_path)?)?;
     assert!(history["events"].as_array().is_some_and(|events| {
         events.iter().any(|event| {
-            event["phase"] == "engine_execution" && event["actual_engine"] == "ooxml_patch"
+            event["phase"] == "engine_execution" && event["actual_engine"] == "aspose_rust"
         }) && events.iter().any(|event| event["phase"] == "safe_commit")
     }));
     let history_text = serde_json::to_string(&history)?;
@@ -353,7 +352,7 @@ fn fx_header_menu_off_view_saves_no_history_or_events() -> Result<()> {
 
     let output = run_menu(
         &config,
-        &format!("5\n4\n{}\n0\n", target.display()),
+        &format!("5\n4\n1\n{}\n0\n", target.display()),
         &["--log-view".to_owned(), "off".to_owned()],
     )?;
     assert!(

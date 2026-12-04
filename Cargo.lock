@@ -79,6 +79,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "aspose-rea-biff"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calamine-report475",
+ "cfb 0.15.0",
+ "roxmltree",
+ "rust_xlsxwriter",
+ "zip 6.0.0",
+]
+
+[[package]]
+name = "aspose-rea-xlsx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calamine",
+ "roxmltree",
+ "rust_xlsxwriter",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zip 6.0.0",
+]
+
+[[package]]
 name = "async-lock"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -322,6 +348,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "calamine-report475"
+version = "0.37.0"
+dependencies = [
+ "atoi_simd",
+ "byteorder",
+ "chrono",
+ "codepage",
+ "encoding_rs",
+ "fast-float2",
+ "log",
+ "quick-xml 0.42.0",
+ "serde",
+ "zip 9.0.5",
+]
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -347,6 +389,17 @@ name = "cfb"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a347dcabdae9c31b0825fd6a8bed285ec9c2acb89c47827126d52fa4f59cece3"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
+name = "cfb"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f13298d9178622b7916ec5d01d470425c04273c8ed07e87b1c38b34c4f4612b"
 dependencies = [
  "fnv",
  "uuid",
@@ -732,6 +785,7 @@ dependencies = [
 name = "excel-aspose"
 version = "0.1.0"
 dependencies = [
+ "aspose-rea-xlsx",
  "roxmltree",
  "serde",
  "serde_json",
@@ -803,7 +857,7 @@ dependencies = [
  "anyhow",
  "betteroffice-xlsx",
  "calamine",
- "cfb",
+ "cfb 0.14.0",
  "flate2",
  "libc",
  "roxmltree",
@@ -1373,9 +1427,10 @@ dependencies = [
 
 [[package]]
 name = "pytools-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
+ "aspose-rea-biff",
  "betteroffice-xlsx",
  "betteroffice-xlsx-calc",
  "chrono",
@@ -1810,7 +1865,7 @@ dependencies = [
  "base64",
  "byteorder",
  "cbc",
- "cfb",
+ "cfb 0.14.0",
  "chrono",
  "encoding_rs",
  "fancy-regex",

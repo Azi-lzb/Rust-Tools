@@ -12,17 +12,27 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use aspose_rea_xlsx::independent_calc::recalculate_copy as recalculate_rust_xlsx_copy;
+
 #[derive(Debug)]
-pub struct EngineError(pub String);
+pub enum EngineError {
+    Other(String),
+    UnsupportedBeforeWrite(String),
+    CandidateValidationFailed(String),
+}
 impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Other(message)
+            | Self::UnsupportedBeforeWrite(message)
+            | Self::CandidateValidationFailed(message) => f.write_str(message),
+        }
     }
 }
 impl std::error::Error for EngineError {}
 type Result<T> = std::result::Result<T, EngineError>;
 fn err(e: impl std::fmt::Display) -> EngineError {
-    EngineError(e.to_string())
+    EngineError::Other(e.to_string())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -56,7 +66,11 @@ pub struct CellStyle {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkbookOperation {
     /// A serialized, validated ExcelEditPlan primitive. Business rules stay in Rust.
-    EditPlanOperation { operation: Value },
+    EditPlanOperation {
+        operation: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        write_mode: Option<WriteMode>,
+    },
     ReplaceHeaderText {
         sheet: String,
         search: String,
@@ -77,6 +91,12 @@ pub enum WorkbookOperation {
         cell: String,
         style: CellStyle,
     },
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    OverwriteExisting,
 }
 
 pub struct WorkbookRequest {
@@ -117,6 +137,63 @@ pub struct CandidateWorkbook {
     pub worker_attempts: u64,
     pub draining: bool,
     pub timings: EngineTimings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<OverwriteReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<FillReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction: Option<TransactionReceipt>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TransactionReceipt {
+    pub operation_count: Option<usize>,
+    pub renamed_sheets: Option<usize>,
+    pub deleted_rows: Option<u64>,
+    pub delete_ranges: Option<usize>,
+    pub inserted_rows: Option<u64>,
+    pub insert_ranges: Option<usize>,
+    pub written_cells: Option<usize>,
+    pub input_sha256: String,
+    pub candidate_sha256: String,
+    pub validation_ms: f64,
+    pub formula_cache: FormulaCacheReceipt,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FillReceipt {
+    pub fill_cells: usize,
+    pub input_sha256: String,
+    pub candidate_sha256: String,
+    pub validation_ms: f64,
+    pub formula_cache: FormulaCacheReceipt,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OverwriteReceipt {
+    pub overwrite_cells: usize,
+    pub append_cells: usize,
+    pub input_sha256: String,
+    pub candidate_sha256: String,
+    pub validation_ms: f64,
+    pub formula_cache: FormulaCacheReceipt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormulaCacheStatus {
+    Preserved,
+    Invalidated,
+    MarkedForRecalculation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FormulaCacheReceipt {
+    pub status: FormulaCacheStatus,
+    #[serde(default)]
+    pub affected_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -239,6 +316,8 @@ pub struct AsposeWorkerBackend {
     generation: u64,
     loads: u64,
     engine_name: &'static str,
+    unified_workbook_protocol: bool,
+    in_process: bool,
 }
 impl AsposeWorkerBackend {
     pub fn new(config: WorkerConfig) -> Self {
@@ -249,7 +328,32 @@ impl AsposeWorkerBackend {
             generation: 0,
             loads: 0,
             engine_name: "Aspose.Cells",
+            unified_workbook_protocol: false,
+            in_process: false,
         }
+    }
+
+    /// The XLSX append Worker uses the Cells v1 transport with its own identity.
+    pub fn new_rust_append(config: WorkerConfig) -> Self {
+        let mut host = Self::new(config);
+        host.engine_name = "ASPOSE RUST";
+        host
+    }
+    pub fn new_rust_workbook(config: WorkerConfig) -> Self {
+        let mut host = Self::new_rust_append(config);
+        host.unified_workbook_protocol = true;
+        host
+    }
+    pub fn new_rust_linked(diagnostics_dir: PathBuf) -> Self {
+        let mut host = Self::new_rust_workbook(WorkerConfig {
+            executable: PathBuf::new(),
+            arguments: Vec::new(),
+            diagnostics_dir,
+            startup_timeout: Duration::ZERO,
+            request_timeout: Duration::ZERO,
+        });
+        host.in_process = true;
+        host
     }
     fn start(&mut self) -> Result<f64> {
         if self.session.is_some() {
@@ -336,13 +440,19 @@ impl AsposeWorkerBackend {
             || ready["engine"] != self.engine_name
             || ready["pid"].as_u64() != Some(session.child.id() as u64)
         {
-            return Err(err("Invalid worker READY handshake"));
+            return Err(err(format!(
+                "Invalid worker READY handshake (expected engine {})",
+                self.engine_name
+            )));
         }
         self.session = Some(session);
         self.loads = 0;
         Ok(start.elapsed().as_secs_f64() * 1000.0)
     }
     pub fn health_check(&mut self) -> Result<u64> {
+        if self.in_process {
+            return Ok(u64::from(std::process::id()));
+        }
         self.start()?;
         self.sequence += 1;
         let id = format!("ping-{}", self.sequence);
@@ -352,9 +462,10 @@ impl AsposeWorkerBackend {
             .as_mut()
             .unwrap()
             .send(&q, self.config.request_timeout);
+        let pid = u64::from(self.session.as_ref().unwrap().child.id());
         match result {
-            Ok(v) if v["ok"] == true && v["request_id"] == id => {
-                v["pid"].as_u64().ok_or_else(|| err("Missing worker pid"))
+            Ok(v) if v["ok"] == true && v["request_id"] == id && v["pid"].as_u64() == Some(pid) => {
+                Ok(pid)
             }
             _ => {
                 self.session.take();
@@ -375,6 +486,9 @@ impl AsposeWorkerBackend {
         operations: &[WorkbookOperation],
     ) -> Result<CandidateWorkbook> {
         let start = Instant::now();
+        if self.in_process && method != "Modify" {
+            return Err(err("The linked XLSX engine supports only Modify"));
+        }
         let input = fs::canonicalize(&req.input).map_err(err)?;
         if req.run_id.is_empty() || !req.candidate.is_absolute() {
             return Err(err("run_id and absolute candidate required"));
@@ -385,12 +499,24 @@ impl AsposeWorkerBackend {
             Err(e) => return Err(err(e)),
         }
         let before = fingerprint(&input)?;
-        let operation_bytes = serde_json::to_vec(operations).map_err(err)?;
+        let operation_bytes = if self.in_process {
+            Vec::new()
+        } else {
+            serde_json::to_vec(operations).map_err(err)?
+        };
         if operation_bytes.len() > 64 * 1024 * 1024 {
-            return Err(err("Operations exceed the 64 MiB transaction limit"));
+            let message = "Operations exceed the 64 MiB transaction limit";
+            return Err(if self.engine_name == "ASPOSE RUST" {
+                EngineError::UnsupportedBeforeWrite(message.to_owned())
+            } else {
+                err(message)
+            });
         }
         let mut operation_sidecar = OperationSidecar(None);
-        if operation_bytes.len() > 512 * 1024 {
+        if !self.in_process
+            && (operation_bytes.len() > 512 * 1024
+                || (self.unified_workbook_protocol && method == "Modify"))
+        {
             fs::create_dir_all(&self.config.diagnostics_dir).map_err(err)?;
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -413,7 +539,7 @@ impl AsposeWorkerBackend {
         }
         let mut import_paths = std::collections::BTreeSet::new();
         for op in operations {
-            if let WorkbookOperation::EditPlanOperation { operation: p } = op {
+            if let WorkbookOperation::EditPlanOperation { operation: p, .. } = op {
                 if p["operation"] == "import_range" {
                     let path = p["source_workbook"]
                         .as_str()
@@ -433,21 +559,13 @@ impl AsposeWorkerBackend {
         if self.loads + loads > 99 {
             self.session.take();
         }
-        let startup_ms = self.start()?;
+        let startup_ms = if self.in_process { 0.0 } else { self.start()? };
         self.sequence += 1;
         let id = format!("task-{}", self.sequence);
-        let mut q = json!({"protocol_version":1,"request_id":id,"run_id":req.run_id,"method":method,
-                       "input":input,"candidate":req.candidate,"operations":operations});
-        if let Some(path) = &operation_sidecar.0 {
-            q["operations"] = json!([]);
-            q["operations_file"] = json!(path);
-            let hash = fingerprint(path)?
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect::<String>();
-            q["operations_sha256"] = json!(hash);
-        }
-        let expected_pid = self.session.as_ref().unwrap().child.id() as u64;
+        let expected_pid = self.session.as_ref().map_or_else(
+            || u64::from(std::process::id()),
+            |session| u64::from(session.child.id()),
+        );
         // Audit metadata is independent of business validation and never feeds
         // worksheet removal decisions. This scope is deliberately not advertised
         // as the complete set of logical business inputs.
@@ -456,6 +574,7 @@ impl AsposeWorkerBackend {
             &req.run_id,
             &id,
             method,
+            if self.engine_name == "ASPOSE RUST" { "aspose_rust" } else { "aspose_worker" },
             std::iter::once(input.as_path()).chain(import_paths.iter().map(PathBuf::as_path)),
         ) {
             Ok(path) => Some(path),
@@ -464,11 +583,36 @@ impl AsposeWorkerBackend {
                 None
             }
         };
-        let reply = self
-            .session
-            .as_mut()
-            .unwrap()
-            .send(&q, self.config.request_timeout);
+        let reply = if self.in_process {
+            let operations = serde_json::to_value(operations).map_err(err)?;
+            let reply = std::panic::catch_unwind(|| {
+                aspose_rea_xlsx::xlsx_append_worker::modify_in_process(
+                    &id,
+                    &req.run_id,
+                    &input,
+                    &req.candidate,
+                    operations,
+                )
+            })
+            .map_err(|_| err("ASPOSE RUST 内部异常，候选未提交"))?;
+            Ok(reply)
+        } else {
+            let mut request = json!({"protocol_version":1,"request_id":id,"run_id":req.run_id,
+                "method":method,"input":input,"candidate":req.candidate,"operations":operations});
+            if let Some(path) = &operation_sidecar.0 {
+                request["operations"] = json!([]);
+                request["operations_file"] = json!(path);
+                let hash = fingerprint(path)?
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<String>();
+                request["operations_sha256"] = json!(hash);
+            }
+            self.session
+                .as_mut()
+                .unwrap()
+                .send(&request, self.config.request_timeout)
+        };
         let result = match reply {
             Ok(v) if v["request_id"] == id => v,
             _ => {
@@ -491,7 +635,21 @@ impl AsposeWorkerBackend {
         }
         self.loads = result["attempts"].as_u64().unwrap_or(99);
         if result["ok"] != true {
-            return Err(err(format!("{}: {}", result["code"], result["message"])));
+            let message = format!("{}: {}", result["code"], result["message"]);
+            if self.engine_name == "ASPOSE RUST"
+                && result["ok"] == false
+                && result["code"] == "UNSUPPORTED"
+                && result["run_id"].as_str() == Some(req.run_id.as_str())
+                && result["pid"].as_u64() == Some(expected_pid)
+                && fs::symlink_metadata(&req.candidate)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(EngineError::UnsupportedBeforeWrite(message));
+            }
+            if result["code"] == "CANDIDATE_VALIDATION_FAILED" {
+                return Err(EngineError::CandidateValidationFailed(message));
+            }
+            return Err(err(message));
         }
         let attempts = result["attempts"]
             .as_u64()
@@ -519,7 +677,7 @@ impl AsposeWorkerBackend {
             serde_json::from_value(result["source_sheets"].clone()).map_err(err)?;
         if input
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm"))
             && inspect_candidate(&input)?.0 != source_sheets
         {
             return Err(err("Worker source worksheet metadata differs from input"));
@@ -529,7 +687,7 @@ impl AsposeWorkerBackend {
         let (actual_sheets, active) = inspect_candidate(&req.candidate)?;
         let mut expected_sheets = source_sheets.clone();
         for op in operations {
-            if let WorkbookOperation::EditPlanOperation { operation: p } = op {
+            if let WorkbookOperation::EditPlanOperation { operation: p, .. } = op {
                 let text = |key: &str| p[key].as_str().unwrap_or_default().to_owned();
                 match p["operation"].as_str() {
                     Some("rename_sheet") => {
@@ -577,6 +735,111 @@ impl AsposeWorkerBackend {
             return Err(err("Candidate workbook metadata verification failed"));
         }
         verify_business_roster(&actual_sheets, &expected_sheets)?;
+        let overwrite_count = operations
+            .iter()
+            .filter(|operation| {
+                matches!(
+                    operation,
+                    WorkbookOperation::EditPlanOperation {
+                        write_mode: Some(WriteMode::OverwriteExisting),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let overwrite = if overwrite_count != 0
+            && (!self.unified_workbook_protocol || operations.iter().all(|op| matches!(
+                op, WorkbookOperation::EditPlanOperation { operation, .. }
+                    if matches!(operation["operation"].as_str(), Some("set_cell_value" | "set_formula_text"))
+            )))
+        {
+            if self.engine_name != "ASPOSE RUST"
+                || evaluation_output
+                || result["run_id"].as_str() != Some(req.run_id.as_str())
+            {
+                return Err(err("Invalid ASPOSE RUST overwrite identity"));
+            }
+            let receipt: OverwriteReceipt = serde_json::from_value(result.clone()).map_err(err)?;
+            let sha256 = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            if receipt.overwrite_cells != overwrite_count
+                || receipt.append_cells != operations.len() - overwrite_count
+                || !receipt.input_sha256.eq_ignore_ascii_case(&sha256(&before))
+                || !receipt.candidate_sha256.eq_ignore_ascii_case(&sha256(&fingerprint(&req.candidate)?))
+                || !receipt.validation_ms.is_finite()
+                || receipt.validation_ms < 0.0
+            {
+                return Err(err("ASPOSE RUST overwrite receipt does not match the operation count or candidate"));
+            }
+            Some(receipt)
+        } else {
+            None
+        };
+        let fill_count = operations
+            .iter()
+            .filter(|operation| {
+                matches!(
+                    operation,
+                    WorkbookOperation::EditPlanOperation { operation, write_mode: None }
+                        if operation["operation"] == "set_cell_fill_color"
+                )
+            })
+            .count();
+        let fill = if self.engine_name == "ASPOSE RUST" && fill_count > 0 {
+            let receipt: FillReceipt = serde_json::from_value(result.clone()).map_err(err)?;
+            if evaluation_output
+                || result["run_id"].as_str() != Some(req.run_id.as_str())
+                || receipt.fill_cells != fill_count
+                || fill_count != operations.len()
+                || !receipt.input_sha256.eq_ignore_ascii_case(
+                    &before
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>(),
+                )
+                || !receipt
+                    .candidate_sha256
+                    .eq_ignore_ascii_case(&hex_fingerprint(&req.candidate)?)
+                || receipt.formula_cache.status != FormulaCacheStatus::Preserved
+                || receipt.formula_cache.affected_count != 0
+                || !receipt.validation_ms.is_finite()
+                || receipt.validation_ms < 0.0
+            {
+                return Err(err(
+                    "ASPOSE RUST fill receipt does not match the request or candidate",
+                ));
+            }
+            Some(receipt)
+        } else {
+            None
+        };
+        let transaction = if self.unified_workbook_protocol && result.get("input_sha256").is_some()
+        {
+            let receipt: TransactionReceipt =
+                serde_json::from_value(result.clone()).map_err(err)?;
+            let input_sha = before
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if evaluation_output
+                || result["run_id"].as_str() != Some(req.run_id.as_str())
+                || receipt
+                    .operation_count
+                    .is_some_and(|count| count != operations.len())
+                || !receipt.input_sha256.eq_ignore_ascii_case(&input_sha)
+                || !receipt
+                    .candidate_sha256
+                    .eq_ignore_ascii_case(&hex_fingerprint(&req.candidate)?)
+                || !receipt.validation_ms.is_finite()
+                || receipt.validation_ms < 0.0
+            {
+                return Err(err(
+                    "ASPOSE RUST transaction receipt does not match the request or candidate",
+                ));
+            }
+            Some(receipt)
+        } else {
+            None
+        };
         Ok(CandidateWorkbook {
             path: req.candidate.clone(),
             evaluation_output,
@@ -593,6 +856,9 @@ impl AsposeWorkerBackend {
                 .as_u64()
                 .ok_or_else(|| err("Missing attempt count"))?,
             draining: result["draining"] == true,
+            overwrite,
+            fill,
+            transaction,
             timings: EngineTimings {
                 startup_ms,
                 load_ms: result["load_ms"]
@@ -820,6 +1086,7 @@ fn write_input_trace<'a>(
     run_id: &str,
     request_id: &str,
     method: &str,
+    engine: &str,
     inputs: impl Iterator<Item = &'a Path>,
 ) -> Result<PathBuf> {
     let root = directory.join("input-traces");
@@ -838,7 +1105,7 @@ fn write_input_trace<'a>(
         .map_err(err)?;
     serde_json::to_writer_pretty(&mut file, &json!({
         "schema_version":1, "event_name":"aspose_worker_inputs_captured", "run_id":run_id,
-        "request_id":request_id,"method":method,"engine":"aspose_worker",
+        "request_id":request_id,"method":method,"engine":engine,
         "input_scope":"worker_request_primary_and_imports", "logical_business_inputs_complete":false,
         "unknown_business_inputs_reason":"upstream business inputs serialized into operations are not visible to this adapter",
         "inputs":inventory

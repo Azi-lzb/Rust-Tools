@@ -128,7 +128,7 @@ mv "$APP_ROOT/python/worker/libreoffice_calc_worker.py" "$APP_ROOT/python/libreo
 rmdir "$APP_ROOT/python/worker"
 
 bash "$WORKSPACE/packaging/aspose/stage-linux-workers.sh" \
-    "${ASPOSE_WORKERS_SOURCE:?set ASPOSE_WORKERS_SOURCE to the published linux-x64 Aspose.Cells and ASPOSE RUST worker root}" "$APP_ROOT"
+    "${ASPOSE_WORKERS_SOURCE:?set ASPOSE_WORKERS_SOURCE to the published linux-x64 Aspose.Cells worker root}" "$APP_ROOT"
 
 # 默认与 Windows 一样生成配置模板。只有显式传 0 才打包项目根配置。
 # 注册为 conffile 后，配置冲突由 dpkg 提供保留或替换选项。
@@ -290,31 +290,20 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-echo "== smoke test: automatic BIFF8 conversion and Rust fallback =="
+echo "== smoke test: in-process BIFF8 conversion and explicit alternate engines =="
 legacy="$WORKSPACE/$CRATE/tests/fixtures/timeline/wide_summary_legacy.xls"
 cp "$legacy" "$smoke_plan_dir/legacy.xls"
-env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
-    -u RUSTTOOLS_XLS_CONVERTER_EXE -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
-    XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
-    convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
-    --engine auto --output-dir "$smoke_plan_dir/independent-output" --log-view off \
-    "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/independent-result.json"
-env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
-    -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
-    RUSTTOOLS_XLS_CONVERTER_EXE="$smoke_plan_dir/unavailable-xls-converter" \
-    XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
-    convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
-    --engine auto --output-dir "$smoke_plan_dir/aspose-output" --log-view off \
-    "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/aspose-result.json"
-env -u PYTOOLS_CONVERT_ENGINES_DISABLED \
-    RUSTTOOLS_XLS_CONVERTER_EXE="$smoke_plan_dir/unavailable-xls-converter" \
-    RUSTTOOLS_ASPOSE_WORKER_EXE="$smoke_plan_dir/unavailable-aspose-worker" \
-    XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
-    convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
-    --engine auto --output-dir "$smoke_plan_dir/legacy-output" --log-view off \
-    "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/legacy-result.json"
+for engine in auto aspose xls-simple-full; do
+    env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
+        -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
+        XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
+        convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
+        --engine "$engine" --output-dir "$smoke_plan_dir/$engine-output" --log-view off \
+        "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/$engine-result.json"
+done
 cmp "$legacy" "$smoke_plan_dir/legacy.xls"
 test ! -e "$smoke_dir/opt/rusttools/workers/aspose-words"
+test ! -e "$smoke_dir/opt/rusttools/workers/xls-converter"
 "$RUNTIME_PY" -I - "$smoke_plan_dir" <<'PYEOF'
 import json
 from pathlib import Path
@@ -322,20 +311,21 @@ import sys
 import openpyxl
 
 root = Path(sys.argv[1])
-for label, engines in (
-    ("independent", ["xls-independent"]),
-    ("aspose", ["xls-independent", "aspose"]),
-    ("legacy", ["xls-independent", "aspose", "xls-simple-full"]),
-):
-    report = json.loads((root / (label + "-result.json")).read_text(encoding="utf-8"))
+for mode, expected in (("auto", "xls-linked"), ("aspose", "aspose"), ("xls-simple-full", "xls-simple-full")):
+    report = json.loads((root / (mode + "-result.json")).read_text(encoding="utf-8"))
     assert report["converted"] == 1 and report["failed"] == 0, report
     detail = json.loads(report["items"][0]["detail"])
-    assert [attempt["engine"] for attempt in detail["route_attempts"]] == engines, detail
-    with (root / (label + "-output") / "legacy.xlsx").open("rb") as stream:
+    assert detail["engine"] == expected, detail
+    if mode == "auto":
+        assert detail["transport"] == "in_process", detail
+        assert [(attempt["engine"], attempt["status"]) for attempt in detail["route_attempts"]] == [
+            ("xls-linked", "succeeded")
+        ], detail
+    with (root / (mode + "-output") / "legacy.xlsx").open("rb") as stream:
         workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
         assert workbook.sheetnames == ["Data"] and workbook["Data"]["B2"].value == 42
         workbook.close()
-print("automatic BIFF8 conversion and Rust fallback: PASS")
+print("in-process BIFF8 and explicit alternate engine smoke: PASS")
 PYEOF
 
 # Installation/upgrade testing is explicitly separate: isolated_install_smoke.sh.

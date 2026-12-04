@@ -62,7 +62,7 @@ class Boundaries(unittest.TestCase):
   from openpyxl.workbook.defined_name import DefinedName
   with tempfile.TemporaryDirectory() as folder:
    d=Path(folder);source=d/'source.xlsx';w=openpyxl.Workbook();a=w.active;a.title='Data';a.append(['ID','Amount','note','extra']);a.append(['001',10,'first','safe']);a.append(['001',20,'duplicate',None]);a.merge_cells('C3:D3');a.append(['002',30,'keep','tail']);w.create_sheet('References')['A1']='=Data!B4';w.defined_names.add(DefinedName('KeepRows',attr_text="'Data'!$A$1:$D$4"));w.save(source);before=digest(source);config=self.config(d,d/'unused.xlsx');cb=digest(config)
-   text=self.cli(config,'2\n2\n1\n0\n','delete-structural-refusal');self.assertIn('执行失败',text);self.assertNotIn('删除重复行数：1',text);self.assertEqual(digest(source),before);self.assertEqual(digest(config),cb);self.assertFalse(any('pytools-dedup-' in p.name for p in d.rglob('*')))
+   text=self.cli(config,'2\n2\n3\n0\n','delete-structural-refusal');self.assertIn('执行失败',text);self.assertNotIn('删除重复行数：1',text);self.assertEqual(digest(source),before);self.assertEqual(digest(config),cb);self.assertFalse(any('pytools-dedup-' in p.name for p in d.rglob('*')))
  @unittest.skipUnless(sys.platform=='win32','Windows share-lock semantics')
  def test_delete_locked_source_fails_without_counting_or_losing_rows(self):
   import win32file,win32con
@@ -70,7 +70,7 @@ class Boundaries(unittest.TestCase):
    d=Path(folder);source=d/'source.xlsx';w=openpyxl.Workbook();w.active.title='Data';w.active.append(['ID','Amount']);w.active.append(['001',10]);w.active.append(['001',20]);w.save(source);before=digest(source);config=self.config(d,d/'unused.xlsx')
    handle=win32file.CreateFile(str(source),win32con.GENERIC_READ,win32con.FILE_SHARE_READ,None,win32con.OPEN_EXISTING,0,None)
    try:
-    text=self.cli(config,'2\n2\n1\n0\n','delete-locked-source');self.assertIn('执行失败',text);self.assertNotIn('删除重复行数：1',text);self.assertEqual(digest(source),before)
+    text=self.cli(config,'2\n2\n3\n0\n','delete-locked-source');self.assertIn('执行失败',text);self.assertNotIn('删除重复行数：1',text);self.assertEqual(digest(source),before)
    finally:handle.Close()
    self.assertFalse(any('pytools-dedup-' in p.name for p in d.rglob('*')))
  def test_prefix_real_menu_middle_text_sorted_undo_and_collision(self):

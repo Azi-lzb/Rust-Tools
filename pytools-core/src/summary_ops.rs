@@ -1,7 +1,8 @@
 //! Worksheet used-range and comment-template summary workflows.
 
 use crate::conversion_engine::{
-    ConversionRuntime, NamedValidationRegionRequest, named_validation_calculation_engine,
+    AsposeRustRecalcRefusal, ConversionRuntime, NamedValidationRegionRequest,
+    named_validation_calculation_engine, recalculate_named_validation_with_rust,
 };
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -138,10 +139,8 @@ struct PendingValidationCalculation {
     validation_started: Instant,
 }
 
-/// 组级批量编排：一次并行跑完所有副本的 betteroffice，再只对拒绝项启动平台引擎。
-///
-/// 这样多模板场景下 LibreOffice/COM 只被拒绝项触发，不再逐文件启动。
-/// 计算引擎与回退语义与单文件路径逐条一致（`application` 字段格式不变）。
+/// 自动档先尝试 ASPOSE RUST，再把计算能力不适用的副本交给 BetterOffice 批量重算。
+/// BetterOffice 的拒绝仍按全局配置决定是否调用平台引擎。
 fn run_pending_validation_calculations(
     runtime: &mut ConversionRuntime,
     template_path: &Path,
@@ -153,21 +152,53 @@ fn run_pending_validation_calculations(
     platform_default_engine: &str,
 ) -> Result<()> {
     let bo_config = runtime.validation_bo_config();
-    // 只有 betteroffice 启用时才走批量；否则全部副本都交给平台引擎（保持旧行为）。
+    let mut aspose_results = BTreeMap::new();
+    if runtime.validation_prefers_aspose_rust(bo_config.enabled) {
+        for (index, item) in pending.iter().enumerate() {
+            let started = Instant::now();
+            match recalculate_named_validation_with_rust(
+                &item.source_copy,
+                &item.regions,
+                &item.prepared,
+            ) {
+                Err(error) if error.is::<AsposeRustRecalcRefusal>() => {
+                    progress.current_input_index = Some(item.input_index + 1);
+                    progress.current_sheet = None;
+                    emitter.emit(
+                        "validation_calculation",
+                        "warning",
+                        format!("ASPOSE RUST 无法重算该工作簿，转用 BetterOffice：{error}"),
+                        progress,
+                        Some(&item.source),
+                        Some(started.elapsed()),
+                        &["pytools-core", "ASPOSE RUST"],
+                        Some("ASPOSE RUST"),
+                        Some("aspose_rust_calculation_refused"),
+                    );
+                }
+                result => {
+                    aspose_results.insert(index, result);
+                }
+            }
+        }
+    }
     let mut successes: BTreeMap<usize, crate::bo_calc::BoCalcOutcome> = BTreeMap::new();
     let mut refusals: BTreeMap<usize, String> = BTreeMap::new();
-    let batch_elapsed;
-    if bo_config.enabled {
-        let copies: Vec<_> = pending
+    if bo_config.enabled && aspose_results.len() < pending.len() {
+        let remaining: Vec<_> = (0..pending.len())
+            .filter(|index| !aspose_results.contains_key(index))
+            .collect();
+        let copies: Vec<_> = remaining
             .iter()
-            .map(|item| (item.source_copy.clone(), item.regions.clone()))
+            .map(|&index| (pending[index].source_copy.clone(), pending[index].regions.clone()))
             .collect();
         let started = Instant::now();
         progress.current_input_index = None;
         progress.current_sheet = None;
         let results = crate::bo_calc_batch::recalculate_parallel(&copies, &bo_config);
-        batch_elapsed = started.elapsed();
-        for (index, outcome, _elapsed) in results {
+        let batch_elapsed = started.elapsed();
+        for (batch_index, outcome, _elapsed) in results {
+            let index = remaining[batch_index];
             match outcome {
                 crate::bo_calc_batch::BatchOutcome::Succeeded(outcome) => {
                     successes.insert(index, outcome);
@@ -193,8 +224,6 @@ fn run_pending_validation_calculations(
             Some("betteroffice (pure Rust)"),
             None,
         );
-    } else {
-        batch_elapsed = Duration::ZERO;
     }
 
     for (index, item) in pending.drain(..).enumerate() {
@@ -216,8 +245,10 @@ fn run_pending_validation_calculations(
             Some(platform_default_engine),
             None,
         );
-        let calculation = match successes.get(&index) {
-            Some(outcome) => match ConversionRuntime::calculation_from_batch_success(
+        let calculation = if let Some(result) = aspose_results.remove(&index) {
+            result
+        } else if let Some(outcome) = successes.get(&index) {
+            match ConversionRuntime::calculation_from_batch_success(
                 &item.source_copy,
                 &item.regions,
                 &item.prepared,
@@ -231,24 +262,18 @@ fn run_pending_validation_calculations(
                 ),
                 result => result
                     .with_context(|| format!("读取「{file_name}」的 betteroffice 批量重算结果")),
-            },
-            None => {
-                let forced = refusals
-                    .get(&index)
-                    .map(|reason| format!("betteroffice 回退（{reason}）"));
-                if forced.is_some() && !bo_config.fallback_available() {
-                    Err(anyhow::anyhow!(
-                        "betteroffice 校验区域重算不可采用且禁止回退：{}",
-                        refusals.get(&index).cloned().unwrap_or_default()
-                    ))
-                } else {
-                    runtime.compute_prepared_copy(
-                        &item.source_copy,
-                        &item.regions,
-                        &item.prepared,
-                        forced,
-                    )
-                }
+            }
+        } else {
+            match refusals.get(&index) {
+                Some(reason) if !bo_config.fallback_available() => Err(anyhow::anyhow!(
+                    "betteroffice 校验区域重算不可采用且禁止回退：{reason}"
+                )),
+                refusal => runtime.compute_prepared_copy(
+                    &item.source_copy,
+                    &item.regions,
+                    &item.prepared,
+                    refusal.map(|reason| format!("betteroffice 回退（{reason}）")),
+                ),
             }
         };
         let calculation = match calculation {
@@ -336,6 +361,8 @@ fn run_pending_validation_calculations(
                     "betteroffice (pure Rust)",
                     &["pytools-core", "betteroffice (pure Rust)"],
                 )
+            } else if calculation_application == "ASPOSE RUST" {
+                ("ASPOSE RUST", &["pytools-core", "ASPOSE RUST"])
             } else if calculation_application.starts_with("Aspose") {
                 ("Aspose.Cells .NET", &["pytools-core", "Aspose.Cells .NET"])
             } else if calculation_application.starts_with("LibreOffice") {
@@ -2389,7 +2416,9 @@ fn extract_named_validation_regions_inner(
     let mut pending_calculations = Vec::<PendingValidationCalculation>::new();
     // 引擎名在重算返回后才最终确定；此处只保留平台默认作为占位与日志前缀。
     let platform_default_engine =
-        if execution.mode == crate::aspose_integration::ValidationCalcMode::Auto {
+        if runtime.validation_prefers_aspose_rust(runtime.validation_bo_config().enabled) {
+            "ASPOSE RUST → BetterOffice"
+        } else if execution.mode == crate::aspose_integration::ValidationCalcMode::Auto {
             named_validation_calculation_engine()
         } else {
             execution.mode.label()
@@ -2748,13 +2777,18 @@ fn extract_named_validation_regions_inner(
             } else {
                 retained_dir.join(copy_name)
             };
+            let copy_extension = source_copy
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("xlsx")
+                .to_owned();
             let mut copy_index = 1;
             while source_copy.exists() {
                 let stem = source_copy
                     .file_stem()
                     .map(|stem| stem.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "copy".to_owned());
-                source_copy = retained_dir.join(format!("{stem}_{copy_index}.xlsx"));
+                source_copy = retained_dir.join(format!("{stem}_{copy_index}.{copy_extension}"));
                 copy_index += 1;
             }
             if needs_conversion {

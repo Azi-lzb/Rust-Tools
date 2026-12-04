@@ -250,12 +250,20 @@ pub(crate) fn recalculate_with_validation_scope(
         now_serial: Some(current_excel_serial()),
     };
     let mut changed_cells_total = 0usize;
-    let mut result = workbook.recalculate_all(options);
-    changed_cells_total += result.changed.len();
-    for _ in 1..config.rounds {
-        result = workbook.recalculate_all(options);
+    let mut recalculate = || {
+        let mut result = workbook.recalculate_all(options);
         changed_cells_total += result.changed.len();
-    }
+        for _ in 1..config.rounds {
+            result = workbook.recalculate_all(options);
+            changed_cells_total += result.changed.len();
+        }
+        result
+    };
+    let result = if validation_bounds.is_some() {
+        xlsx_calc::engine::with_excel_final_cancellation(recalculate)
+    } else {
+        recalculate()
+    };
     let limited_cells = result.limited_cells.len();
     let budget_exhausted = result.budget_exhausted;
     let calc_elapsed = calc_started.elapsed();

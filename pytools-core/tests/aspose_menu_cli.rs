@@ -168,7 +168,7 @@ fn calc_choice_is_before_template_and_cancel_keeps_configuration() -> Result<()>
     Ok(())
 }
 #[test]
-fn calculation_menu_uses_configured_automatic_engine() -> Result<()> {
+fn calculation_menu_uses_aspose_rust_before_configured_betteroffice() -> Result<()> {
     let r = root("missing-menu")?;
     let c = config(&r, "betteroffice")?;
     let (template, sources) = fixtures(&r, 1)?;
@@ -179,7 +179,7 @@ fn calculation_menu_uses_configured_automatic_engine() -> Result<()> {
     )?;
     assert_ok(&out);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("1 自动路由（BetterOffice"), "{text}");
+    assert!(text.contains("1 自动路由（ASPOSE RUST → BetterOffice"), "{text}");
     assert!(!text.contains("  4  Aspose"), "{text}");
     assert!(history(&r).is_ok(), "{text}");
     Ok(())

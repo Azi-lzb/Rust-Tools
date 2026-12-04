@@ -552,9 +552,7 @@ pub fn output_path_for_task(task: &ExtractTask, output_dir: &Path, default_name:
     }
 }
 
-/// Run extraction against XLSX outputs. Full-sheet tasks use the bundled
-/// openpyxl worker; area-only tasks use the Rust reader/writer path. Existing
-/// outputs are appended only when the caller explicitly requests it.
+/// Run value extraction. Existing outputs are appended only when requested.
 pub fn run_extract_sheets_area_candidate(
     source_workbooks: &[PathBuf],
     tasks: &[ExtractTask],
@@ -571,9 +569,7 @@ pub fn run_extract_sheets_area_candidate(
     )
 }
 
-/// Run worksheet extraction. Area-only tasks use the shared Calamine/Rust
-/// writer path; full-sheet imports and appends use the bundled openpyxl worker
-/// with candidate validation before publication.
+/// Run worksheet value extraction with candidate validation before publication.
 pub fn run_extract_sheets_candidate(
     source_workbooks: &[PathBuf],
     tasks: &[ExtractTask],
@@ -597,6 +593,29 @@ pub fn run_extract_sheets_candidate_with_progress<F>(
     output_dir: &Path,
     append_existing: bool,
     default_output_name: Option<&str>,
+    on_event: F,
+) -> Result<ExtractSheetsAreaResult>
+where
+    F: FnMut(SummaryRunEvent),
+{
+    run_extract_sheets_candidate_with_options(
+        source_workbooks,
+        tasks,
+        output_dir,
+        append_existing,
+        default_output_name,
+        false,
+        on_event,
+    )
+}
+
+pub fn run_extract_sheets_candidate_with_options<F>(
+    source_workbooks: &[PathBuf],
+    tasks: &[ExtractTask],
+    output_dir: &Path,
+    append_existing: bool,
+    default_output_name: Option<&str>,
+    keep_full_sheet_style: bool,
     mut on_event: F,
 ) -> Result<ExtractSheetsAreaResult>
 where
@@ -845,13 +864,21 @@ where
             );
         }
         let extracted_sheets_before = result.extracted_sheets;
-        let has_matching_full_sheet_task = false;
-        if has_matching_full_sheet_task
-            && source_path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
-        {
+        let has_matching_full_sheet_task = keep_full_sheet_style && tasks.iter().any(|task| {
+            is_full_sheet_task(task)
+                && workbook_matches(&source_file_name, task)
+                && !name_matches_exclude(&source_file_name, &task.exclude_keywords)
+                && !find_matched_sheets_for_task(&sheet_names, &task.sheet_keywords, &task.exclude_keywords).is_empty()
+        });
+        let source_has_ooxml_sheets = source_path
+            .extension()
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("xlsx") || extension.eq_ignore_ascii_case("xlsm")
+            });
+        if has_matching_full_sheet_task && !source_has_ooxml_sheets {
+            bail!("保留整表样式需要 XLSX 或 XLSM，请先转换 {}", source_path.display());
+        }
+        if has_matching_full_sheet_task {
             let extents = read_xlsx_worksheet_extents(source_path).with_context(|| {
                 format!("read stored-cell extents from {}", source_path.display())
             })?;
@@ -898,9 +925,7 @@ where
                 emitter.progress.current_config_row = Some(task.row_no);
                 emitter.progress.sheets_discovered += 1;
                 emitter.progress.sheets_attempted += 1;
-                // 统一值提取：area_spec 空 → 整表值；非空 → 指定区域。
-                // 不走 Openpyxl 样式导入路径（不保留格式）。
-                let full_sheet = false;
+                let full_sheet = keep_full_sheet_style && is_full_sheet_task(task);
                 let values = if full_sheet {
                     None
                 } else {
@@ -932,17 +957,6 @@ where
                     }
                     Some(values)
                 };
-                if full_sheet {
-                    ensure!(
-                        source_path
-                            .extension()
-                            .and_then(|extension| extension.to_str())
-                            .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx")),
-                        "full-sheet extraction requires XLSX input for style import; convert {} to .xlsx first",
-                        source_path.display()
-                    );
-                }
-
                 let output_path = output_path_for_task(task, output_dir, default_name);
                 if normalized_path_key(&output_path)? == normalized_path_key(source_path)? {
                     bail!(
@@ -1233,7 +1247,7 @@ where
                     emitter.emit(
                         "openpyxl_import",
                         "succeeded",
-                        "openpyxl 已完成整表导入",
+                        "已完成整表导入",
                         Some(&pending.path),
                         Some(modifier_started.elapsed()),
                         &["pytools-core", "excel-editor"],
@@ -1273,7 +1287,7 @@ where
                 emitter.emit(
                     "openpyxl_import",
                     "succeeded",
-                    "openpyxl 已把提取工作表追加到既有输出簿候选",
+                    "已把提取工作表追加到既有输出簿候选",
                     Some(&pending.path),
                     Some(modifier_started.elapsed()),
                     &["pytools-core", "excel-editor"],
@@ -1391,7 +1405,7 @@ where
                                 profile.clone()
                             } else {
                                 let profile =
-                                    inspect_xlsx_profile(source_workbook).with_context(|| {
+                                    excel_editor::inspect_import_source_profile(source_workbook).with_context(|| {
                                         format!(
                                             "inventory full-sheet extraction source {}",
                                             source_workbook.display()
@@ -1439,24 +1453,23 @@ where
                     Ok(execution) => execution,
                     Err(error) => {
                         emitter.emit(
-                            "openpyxl_import",
+                            "full_sheet_import",
                             "failed",
                             format!("整表导入修改失败：{error:#}"),
                             Some(&pending.path),
                             Some(modifier_started.elapsed()),
                             &["pytools-core", "excel-editor"],
                             None,
-                            Some("openpyxl_import_error"),
+                            Some("full_sheet_import_error"),
                         );
-                        return Err(error)
-                            .with_context(|| "apply full-sheet extraction through openpyxl");
+                        return Err(error).context("导入带样式的整张工作表");
                     }
                 };
                 let modifier_engine = execution.engine.to_string();
                 emitter.emit(
-                    "openpyxl_import",
+                    "full_sheet_import",
                     "succeeded",
-                    "openpyxl 已完成整表导入",
+                    "已完成整表导入",
                     Some(&pending.path),
                     Some(modifier_started.elapsed()),
                     &["pytools-core", "excel-editor"],
@@ -2246,11 +2259,13 @@ fn apply_append_imports(
         drop_allowed: Default::default(),
     };
     plan.validate()?;
-    let execution = crate::inplace_edit::execute_append_candidate(
-        &plan,
-        crate::inplace_edit::InPlaceEngine::Openpyxl,
-    )
-    .context("append extracted worksheets through openpyxl")?;
+    let engine = crate::inplace_edit::InPlaceEngine::Openpyxl;
+    let execution = if sheets.iter().any(|sheet| sheet.full_sheet) {
+        crate::inplace_edit::execute_candidate(&plan, engine)
+    } else {
+        crate::inplace_edit::execute_append_candidate(&plan, engine)
+    }
+    .context("追加已提取的工作表")?;
     Ok((execution.engine, operations))
 }
 

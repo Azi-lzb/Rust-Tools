@@ -152,11 +152,49 @@ pub fn diagnostic_path_for_log_view(path: &Path, developer_view: bool) -> String
     }
 }
 
-/// Resolve a stable per-user log directory for CLI operations that have no
-/// explicit or workbook-configured log path. Never anchor this default to the
-/// process working directory, which may be a protected install directory or
-/// the user's project root.
+/// Use the configuration or executable root for CLI operations without a
+/// configured log path, including diagnostics emitted by engine workers.
 pub fn default_log_dir() -> PathBuf {
+    if let Some(config) = crate::config::default_config_workbook_path() {
+        return crate::config::default_log_dir_for_config(&config);
+    }
+    if let Ok(executable) = env::current_exe() {
+        if let Some(root) = executable.parent() {
+            return default_log_dir_under(root);
+        }
+    }
+    user_state_log_dir()
+}
+
+pub(crate) fn default_log_dir_under(root: &Path) -> PathBuf {
+    let path = root.join("logs");
+    let probe_directory = match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => path.as_path(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if matches!(fs::metadata(root), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                // A fresh application directory is created only if setup runs.
+                return path;
+            }
+            root
+        }
+        _ => return user_state_log_dir(),
+    };
+    // Leave directory creation to the first log write. Probe the existing
+    // directory because an installation directory can be read-only.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe = probe_directory.join(format!(".rusttools-log-probe-{}-{stamp}", std::process::id()));
+    if let Ok(file) = File::create_new(&probe) {
+        drop(file);
+        let _ = fs::remove_file(probe);
+        return path;
+    }
+    user_state_log_dir()
+}
+
+pub(crate) fn user_state_log_dir() -> PathBuf {
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -619,6 +657,7 @@ pub fn terminal_technology_line<'a>(engines: impl IntoIterator<Item = &'a str>) 
         .map(|engine| match engine {
             "calamine" | "Calamine via excel-reader" => "Calamine",
             "openpyxl" | "openpyxl_worker" => "Openpyxl",
+            "aspose_rust" => "ASPOSE RUST",
             "excel_com" | "pywin32_com" => "Excel/WPS COM",
             "Rust append planning" => "Rust 去重规划",
             "RustFilesystem" | "std::fs" | "Rust std::fs" => "Rust 文件系统",
@@ -2148,8 +2187,8 @@ mod tests {
     }
 
     #[test]
-    fn default_log_directory_is_absolute_and_uses_application_state_suffix() {
-        let log_dir = default_log_dir();
+    fn user_state_log_fallback_is_absolute() {
+        let log_dir = user_state_log_dir();
         assert!(
             log_dir.is_absolute(),
             "default log directory must be absolute: {log_dir:?}"

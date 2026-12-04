@@ -168,8 +168,9 @@ def main():
             book = openpyxl.load_workbook(target); book.create_sheet("Keep")["A1"] = "keep"
             book.save(target); book.close()
             inject(target, kind)
-            keys = "2\n3\n0\n"
-            command = ["menu", "--config", config, "--log-view", "developer", "--modify-engine", mode]
+            selection = "1" if mode == "auto" else "3"
+            keys = f"2\n3\n{selection}\n0\n"
+            command = ["menu", "--config", config, "--log-view", "developer"]
             committed = invoke(label, directory, command, source, target, config, keys)
             if committed:
                 before = {p: digest(p) for p in (source, target, config)}

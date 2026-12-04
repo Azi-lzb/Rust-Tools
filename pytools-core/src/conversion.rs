@@ -17,11 +17,19 @@ use std::{
 
 pub const XLS_SIMPLE_FULL_ENGINE: &str = "xls-simple-full";
 pub const XLS_SIMPLE_FULL_LABEL: &str = "Rust 转换（全）";
-pub const XLS_INDEPENDENT_ENGINE: &str = "xls-independent";
-pub const XLS_INDEPENDENT_LABEL: &str = "ASPOSE RUST";
+pub const XLS_LINKED_ENGINE: &str = "xls-linked";
+pub const XLS_LINKED_LABEL: &str = "ASPOSE RUST（crate 直连）";
+
+fn canonical_xls_engine(engine: &str) -> &str {
+    // Existing scripts may still pass the old engine name.
+    match engine {
+        "xls-independent" => XLS_LINKED_ENGINE,
+        _ => engine,
+    }
+}
 
 pub fn uses_xls_output_probe(engine: &str) -> bool {
-    matches!(engine, "auto" | "aspose" | XLS_SIMPLE_FULL_ENGINE | XLS_INDEPENDENT_ENGINE)
+    matches!(canonical_xls_engine(engine), "auto" | "aspose" | XLS_SIMPLE_FULL_ENGINE | XLS_LINKED_ENGINE)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,7 +185,7 @@ pub fn convert_one(input: &Path, output: &Path, target: &str, engine: &str) -> R
     let mut runtime = crate::conversion_engine::ConversionRuntime::default();
     let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
     if engine == "auto" && is_xls_input(input) && matches!(target.as_str(), "xlsx" | "xlsm") {
-        return convert_xls_automatically(input, output, &target, &mut runtime);
+        return convert_xls_automatically(input, output, &target, &mut runtime, None);
     }
     convert_one_with_runtime(input, output, &target, engine, &mut runtime)
 }
@@ -193,6 +201,7 @@ fn convert_xls_automatically(
     output: &Path,
     target: &str,
     runtime: &mut crate::conversion_engine::ConversionRuntime,
+    shared_fallback: Option<&std::sync::Mutex<crate::conversion_engine::ConversionRuntime>>,
 ) -> Result<String> {
     let source_hash = crate::file_commit::sha256_file(input)?;
     let required = excel_xls_simple::extended_output_extension(input)?;
@@ -225,28 +234,47 @@ fn convert_xls_automatically(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let scratch = unique_conversion_input_temp_dir(parent)?;
-    let _cleanup = TempDirGuard(scratch.clone());
     let _review = crate::review_output::ReviewDestinationScope::enter_if_unset(output);
-    let engines: &[&str] = match (target, cfg!(windows), cfg!(target_os = "linux")) {
-        ("xlsm", true, _) | ("xlsm", _, true) =>
-            &[XLS_INDEPENDENT_ENGINE, "aspose", XLS_SIMPLE_FULL_ENGINE],
-        ("xlsm", false, false) => &[XLS_SIMPLE_FULL_ENGINE],
-        (_, true, _) => &[
-            XLS_INDEPENDENT_ENGINE,
-            "aspose",
-            "com",
-            XLS_SIMPLE_FULL_ENGINE,
-        ],
-        (_, false, true) => &[XLS_INDEPENDENT_ENGINE, "aspose", XLS_SIMPLE_FULL_ENGINE],
-        (_, false, false) => &["aspose", XLS_SIMPLE_FULL_ENGINE],
-    };
     let mut attempts = Vec::new();
     let mut errors = Vec::new();
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let start = Instant::now();
+        match crate::independent_xls::prepare(input, output, target, Some(&source_hash)) {
+            Ok(prepared) => {
+                // Publication errors belong to the destination. Only an engine
+                // or candidate failure before publication should try a fallback.
+                let mut report = prepared.publish(input, output)?;
+                report["route_attempts"] = serde_json::json!([{
+                    "engine": XLS_LINKED_ENGINE, "status": "succeeded", "elapsed_ms": start.elapsed().as_millis()
+                }]);
+                report["output"] = serde_json::json!(output);
+                return Ok(report.to_string());
+            }
+            Err(error) => {
+                crate::file_commit::verify_planning_snapshot(input, Some(&source_hash))?;
+                record_xls_fallback(&mut attempts, &mut errors, XLS_LINKED_ENGINE, error, start);
+            }
+        }
+    }
+    let scratch = unique_conversion_input_temp_dir(parent)?;
+    let _cleanup = TempDirGuard(scratch.clone());
+    let engines: &[&str] = match (target, cfg!(windows), cfg!(target_os = "linux")) {
+        ("xlsm", true, _) | ("xlsm", _, true) => &["aspose", XLS_SIMPLE_FULL_ENGINE],
+        ("xlsm", false, false) => &[XLS_SIMPLE_FULL_ENGINE],
+        (_, true, _) => &["aspose", "com", XLS_SIMPLE_FULL_ENGINE],
+        _ => &["aspose", XLS_SIMPLE_FULL_ENGINE],
+    };
     for engine in engines {
         let candidate = scratch.join(format!("{engine}.{target}"));
         let start = Instant::now();
-        let result = convert_one_with_runtime(input, &candidate, target, engine, runtime)
+        let result = match shared_fallback {
+            Some(shared) => {
+                let mut shared = shared.lock().map_err(|_| anyhow!("XLS 回退会话不可用"))?;
+                convert_one_with_runtime(input, &candidate, target, engine, &mut shared)
+            }
+            None => convert_one_with_runtime(input, &candidate, target, engine, runtime),
+        }
             .and_then(|detail| {
                 if target == "xlsm" && *engine == XLS_SIMPLE_FULL_ENGINE {
                     // The explicit recovery route can produce a static XLSM
@@ -274,11 +302,7 @@ fn convert_xls_automatically(
                 return Ok(report.to_string());
             }
             Err(error) => {
-                let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
-                attempts.push(serde_json::json!({
-                    "engine": engine, "status": "failed", "elapsed_ms": elapsed_ms, "reason": reason
-                }));
-                errors.push(format!("{engine}: {reason}"));
+                record_xls_fallback(&mut attempts, &mut errors, engine, error, start);
             }
         }
     }
@@ -286,6 +310,20 @@ fn convert_xls_automatically(
         bail!("无法安全保留 VBA，已停止 XLSM 自动转换（{}）", errors.join("；"));
     }
     bail!("XLS 自动转换失败（{}）", errors.join("；"))
+}
+
+fn record_xls_fallback(
+    attempts: &mut Vec<serde_json::Value>,
+    errors: &mut Vec<String>,
+    engine: &str,
+    error: anyhow::Error,
+    started: Instant,
+) {
+    let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
+    attempts.push(serde_json::json!({
+        "engine": engine, "status": "failed", "elapsed_ms": started.elapsed().as_millis(), "reason": reason
+    }));
+    errors.push(format!("{engine}: {reason}"));
 }
 
 /// Convert one file on an existing runtime.
@@ -301,6 +339,7 @@ pub(crate) fn convert_one_with_runtime(
     engine: &str,
     runtime: &mut crate::conversion_engine::ConversionRuntime,
 ) -> Result<String> {
+    let engine = canonical_xls_engine(engine);
     anyhow::ensure!(
         input.is_file(),
         "input file does not exist: {}",
@@ -311,7 +350,7 @@ pub(crate) fn convert_one_with_runtime(
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if matches!(engine, XLS_SIMPLE_FULL_ENGINE | XLS_INDEPENDENT_ENGINE) {
+    if matches!(engine, XLS_SIMPLE_FULL_ENGINE | XLS_LINKED_ENGINE) {
         match fs::symlink_metadata(output) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -333,8 +372,8 @@ pub(crate) fn convert_one_with_runtime(
         );
     }
     let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
-    if engine == XLS_INDEPENDENT_ENGINE {
-        return crate::independent_xls::convert(input, output, &source_ext, &target, runtime);
+    if engine == XLS_LINKED_ENGINE {
+        return crate::independent_xls::convert(input, output, &source_ext, &target);
     }
     if engine == XLS_SIMPLE_FULL_ENGINE {
         anyhow::ensure!(
@@ -406,7 +445,7 @@ pub(crate) fn convert_one_with_runtime(
             engine,
             "auto" | "lo" | "com" | "pywin32" | "native"
         ),
-        "--engine must be auto, com, pywin32, native, aspose, {XLS_INDEPENDENT_ENGINE} or {XLS_SIMPLE_FULL_ENGINE}"
+        "--engine must be auto, com, pywin32, native, aspose, {XLS_LINKED_ENGINE} or {XLS_SIMPLE_FULL_ENGINE}"
     );
     anyhow::ensure!(
         engine != "lo",
@@ -740,10 +779,11 @@ fn convert_files<F>(
 where
     F: FnMut(&ConversionProgressEvent),
 {
+    let engine = canonical_xls_engine(engine);
     let run_started = Instant::now();
     let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
     let extended_probe = engine == XLS_SIMPLE_FULL_ENGINE;
-    let independent = engine == XLS_INDEPENDENT_ENGINE;
+    let independent = engine == XLS_LINKED_ENGINE;
     let excel_auto = matches!(category, ConversionCategory::Excel) && engine == "auto";
     anyhow::ensure!(
         matches!(target.as_str(), "xlsx" | "docx")
@@ -765,7 +805,7 @@ where
         !independent
             || (matches!(category, ConversionCategory::Excel)
                 && matches!(target.as_str(), "auto" | "xlsx" | "xlsm")),
-        "UNSUPPORTED: {XLS_INDEPENDENT_LABEL}仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
+        "UNSUPPORTED: {XLS_LINKED_LABEL}仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
     );
     if let Some(output_dir) = output_dir {
         fs::create_dir_all(output_dir)?;
@@ -918,21 +958,32 @@ impl ConversionBatch<'_> {
     fn execute(&self, mut report: impl FnMut(usize, Option<FileOutcome>)) -> Result<()> {
         let mut runtime = crate::conversion_engine::ConversionRuntime::default();
         #[cfg(any(windows, target_os = "linux"))]
-        if self.engine == XLS_INDEPENDENT_ENGINE && self.inputs.len() > 1 {
-            let converter = runtime.independent_xls.clone();
-            return execute_independent_batch(
-                self.inputs,
-                |index| {
-                    let mut runtime = crate::conversion_engine::ConversionRuntime::default();
-                    runtime.independent_xls = converter.clone();
-                    self.convert_item(index, &mut runtime)
-                },
-                report,
-            );
+        if self.inputs.len() > 1 {
+            let auto_linked_batch = self.engine == "auto"
+                && matches!(self.category, ConversionCategory::Excel)
+                && self.target != "xlsm"
+                && self.inputs.iter().all(|input| is_xls_input(input));
+            if auto_linked_batch {
+                // Keep one fallback session for Office while crate jobs use
+                // both slots. Mixed Office-format batches stay on the serial path.
+                let fallback = std::sync::Mutex::new(runtime);
+                return execute_independent_batch(
+                    self.inputs,
+                    |index| self.convert_item(index, &mut Default::default(), Some(&fallback)),
+                    report,
+                );
+            }
+            if self.engine == XLS_LINKED_ENGINE {
+                return execute_independent_batch(
+                    self.inputs,
+                    |index| self.convert_item(index, &mut Default::default(), None),
+                    report,
+                );
+            }
         }
         for index in 0..self.inputs.len() {
             report(index, None);
-            report(index, Some(self.convert_item(index, &mut runtime)?));
+            report(index, Some(self.convert_item(index, &mut runtime, None)?));
         }
         Ok(())
     }
@@ -941,6 +992,7 @@ impl ConversionBatch<'_> {
         &self,
         index: usize,
         runtime: &mut crate::conversion_engine::ConversionRuntime,
+        shared_fallback: Option<&std::sync::Mutex<crate::conversion_engine::ConversionRuntime>>,
     ) -> Result<FileOutcome> {
         let item_started = Instant::now();
         let input = &self.inputs[index];
@@ -951,7 +1003,7 @@ impl ConversionBatch<'_> {
         let engine = self.engine;
         let category = self.category;
         let extended_probe = engine == XLS_SIMPLE_FULL_ENGINE;
-        let independent = engine == XLS_INDEPENDENT_ENGINE;
+        let independent = engine == XLS_LINKED_ENGINE;
         let excel_auto = matches!(category, ConversionCategory::Excel) && engine == "auto";
         let fail_before_conversion = |detail, error_type, reason: &str| FileOutcome {
             item: ConversionItem {
@@ -1050,7 +1102,7 @@ impl ConversionBatch<'_> {
         } else if safe_name {
             convert_probe_with_available_name(&file_output_dir, &stem, target, |candidate| {
                 if auto_xls {
-                    convert_xls_automatically(input, candidate, target, runtime)
+                    convert_xls_automatically(input, candidate, target, runtime, shared_fallback)
                 } else {
                     convert_one_with_runtime(input, candidate, target, engine, runtime)
                 }
@@ -1289,10 +1341,8 @@ fn emit_conversion_event<F>(
 }
 
 fn conversion_components(ext: &str, target: &str, engine: &str) -> Vec<String> {
-    if engine == XLS_INDEPENDENT_ENGINE {
-        return ["Rust", "xlsx-research convert-xls", "excel-reader/calamine"]
-            .map(str::to_owned)
-            .to_vec();
+    if engine == XLS_LINKED_ENGINE {
+        return ["Rust", "aspose-rea-biff", "excel-reader/calamine"].map(str::to_owned).to_vec();
     }
     if engine == XLS_SIMPLE_FULL_ENGINE {
         return ["Rust", "excel-xls-simple", "calamine", "rust_xlsxwriter"]
@@ -1329,7 +1379,7 @@ fn fidelity_engine(detail: &str) -> Option<String> {
     let report = serde_json::from_str::<serde_json::Value>(detail).ok()?;
     let engine = report.get("engine")?.as_str()?;
     Some(match engine {
-        XLS_INDEPENDENT_ENGINE => XLS_INDEPENDENT_LABEL.to_owned(),
+        XLS_LINKED_ENGINE => XLS_LINKED_LABEL.to_owned(),
         XLS_SIMPLE_FULL_ENGINE => XLS_SIMPLE_FULL_LABEL.to_owned(),
         "lo" => "LibreOffice".to_owned(),
         "pywin32"
@@ -1374,8 +1424,8 @@ fn fidelity_engine(detail: &str) -> Option<String> {
 }
 
 fn native_engine_for_attempt(ext: &str, target: &str, engine: &str) -> Option<String> {
-    if engine == XLS_INDEPENDENT_ENGINE {
-        return Some(XLS_INDEPENDENT_LABEL.to_owned());
+    if engine == XLS_LINKED_ENGINE {
+        return Some(XLS_LINKED_LABEL.to_owned());
     }
     if engine == XLS_SIMPLE_FULL_ENGINE {
         return Some(XLS_SIMPLE_FULL_LABEL.to_owned());

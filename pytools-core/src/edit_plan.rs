@@ -69,14 +69,23 @@ pub fn apply_plan_in_place(
     capabilities: &[BackendCapability],
     platform: &str,
 ) -> Result<(EditExecutionReport, TargetCommitReport)> {
-    let target = plan.input.clone();
-    let original_hash = crate::file_commit::sha256_file(&target)?;
+    let original_hash = crate::file_commit::sha256_file(&plan.input)?;
+    apply_plan_in_place_at_snapshot(plan, capabilities, platform, &original_hash)
+}
+
+pub(crate) fn apply_plan_in_place_at_snapshot(
+    plan: &ExcelEditPlan,
+    capabilities: &[BackendCapability],
+    platform: &str,
+    original_hash: &str,
+) -> Result<(EditExecutionReport, TargetCommitReport)> {
+    let target = &plan.input;
     // Validate and edit an immutable input copy. Comparing the candidate against
     // the user's concurrently edited live file would reject a valid old-snapshot
     // result before the conflict-copy policy could run.
-    let snapshot = crate::file_commit::snapshot_workbook(&target, &original_hash)?;
+    let snapshot = crate::file_commit::snapshot_workbook(target, original_hash)?;
     // 候选文件放在目标同目录，保证同卷重命名语义。
-    let candidate = unique_in_place_candidate(&target)?;
+    let candidate = unique_in_place_candidate(target)?;
     let mut candidate_plan = plan.clone();
     candidate_plan.input = snapshot.path().to_path_buf();
     candidate_plan.output = candidate.clone();
@@ -89,15 +98,15 @@ pub fn apply_plan_in_place(
             return Err(error);
         }
     };
-    let commit =
-        match crate::file_commit::commit_edit_execution(&execution, &target, &original_hash) {
-            Ok(commit) => commit,
-            Err(error) => {
-                let _ = fs::remove_file(&candidate);
-                return Err(error)
-                    .with_context(|| format!("就地提交修改结果到 {} 失败", target.display()));
-            }
-        };
+    let commit = match crate::file_commit::commit_edit_execution(&execution, target, original_hash)
+    {
+        Ok(commit) => commit,
+        Err(error) => {
+            let _ = fs::remove_file(&candidate);
+            return Err(error)
+                .with_context(|| format!("就地提交修改结果到 {} 失败", target.display()));
+        }
+    };
     let _ = fs::remove_file(&candidate);
     Ok((execution, commit))
 }
@@ -142,7 +151,7 @@ pub fn apply_plan_with_capability_file(
     anyhow::ensure!(
         !capabilities.iter().any(|capability| matches!(
             capability.engine,
-            EngineId::AsposeWorker | EngineId::BetterOffice | EngineId::Composite
+            EngineId::AsposeWorker | EngineId::AsposeRust | EngineId::BetterOffice | EngineId::Composite
         )),
         "修改能力文件不再接受 Aspose 或 BetterOffice 修改后端，请选用 OOXML、Openpyxl 或 UMYA"
     );
@@ -160,6 +169,9 @@ pub(crate) fn apply_plan(
             EngineId::AsposeWorker => backends.push(Arc::new(
                 crate::aspose_edit::AsposeEditBackend::new(capability)?,
             )),
+            EngineId::AsposeRust => backends.push(Arc::new(
+                crate::rea_workbook::WorkbookBackend::new(capability),
+            )),
             EngineId::UmyaSpreadsheet => backends.push(Arc::new(UmyaXlsxBackend::new(capability)?)),
             EngineId::OoxmlPatch => {
                 backends.push(Arc::new(OoxmlHeaderTextBackend::new(capability)?))
@@ -170,7 +182,15 @@ pub(crate) fn apply_plan(
                     std::env::current_exe()
                         .context("resolve pytools executable for bundled openpyxl runtime")?,
                     "pytools",
-                )?
+                );
+                let backend = match backend {
+                    Ok(backend) => backend,
+                    Err(error) if capabilities.iter().any(|entry| entry.engine == EngineId::AsposeRust) => {
+                        eprintln!("Openpyxl 回退不可用：{error:#}");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
                 .with_sheet_verification(
                     crate::result_validation::current()
                         != crate::result_validation::ResultValidation::Off,
@@ -255,7 +275,7 @@ impl excel_editor::OutputValidator for PlanOutputValidator {
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
         // The worker already reopened and validated the final saved package.
-        if engine != EngineId::OpenpyxlWorker {
+        if !matches!(engine, EngineId::OpenpyxlWorker | EngineId::AsposeRust) {
             self.validate(plan, candidate_output)?;
         }
         Ok(Vec::new())

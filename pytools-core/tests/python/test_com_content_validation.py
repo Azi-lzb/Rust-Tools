@@ -163,11 +163,11 @@ class RealXlsContent(unittest.TestCase):
                         if case == "5-1":
                             current, previous = readonly
                             (target,) = expected
-                            stdin = f"5\n1\n{current}\n{previous}\n1\n{target}\n0\n0\n"
+                            stdin = f"5\n1\n1\n{current}\n{previous}\n1\n{target}\n0\n0\n"
                         elif case == "5-7":
                             (current,) = expected
                             (previous,) = readonly
-                            stdin = f"5\n7\n{current}\n{previous}\n0\n0\n"
+                            stdin = f"5\n7\n1\n{current}\n{previous}\n0\n0\n"
                         if case == "5-2":
                             source = directory / "source.xlsx"
                             b = openpyxl.load_workbook(source)

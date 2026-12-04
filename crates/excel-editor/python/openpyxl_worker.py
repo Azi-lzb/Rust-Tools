@@ -14,6 +14,7 @@ import logging
 import os
 import posixpath
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -75,6 +76,25 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _replace_workbook_candidate(replacement: Path, candidate: Path) -> None:
+    """Install a completed package during post-processing of the private candidate."""
+    try:
+        os.replace(str(replacement), str(candidate))
+        return
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32):
+            raise
+
+    # A Windows reader may allow writes but deny delete sharing. Opening with
+    # r+b keeps that candidate in place and still fails if writing is denied.
+    # The worker validates the rewritten file before returning success. Rust
+    # publishes the actual target only after that success and verification.
+    with replacement.open("rb") as source, candidate.open("r+b") as output:
+        shutil.copyfileobj(source, output, length=1024 * 1024)
+        output.truncate()
+    replacement.unlink()
 
 
 def _formula_cache_cells(path: Path) -> List[Tuple[str, str]]:
@@ -904,7 +924,7 @@ def _preserve_formula_caches(
             for item in source.infolist():
                 data = updated_parts.get(item.filename)
                 target.writestr(item, source.read(item.filename) if data is None else data)
-        os.replace(str(replacement), str(output_path))
+        _replace_workbook_candidate(replacement, output_path)
     except WorkerError:
         try:
             replacement.unlink()
@@ -942,7 +962,7 @@ def _column_dimensions_modified(
     return current_sheet, False
 
 
-def _column_dimension_fragment(data: bytes) -> Optional[bytes]:
+def _column_dimension_match(data: bytes) -> Optional["re.Match[bytes]"]:
     prefix = rb"(?P<prefix>(?:[A-Za-z_][\w.-]*:)?)"
     paired = re.search(
         rb"<" + prefix + rb"cols\b[^>]*>.*?</(?P=prefix)cols\s*>",
@@ -950,97 +970,31 @@ def _column_dimension_fragment(data: bytes) -> Optional[bytes]:
         re.DOTALL,
     )
     if paired:
-        return paired.group(0)
-    empty = re.search(rb"<" + prefix + rb"cols\b[^>]*/\s*>", data)
-    return empty.group(0) if empty else None
+        return paired
+    return re.search(rb"<" + prefix + rb"cols\b[^>]*/\s*>", data)
 
 
-def _restore_unmodified_column_dimensions(
-    input_path: Path, output_path: Path, operations: List[Dict[str, Any]]
-) -> None:
-    """Restore exact OOXML column records where the edit plan does not change widths.
-
-    Openpyxl can serialize a style-less ``<col>`` as an explicit default style
-    index. That changes the source column semantics and can also introduce a
-    style reference unrelated to the requested cell edit. Keep the original
-    ``<cols>`` fragment byte-for-byte on untouched sheets; planned width edits
-    remain under Openpyxl's normal serializer.
-    """
-    with zipfile.ZipFile(str(input_path), "r") as original, zipfile.ZipFile(
-        str(output_path), "r"
-    ) as candidate:
-        original_parts = _worksheet_parts_by_title(original)
-        candidate_parts = _worksheet_parts_by_title(candidate)
-        updates: Dict[str, bytes] = {}
-        for source_sheet, source_part in original_parts.items():
-            output_sheet, modified = _column_dimensions_modified(source_sheet, operations)
-            if output_sheet is None or modified:
-                continue
-            output_part = candidate_parts.get(output_sheet)
-            if not output_part or output_part not in candidate.namelist():
-                raise WorkerError(
-                    "column_dimension_restore_failed",
-                    "worksheet is missing after openpyxl save: " + output_sheet,
-                )
-            original_xml = original.read(source_part)
-            output_xml = candidate.read(output_part)
-            expected = _column_dimension_fragment(original_xml)
-            actual = _column_dimension_fragment(output_xml)
-            if expected == actual:
-                continue
-            if actual is not None:
-                match = re.search(
-                    rb"<(?P<prefix>(?:[A-Za-z_][\w.-]*:)?)cols\b[^>]*>.*?</(?P=prefix)cols\s*>",
-                    output_xml,
-                    re.DOTALL,
-                )
-                if match is None:
-                    match = re.search(
-                        rb"<(?P<prefix>(?:[A-Za-z_][\w.-]*:)?)cols\b[^>]*/\s*>",
-                        output_xml,
-                    )
-                if match is None:
-                    raise WorkerError(
-                        "column_dimension_restore_failed",
-                        "could not locate serialized column dimensions on worksheet " + output_sheet,
-                    )
-                if expected is None:
-                    restored_xml = output_xml[: match.start()] + output_xml[match.end() :]
-                else:
-                    restored_xml = output_xml[: match.start()] + expected + output_xml[match.end() :]
-            elif expected is not None:
-                sheet_data = re.search(
-                    rb"<(?P<prefix>(?:[A-Za-z_][\w.-]*:)?)sheetData\b",
-                    output_xml,
-                )
-                if sheet_data is None:
-                    raise WorkerError(
-                        "column_dimension_restore_failed",
-                        "could not locate sheetData on worksheet " + output_sheet,
-                    )
-                restored_xml = output_xml[: sheet_data.start()] + expected + output_xml[sheet_data.start() :]
-            else:
-                continue
-            updates[output_part] = restored_xml
-
-    if not updates:
-        return
-    replacement = output_path.with_name(output_path.name + ".column-dimensions.tmp")
-    if replacement.exists():
-        raise WorkerError("save_failed", "column-dimension temporary output already exists")
-    try:
-        with zipfile.ZipFile(str(output_path), "r") as source, zipfile.ZipFile(
-            str(replacement), "w"
-        ) as target:
-            for item in source.infolist():
-                target.writestr(item, updates.get(item.filename, source.read(item.filename)))
-        os.replace(str(replacement), str(output_path))
-    except Exception as error:
-        try:
-            replacement.unlink()
-        except OSError:
-            pass
-        raise WorkerError("save_failed", "could not restore column dimensions: " + str(error))
+def _restore_column_dimension_fragment(
+    original_xml: bytes, output_xml: bytes, output_sheet: str
+) -> bytes:
+    """Keep the exact source column markup, including omitted default styles."""
+    original = _column_dimension_match(original_xml)
+    actual = _column_dimension_match(output_xml)
+    expected = original.group(0) if original else None
+    if actual:
+        if actual.group(0) == expected:
+            return output_xml
+        return output_xml[: actual.start()] + (expected or b"") + output_xml[actual.end() :]
+    if expected is None:
+        return output_xml
+    sheet_data = re.search(rb"<(?:[A-Za-z_][\w.-]*:)?sheetData\b", output_xml)
+    if sheet_data is None:
+        raise WorkerError(
+            "column_dimension_restore_failed",
+            "could not locate sheetData on worksheet " + output_sheet,
+        )
+    position = sheet_data.start()
+    return output_xml[:position] + expected + output_xml[position:]
 
 
 def _header_footer_fragment(data: bytes) -> Optional[bytes]:
@@ -1095,9 +1049,9 @@ def _replace_header_footer_fragment(
     if match is None:
         match = re.search(rb"<" + prefix + rb"headerFooter\b[^>]*/\s*>", worksheet_xml)
     if match is not None:
-        if fragment is None:
-            return worksheet_xml[: match.start()] + worksheet_xml[match.end() :]
-        return worksheet_xml[: match.start()] + fragment + worksheet_xml[match.end() :]
+        if match.group(0) == fragment:
+            return worksheet_xml
+        return worksheet_xml[: match.start()] + (fragment or b"") + worksheet_xml[match.end() :]
     if fragment is None:
         return worksheet_xml
 
@@ -1163,54 +1117,57 @@ def _replace_header_text_in_fragment(
     return pattern.sub(replace_match, fragment)
 
 
-def _restore_header_footer_settings(
+def _restore_worksheet_layout(
     input_path: Path, output_path: Path, operations: List[Dict[str, Any]]
 ) -> None:
-    """Restore exact header/footer OOXML, applying only planned text replacements.
-
-    Openpyxl encodes line feeds differently and materializes empty even/first
-    headers and footers. Keep the source markup (including whitespace and
-    xml:space) and patch only requested text, so unrelated worksheet headers
-    and footers remain intact.
-    """
+    """Restore column and header/footer markup in one candidate archive rewrite."""
     with zipfile.ZipFile(str(input_path), "r") as original, zipfile.ZipFile(
         str(output_path), "r"
     ) as candidate:
         original_parts = _worksheet_parts_by_title(original)
         candidate_parts = _worksheet_parts_by_title(candidate)
+        candidate_members = set(candidate.namelist())
         updates: Dict[str, bytes] = {}
         for source_sheet, source_part in original_parts.items():
-            output_sheet, replacements = _header_footer_target(source_sheet, operations)
+            column_sheet, widths_modified = _column_dimensions_modified(source_sheet, operations)
+            restore_columns = column_sheet is not None and not widths_modified
+            header_sheet, replacements = _header_footer_target(source_sheet, operations)
+            output_sheet = column_sheet if restore_columns else header_sheet
             if output_sheet is None:
                 continue
             output_part = candidate_parts.get(output_sheet)
-            if not output_part or output_part not in candidate.namelist():
+            if not output_part or output_part not in candidate_members:
                 raise WorkerError(
-                    "header_footer_restore_failed",
+                    "column_dimension_restore_failed" if restore_columns else "header_footer_restore_failed",
                     "worksheet is missing after openpyxl save: " + output_sheet,
                 )
             source_xml = original.read(source_part)
             output_xml = candidate.read(output_part)
-            expected = _header_footer_fragment(source_xml)
-            if expected is not None:
-                for search, replacement in replacements:
-                    expected = _replace_header_text_in_fragment(expected, search, replacement)
-            restored_xml = _replace_header_footer_fragment(output_xml, expected, output_sheet)
+            restored_xml = output_xml
+            if restore_columns:
+                restored_xml = _restore_column_dimension_fragment(source_xml, restored_xml, output_sheet)
+            if header_sheet is not None:
+                expected = _header_footer_fragment(source_xml)
+                if expected is not None:
+                    for search, replacement in replacements:
+                        expected = _replace_header_text_in_fragment(expected, search, replacement)
+                restored_xml = _replace_header_footer_fragment(restored_xml, expected, output_sheet)
             if restored_xml != output_xml:
                 updates[output_part] = restored_xml
 
     if not updates:
         return
-    replacement = output_path.with_name(output_path.name + ".header-footers.tmp")
+    replacement = output_path.with_name(output_path.name + ".worksheet-layout.tmp")
     if replacement.exists():
-        raise WorkerError("save_failed", "header/footer temporary output already exists")
+        raise WorkerError("save_failed", "worksheet layout temporary output already exists")
     try:
         with zipfile.ZipFile(str(output_path), "r") as source, zipfile.ZipFile(
             str(replacement), "w"
         ) as target:
             for item in source.infolist():
-                target.writestr(item, updates.get(item.filename, source.read(item.filename)))
-        os.replace(str(replacement), str(output_path))
+                updated = updates.get(item.filename)
+                target.writestr(item, source.read(item.filename) if updated is None else updated)
+        _replace_workbook_candidate(replacement, output_path)
     except Exception as error:
         try:
             replacement.unlink()
@@ -1218,7 +1175,7 @@ def _restore_header_footer_settings(
             pass
         if isinstance(error, WorkerError):
             raise
-        raise WorkerError("save_failed", "could not restore header/footer settings: " + str(error))
+        raise WorkerError("save_failed", "could not restore worksheet layout: " + str(error))
 
 
 def _restore_calculation_chain(
@@ -1388,7 +1345,7 @@ def _restore_calculation_chain(
                 )
             for part_name, data in additions.items():
                 target_package.writestr(part_name, data, compress_type=zipfile.ZIP_DEFLATED)
-        os.replace(str(replacement), str(output_path))
+        _replace_workbook_candidate(replacement, output_path)
     except Exception as error:
         try:
             replacement.unlink()
@@ -1666,7 +1623,7 @@ def _restore_planned_empty_strings(
         ) as target:
             for item in source.infolist():
                 target.writestr(item, updates.get(item.filename, source.read(item.filename)))
-        os.replace(str(replacement), str(output_path))
+        _replace_workbook_candidate(replacement, output_path)
     except WorkerError:
         raise
     except Exception as error:
@@ -1945,7 +1902,7 @@ def _restore_cell_metadata_package_parts(
                 target.writestr(item, updates.get(item.filename, source.read(item.filename)))
             for part_name, data in additions.items():
                 target.writestr(part_name, data, compress_type=zipfile.ZIP_DEFLATED)
-        os.replace(str(replacement), str(output_path))
+        _replace_workbook_candidate(replacement, output_path)
     except WorkerError:
         try:
             replacement.unlink()
@@ -2360,7 +2317,7 @@ def _preserve_significant_string_whitespace(path: Path) -> None:
                 if item.filename in changed_parts:
                     data = with_namespaces(data)
                 target.writestr(item, data)
-        os.replace(str(replacement), str(path))
+        _replace_workbook_candidate(replacement, path)
     except Exception as error:
         try:
             replacement.unlink()
@@ -2763,7 +2720,7 @@ def _materialize_explicit_style_attributes(path: Path) -> None:
                 if item.filename in changed_parts:
                     data = patch_part(data)
                 target.writestr(item, data)
-        os.replace(str(replacement), str(path))
+        _replace_workbook_candidate(replacement, path)
     except Exception as error:
         try:
             replacement.unlink()
@@ -2985,7 +2942,7 @@ def _materialize_tracked_cells(path: Path, tracked: Dict[str, Set[str]]) -> None
                         wanted_by_part[item.filename],
                     ).encode("utf-8")
                 target.writestr(item, data)
-        os.replace(str(replacement), str(path))
+        _replace_workbook_candidate(replacement, path)
     except WorkerError:
         raise
     except Exception as error:
@@ -3096,8 +3053,7 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
         if preserve_formula_caches and not invalidate_delete_caches:
             _preserve_formula_caches(input_path, output_path, operations, original_cache_values)
         _restore_cell_metadata_package_parts(input_path, output_path, operations)
-        _restore_unmodified_column_dimensions(input_path, output_path, operations)
-        _restore_header_footer_settings(input_path, output_path, operations)
+        _restore_worksheet_layout(input_path, output_path, operations)
         _restore_calculation_chain(input_path, output_path, operations)
         _restore_unmodified_empty_strings(input_path, output_path, operations)
         _restore_planned_empty_strings(output_path, operations)

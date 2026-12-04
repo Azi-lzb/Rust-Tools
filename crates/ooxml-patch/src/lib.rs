@@ -1073,7 +1073,8 @@ pub fn read_formula_cache_states(
     Ok(result)
 }
 
-fn strict_sheet_parts(path: &Path) -> Result<Vec<(String, String)>> {
+/// Resolve worksheet names and package paths through the workbook relationships.
+pub fn strict_sheet_parts(path: &Path) -> Result<Vec<(String, String)>> {
     let mut zip = ZipArchive::new(fs::File::open(path)?)?;
     strict_sheet_parts_from_zip(&mut zip, path)
 }

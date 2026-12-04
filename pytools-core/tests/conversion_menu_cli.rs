@@ -325,7 +325,7 @@ fn native_conversion_help_lists_legacy_epoch_formats() -> Result<()> {
     );
     assert!(
         help.contains(
-            "convert-excel --config <config.xlsx> [--to xlsx|xlsm|auto] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full]"
+            "convert-excel --config <config.xlsx> [--to xlsx|xlsm|auto] [--engine auto|xls-linked|aspose|com|pywin32|xls-simple-full]"
         ),
         "Excel conversion help must list the available engines in route order: {help}"
     );
@@ -336,7 +336,7 @@ fn native_conversion_help_lists_legacy_epoch_formats() -> Result<()> {
         "Word conversion help must list only the supported COM engines: {help}"
     );
     assert!(
-        help.contains("convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full|native]"),
+        help.contains("convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-linked|aspose|com|pywin32|xls-simple-full|native]"),
         "single-file conversion help must list the supported engines: {help}"
     );
     Ok(())
@@ -373,8 +373,9 @@ fn menu_4_4_explicit_xls_simple_full_converts_with_external_engines_disabled() -
 }
 
 #[test]
-fn menu_4_4_auto_uses_full_probe_without_external_engines() -> Result<()> {
-    check_menu_4_4_probe("1", "xls-simple-full")
+fn menu_4_4_auto_converts_without_external_engines() -> Result<()> {
+    let engine = if cfg!(any(windows, target_os = "linux")) { "xls-linked" } else { "xls-simple-full" };
+    check_menu_4_4_probe("1", engine)
 }
 
 #[test]
@@ -413,6 +414,14 @@ fn menu_4_4_auto_rejects_truncated_rk_and_continues_the_batch() -> Result<()> {
     assert!(!diagnostics.contains("panicked at"));
     let outputs = inputs.join("xlsx");
     assert!(!outputs.join("02 损坏.xlsx").exists());
+    if cfg!(any(windows, target_os = "linux")) {
+        for index in [0, 2] {
+            let detail: Value = serde_json::from_str(report["items"][index]["detail"].as_str().unwrap())?;
+            assert_eq!(detail["engine"], "xls-linked");
+            assert_eq!(detail["transport"], "in_process");
+            assert_eq!(detail["route_attempts"].as_array().unwrap().len(), 1);
+        }
+    }
     for index in ["01", "03"] {
         let saved = read_workbook(outputs.join(format!("{index} 正常.xlsx")))?;
         assert_eq!(saved.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
@@ -441,7 +450,7 @@ fn calamine_reports_reversed_mulrk_as_a_read_error() -> Result<()> {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
-fn menu_4_4_independent_rejects_unverified_worker() -> Result<()> {
+fn menu_4_4_linked_ignores_obsolete_converter_override() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
     let source = root.path().join("source.xls");
@@ -460,17 +469,18 @@ fn menu_4_4_independent_rejects_unverified_worker() -> Result<()> {
         &format!("4\n4\n1\n2\n1\n{}\n0\n0\n", source.display()),
     )?;
     let report = output_json(&output)?;
-    assert_eq!(report["failed"], 1, "{report}");
-    assert!(report["items"][0]["detail"].as_str().unwrap().contains("SHA-256"));
-    assert!(!root.path().join("xlsx/source.xlsx").exists());
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    let detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
+    assert_eq!(detail["transport"], "in_process");
+    assert!(root.path().join("xlsx/source.xlsx").exists());
     assert_eq!(pytools_core::file_commit::sha256_file(&source)?, source_hash);
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
-#[ignore = "requires the Windows CLI from report 475 in RUSTTOOLS_XLS_CONVERTER_EXE"]
-fn menu_4_4_independent_converts_mixed_batch_and_guards_existing_output() -> Result<()> {
+fn menu_4_4_linked_converts_mixed_batch_and_guards_existing_output() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -511,10 +521,8 @@ fn menu_4_4_independent_converts_mixed_batch_and_guards_existing_output() -> Res
     assert_eq!(report["items"][1]["status"], "failed", "{report}");
     assert_eq!(report["items"][2]["status"], "converted", "{report}");
     let first_detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
-    assert!(first_detail["converter_session_reused"].is_boolean());
-    let worker = std::env::var_os("RUSTTOOLS_XLS_CONVERTER_EXE")
-        .context("RUSTTOOLS_XLS_CONVERTER_EXE must point to a verified converter")?;
-    assert_eq!(first_detail["converter_sha256"], sha256(Path::new(&worker))?);
+    assert_eq!(first_detail["engine"], "xls-linked");
+    assert_eq!(first_detail["transport"], "in_process");
     let events = stderr(&batch_output)
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -579,8 +587,7 @@ fn menu_4_4_independent_converts_mixed_batch_and_guards_existing_output() -> Res
     }
     assert_eq!(calc.values["A3"]["value"].as_f64(), Some(6.0));
     let detail: Value = serde_json::from_str(report["items"][2]["detail"].as_str().unwrap())?;
-    assert_eq!(detail["converter_session_reused"], true);
-    assert_eq!(detail["converter_sha256"], first_detail["converter_sha256"]);
+    assert_eq!(detail["converter_source_sha256"], first_detail["converter_source_sha256"]);
     assert_eq!(detail["corrected_formulas"], 1);
     assert_eq!(detail["formula_recalculation"]["status"], "completed");
     assert!(detail["formula_recalculation"]["updated_caches"].as_u64().unwrap() > 0);
@@ -596,10 +603,49 @@ fn menu_4_4_independent_converts_mixed_batch_and_guards_existing_output() -> Res
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn menu_4_4_linked_converter_runs_without_external_cli() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let source = root.path().join("数据 源.xls");
+    let invalid = root.path().join("无效 格式.xls");
+    fs::write(&source, include_bytes!("../../crates/excel-reader/tests/fixtures/xls_formula_refs.xls"))?;
+    fs::write(&invalid, b"invalid xls")?;
+    let original = fs::read(&source)?;
+    let original_invalid = fs::read(&invalid)?;
+    let execute = || {
+        let mut command = menu_command(&config);
+        command.env("RUSTTOOLS_XLS_CONVERTER_EXE", root.path().join("unusable.exe"))
+            .args(["--log-view", "developer"]);
+        finish_menu(command, &format!("4\n4\n1\n2\n1\n{};{}\n0\n0\n", source.display(), invalid.display()))
+    };
+    let result = execute()?;
+    let report = output_json(&result)?;
+    assert_eq!(report["converted"], 1, "{report}");
+    assert_eq!(report["failed"], 1, "{report}");
+    let detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
+    assert_eq!(detail["engine"], "xls-linked");
+    assert_eq!(detail["transport"], "in_process");
+    assert_eq!(detail["formula_recalculation"]["status"], "completed");
+    let output = PathBuf::from(report["items"][0]["output"].as_str().unwrap());
+    let book = read_workbook(&output)?;
+    let calc = book.sheets.iter().find(|s| s.name == "Calc").context("Calc sheet missing")?;
+    assert_eq!(calc.values["A1"]["value"].as_f64(), Some(8.0));
+    assert!(!calc.formulas["A1"].is_empty());
+    assert_eq!(calc.formulas["A10"].trim_start_matches('='), "SUM($Z99:AA$100)");
+    let original_output = fs::read(&output)?;
+    let repeated = output_json(&execute()?)?;
+    assert_eq!(repeated["converted"], 0, "{repeated}");
+    assert_eq!(fs::read(&source)?, original);
+    assert_eq!(fs::read(&invalid)?, original_invalid);
+    assert_eq!(fs::read(&output)?, original_output);
+    Ok(())
+}
+
 #[test]
 #[cfg(windows)]
-#[ignore = "requires the Windows CLI from report 475 in RUSTTOOLS_XLS_CONVERTER_EXE"]
-fn independent_batch_keeps_input_priority_on_same_destination() -> Result<()> {
+fn linked_batch_keeps_input_priority_with_legacy_engine_name() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
     let first = root.path().join("first/Report.xls");
@@ -630,7 +676,7 @@ fn independent_batch_keeps_input_priority_on_same_destination() -> Result<()> {
 }
 
 #[test]
-fn convert_file_xls_auto_uses_full_probe_without_external_engines() -> Result<()> {
+fn convert_file_xls_auto_converts_without_external_engines() -> Result<()> {
     let root = TestDirectory::new()?;
     let input = root.path().join("source.xls");
     fs::copy(
@@ -647,51 +693,18 @@ fn convert_file_xls_auto_uses_full_probe_without_external_engines() -> Result<()
         .output()?;
     assert!(result.status.success(), "{}", stderr(&result));
     let report: Value = serde_json::from_slice(&result.stdout)?;
-    assert_eq!(report["engine"], "xls-simple-full");
     let engines: Vec<_> = report["route_attempts"].as_array().unwrap().iter()
         .map(|attempt| attempt["engine"].as_str().unwrap()).collect();
-    if cfg!(windows) {
-        assert_eq!(engines, ["xls-independent", "aspose", "com", "xls-simple-full"]);
-        assert_eq!(report["route_attempts"][0]["status"], "failed");
-    } else if cfg!(target_os = "linux") {
-        assert_eq!(engines, ["xls-independent", "aspose", "xls-simple-full"]);
-        assert_eq!(report["route_attempts"][0]["status"], "failed");
+    if cfg!(any(windows, target_os = "linux")) {
+        assert_eq!(engines, ["xls-linked"]);
+        assert_eq!(report["transport"], "in_process");
+        assert_eq!(report["route_attempts"][0]["status"], "succeeded");
     } else {
         assert_eq!(engines, ["aspose", "xls-simple-full"]);
+        assert_eq!(report["engine"], "xls-simple-full");
     }
     assert_eq!(fs::read(&input)?, original);
     assert!(input.with_extension("xlsx").is_file());
-    Ok(())
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-#[test]
-#[ignore = "requires a verified report 475 platform CLI in RUSTTOOLS_XLS_CONVERTER_EXE"]
-fn convert_file_xls_auto_starts_with_independent_worker() -> Result<()> {
-    let root = TestDirectory::new()?;
-    let input = root.path().join("source.xls");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/timeline/wide_summary_legacy.xls"),
-        &input,
-    )?;
-    let source_hash = pytools_core::file_commit::sha256_file(&input)?;
-    let output = Command::new(env!("CARGO_BIN_EXE_RustTools"))
-        .args(["convert-file", "--input"])
-        .arg(&input)
-        .env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1")
-        .output()?;
-    assert!(output.status.success(), "{}", stderr(&output));
-    let report: Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(report["engine"], "xls-independent");
-    let attempts = report["route_attempts"].as_array().unwrap();
-    let engines: Vec<_> = attempts.iter()
-        .map(|attempt| attempt["engine"].as_str().unwrap()).collect();
-    assert_eq!(engines, ["xls-independent"]);
-    assert_eq!(attempts[0]["status"], "succeeded");
-    assert_eq!(pytools_core::file_commit::sha256_file(&input)?, source_hash);
-    let book = read_workbook(input.with_extension("xlsx"))?;
-    assert_eq!(book.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
     Ok(())
 }
 
@@ -716,15 +729,15 @@ fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
     let menu = String::from_utf8_lossy(&output.stdout);
     assert!(menu.contains("1 自动路由（"));
     assert!(menu.contains("3 Aspose .NET"));
-    assert_eq!(menu.contains("2 ASPOSE RUST（BIFF8"), cfg!(any(windows, target_os = "linux")));
+    assert_eq!(menu.contains("2 ASPOSE RUST（crate 直连）（BIFF8"), cfg!(any(windows, target_os = "linux")));
     assert_eq!(menu.contains("4 Excel/WPS COM"), cfg!(windows));
     if cfg!(windows) {
-        assert!(menu.contains("ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全）"));
+        assert!(menu.contains("ASPOSE RUST 直连 → Aspose .NET → Excel/WPS COM → Rust 转换（全）"));
         assert!(menu.contains("3 Aspose .NET（0.23× 快；XLS → XLSX 或 XLSM）"));
         assert!(menu.contains("4 Excel/WPS COM（1× 基准；Windows）"));
         assert!(menu.contains("50 文件批次，3 轮中位数"));
     } else {
-        assert!(menu.contains("ASPOSE RUST → Aspose .NET → Rust 转换（全）"));
+        assert!(menu.contains("ASPOSE RUST 直连 → Aspose .NET → Rust 转换（全）"));
     }
     assert!(menu.contains("5 Rust 转换（全）"));
     assert!(!menu.contains("6 ASPOSE RUST"));
@@ -1612,7 +1625,7 @@ fn sheet_rename_menu_without_capability_can_be_cancelled() -> Result<()> {
     create_source_workbook(&input, "OldSheet")?;
     let original = fs::read(&input)?;
 
-    let result = run_menu(&config, &format!("4\n5\n1\n{}\n0\n0\n", input.display()))?;
+    let result = run_menu(&config, &format!("4\n5\n3\n1\n{}\n0\n0\n", input.display()))?;
     assert!(result.status.success(), "menu failed: {}", stderr(&result));
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(stdout.contains("[已取消] 未执行改名"));
@@ -1633,7 +1646,7 @@ fn sheet_rename_openpyxl_does_not_require_excel_com() -> Result<()> {
     child.env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1");
     let result = finish_menu(
         child,
-        &format!("4\n5\n1\n{}\ny\n0\n0\n", input.display()),
+        &format!("4\n5\n3\n1\n{}\ny\n0\n0\n", input.display()),
     )?;
     assert!(result.status.success());
     let stdout = String::from_utf8_lossy(&result.stdout);
@@ -1642,6 +1655,35 @@ fn sheet_rename_openpyxl_does_not_require_excel_com() -> Result<()> {
     let workbook = read_workbook(&input)?;
     assert!(workbook.sheets.iter().any(|sheet| sheet.name == "NewSheet"));
     assert!(!root.path().join("PyTools_Sheet改名结果").exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the verified Windows Worker from REA report 597"]
+fn unified_worker_renames_sheet_with_formula_and_cache_via_menu() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let input = root.path().join("改名 副本.xlsx");
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    workbook.add_worksheet().set_name("OldSheet")?.write_number(0, 0, 42.0)?;
+    workbook.add_worksheet().set_name("Data")?.write_formula(
+        0, 0, rust_xlsxwriter::Formula::new("OldSheet!A1").set_result("42"),
+    )?;
+    workbook.define_name("SampleName", "=OldSheet!$A$1")?;
+    workbook.save(&input)?;
+    let result = finish_menu(
+        menu_command(&config),
+        &format!("4\n5\n2\n1\n{}\ny\n0\n0\n", input.display()),
+    )?;
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(stderr(&result).contains("已改名工作表数：1"), "{}", stderr(&result));
+    let saved = read_workbook(&input)?;
+    assert_eq!(saved.sheets[0].name, "NewSheet");
+    assert!(saved.sheets[1].formulas["A1"].contains("NewSheet"));
+    assert_eq!(saved.sheets[1].values["A1"]["value"], 42.0);
+    let names = excel_reader::read_defined_names(&input)?;
+    assert!(names.iter().any(|name| name.name == "SampleName" && name.raw_reference.contains("NewSheet")));
     Ok(())
 }
 
@@ -1717,7 +1759,7 @@ fn sheet_rename_menu_excel_updates_cross_sheet_formula() -> Result<()> {
     );
     let result = finish_menu(
         child,
-        &format!("4\n5\n1\n{}\ny\n0\n0\n", input.display()),
+        &format!("4\n5\n3\n1\n{}\ny\n0\n0\n", input.display()),
     )?;
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(
@@ -2334,7 +2376,7 @@ fn run_sheet_rename_menu(
         .arg(SHEET_RENAME_PLATFORM)
         .arg("--log-view")
         .arg("user");
-    let menu_input = format!("4\n5\n1\n{}\n{confirmation}\n0\n0\n", input.display());
+    let menu_input = format!("4\n5\n3\n1\n{}\n{confirmation}\n0\n0\n", input.display());
     finish_menu(child, &menu_input)
 }
 
@@ -2344,7 +2386,7 @@ fn menu_input_for_action(action: u8, mode: u8, selected: &Path) -> String {
         1 => format!("4\n1\n{mode}\n{path}\n0\n0\n"),
         2 => format!("4\n4\n1\n1\n1\n{path}\n0\n0\n"),
         3 => format!("4\n4\n2\n1\n1\n{path}\n0\n0\n"),
-        4 => format!("4\n5\n1\n{path}\n0\n0\n"),
+        4 => format!("4\n5\n3\n1\n{path}\n0\n0\n"),
         // 4-3 现有“添加 / 清理”二级菜单：1=添加前缀，再进入选择方式。
         5 => format!("4\n3\n1\n{mode}\n{path}\n0\n0\n"),
         8 => format!("4\n6\n{mode}\n{path}\n0\n0\n"),

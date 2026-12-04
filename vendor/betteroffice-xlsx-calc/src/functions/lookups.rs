@@ -835,6 +835,37 @@ pub(crate) fn address(args: &[Expr], ctx: &EvalContext<'_>) -> CellValue {
     }
 }
 
+/// The explicit same-sheet address form does not depend on Excel's selection
+/// or on a saved workbook name. Other CELL modes still report an engine gap.
+pub(crate) fn cell_info(args: &[Expr], ctx: &EvalContext<'_>) -> CellValue {
+    let [kind, reference] = args else {
+        ctx.record_unsupported_function();
+        return err(ErrorValue::Name);
+    };
+    match crate::eval::to_text(&evaluate(kind, ctx)) {
+        Ok(kind) if kind.eq_ignore_ascii_case("address") => {}
+        Ok(_) => {
+            ctx.record_unsupported_function();
+            return err(ErrorValue::Name);
+        }
+        Err(error) => return err(error),
+    }
+    let area = match crate::eval::resolve_area(reference, ctx) {
+        Some(Ok(area)) => area,
+        Some(Err(error)) => return err(error),
+        None => return match evaluate(reference, ctx) {
+            CellValue::Error { value } => err(value),
+            _ => err(ErrorValue::Value),
+        },
+    };
+    if area.sheet != ctx.sheet {
+        ctx.record_unsupported_function();
+        return err(ErrorValue::Name);
+    }
+    crate::eval::text(ctx, format!("${}${}",
+        xlsx_model::addr::col_to_letters(area.start.col), area.start.row + 1))
+}
+
 fn r1c1_part(letter: char, index: i64, absolute: bool) -> String {
     if absolute {
         format!("{letter}{index}")

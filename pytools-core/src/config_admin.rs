@@ -196,9 +196,8 @@ const GLOBAL_DEFAULTS: &[(&str, &str, &str)] = &[
         "output",
         "结果输出目录；相对路径基于本配置文件所在目录",
     ),
-    // Blank selects run_logging::default_log_dir() at runtime; an explicit
-    // user value remains relative to the configuration workbook as before.
-    ("日志目录", "", "运行日志目录；留空用系统默认位置"),
+    // Blank uses the runtime root. Existing explicit values keep their path base.
+    ("日志目录", "", "运行日志目录；留空写入配置所在的运行根目录下的 logs"),
     (
         "日志模式",
         "普通",

@@ -1,6 +1,6 @@
 //! Formula cache refresh for Rust BIFF8 conversion candidates.
 //!
-//! The independent converter recalculates local formulas with BetterOffice.
+//! The linked converter refreshes local formula caches with ASPOSE RUST, then BetterOffice.
 //! The extended probe can also recalculate external references limited to
 //! values available in saved external-link caches, using calculation-only
 //! sheets in a scratch workbook. Both paths write only formula caches back to
@@ -60,7 +60,7 @@ struct CachedLinkSheet {
     cells: BTreeMap<String, ScratchValue>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FormulaCache {
     cell_type: Option<String>,
     value: String,
@@ -126,11 +126,21 @@ pub(crate) fn correct_converted_formulas(source: &Path, candidate: &Path) -> Res
     Ok(count)
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ConvertedRecalculation {
+    engine: &'static str,
+    status: &'static str,
+    updated_caches: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reason: Option<String>,
+}
+
+type FormulaUpdates = BTreeMap<String, BTreeMap<String, CacheUpdate>>;
+type FormulaText = BTreeMap<String, String>;
+
 /// Recalculate a private conversion candidate and publish only formula caches.
 /// Scope refusal leaves the candidate and its saved caches intact.
-pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<usize> {
-    use betteroffice_xlsx::{CellValue, DateSystem, ErrorValue};
-
+pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<ConvertedRecalculation> {
     let original = fs::read(path)?;
     let mut archive = ZipArchive::new(Cursor::new(&original[..]))?;
     let workbook_xml = read_part(&mut archive, "xl/workbook.xml")?;
@@ -173,14 +183,132 @@ pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<usize>
         }
     }
     if formulas.is_empty() {
-        return Ok(0);
+        return Ok(ConvertedRecalculation {
+            engine: "aspose-rust",
+            status: "completed",
+            updated_caches: 0,
+            fallback_reason: None,
+        });
     }
     ensure!(
         !archive.file_names().any(|name| name.starts_with("xl/externalLinks/")),
         "包含外部工作簿链接，无法安全执行整本重算"
     );
 
-    let mut workbook = BetterOffice::open(&original).context("BetterOffice 无法读取转换候选")?;
+    let (engine, updates, fallback_reason) =
+        match aspose_conversion_cache_updates(path, &sheets, &formulas, &formula_parts) {
+            Ok(updates) => ("aspose-rust", updates, None),
+            Err(error) => {
+                let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
+                let updates = betteroffice_conversion_cache_updates(&original, &sheets, &formulas)
+                    .with_context(|| format!("ASPOSE RUST 和 BetterOffice 均未应用。ASPOSE RUST：{reason}"))?;
+                ("betteroffice", updates, Some(reason))
+            }
+        };
+    let count = updates.values().map(BTreeMap::len).sum();
+    if count != 0 {
+        let output = patch_formula_caches(&original, &formula_parts, &updates)?;
+        publish_recalculated_candidate(path, &original, &output)?;
+    }
+    Ok(ConvertedRecalculation {
+        engine,
+        status: "completed",
+        updated_caches: count,
+        fallback_reason,
+    })
+}
+
+fn aspose_conversion_cache_updates(
+    input: &Path,
+    sheets: &[SheetPart],
+    formulas: &BTreeMap<&str, FormulaText>,
+    formula_parts: &BTreeMap<String, Vec<u8>>,
+) -> Result<FormulaUpdates> {
+    use crate::conversion_engine::{TempDirGuard, unique_temp_dir};
+
+    let parent = input.parent().context("转换候选缺少父目录")?;
+    let scratch = TempDirGuard(unique_temp_dir(parent)?);
+    let extension = input.extension().context("转换候选缺少扩展名")?;
+    let computed = scratch.0.join("recalculated").with_extension(extension);
+    std::panic::catch_unwind(|| excel_aspose::recalculate_rust_xlsx_copy(input, &computed))
+        .map_err(|_| anyhow::anyhow!("ASPOSE RUST 重算发生内部异常"))??;
+
+    let bytes = fs::read(computed)?;
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+    let mut updates = BTreeMap::new();
+    for sheet in sheets {
+        let Some(expected) = formulas.get(sheet.name.as_str()) else {
+            continue;
+        };
+        let original = formula_cache_cells(&formula_parts[&sheet.part], expected, false)?;
+        let computed = formula_cache_cells(&read_part(&mut archive, &sheet.part)?, expected, true)?;
+        for (reference, cache) in computed {
+            let cache = cache.with_context(|| format!("ASPOSE RUST 缺少公式缓存：{}!{reference}", sheet.name))?;
+            ensure!(
+                cache.cell_type.as_deref() != Some("e")
+                    || !matches!(cache.value.as_str(), "#NAME?" | "#REF!" | "#SPILL!" | "#CALC!"),
+                "ASPOSE RUST 存在未支持的公式或引用，保留原缓存"
+            );
+            if original.get(&reference).and_then(Option::as_ref) != Some(&cache) {
+                updates.entry(sheet.part.clone()).or_insert_with(BTreeMap::new).insert(
+                    reference.clone(),
+                    CacheUpdate { expected_formula: expected[&reference].clone(), cache },
+                );
+            }
+        }
+    }
+    Ok(updates)
+}
+
+fn formula_cache_cells(
+    xml: &[u8],
+    expected: &FormulaText,
+    validate_cache: bool,
+) -> Result<BTreeMap<String, Option<FormulaCache>>> {
+    let document = Document::parse(std::str::from_utf8(xml)?)?;
+    let mut caches = BTreeMap::new();
+    for cell in document.descendants().filter(|node| node.has_tag_name((MAIN_NS, "c"))) {
+        let Some(reference) = cell.attribute("r") else {
+            continue;
+        };
+        let Some(formula) = cell.children().find(|node| node.has_tag_name((MAIN_NS, "f"))) else {
+            continue;
+        };
+        let formula_text = formula.text().unwrap_or_default();
+        ensure!(
+            expected.get(reference).is_some_and(|text| text == formula_text),
+            "重算候选公式文本或地址不一致：{reference}"
+        );
+        let cache = cell.children().find(|node| node.has_tag_name((MAIN_NS, "v")))
+            .map(|value| FormulaCache {
+                cell_type: Some(cell.attribute("t").unwrap_or("n").to_owned()),
+                value: value.text().unwrap_or_default().to_owned(),
+            });
+        if let Some(cache) = cache.as_ref().filter(|_| validate_cache) {
+            ensure!(
+                match cache.cell_type.as_deref() {
+                    Some("n") => cache.value.parse::<f64>().is_ok_and(f64::is_finite),
+                    Some("b") => matches!(cache.value.as_str(), "0" | "1"),
+                    Some("str" | "e") => true,
+                    _ => false,
+                },
+                "重算候选包含无法安全移植的缓存类型：{reference}"
+            );
+        }
+        ensure!(caches.insert(reference.to_owned(), cache).is_none(), "重算候选公式地址重复：{reference}");
+    }
+    ensure!(caches.len() == expected.len(), "重算候选缺少公式地址");
+    Ok(caches)
+}
+
+fn betteroffice_conversion_cache_updates(
+    original: &[u8],
+    sheets: &[SheetPart],
+    formulas: &BTreeMap<&str, FormulaText>,
+) -> Result<FormulaUpdates> {
+    use betteroffice_xlsx::{CellValue, DateSystem, ErrorValue};
+
+    let mut workbook = BetterOffice::open(original).context("BetterOffice 无法读取转换候选")?;
     let mut now_serial = crate::bo_calc::current_excel_serial();
     if workbook.model().date_system == DateSystem::V1904 {
         now_serial -= 1462.0;
@@ -190,7 +318,10 @@ pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<usize>
     };
     let mut changed = BTreeSet::new();
     for _ in 0..2 {
-        let result = workbook.recalculate_all(options);
+        let (result, retained) = xlsx_calc::engine::with_retained_formula_cache_count(|| {
+            workbook.recalculate_all(options)
+        });
+        ensure!(retained == 0, "BetterOffice 有 {retained} 个公式未重算，保留原缓存");
         ensure!(
             !result.budget_exhausted
                 && result.limited_cells.is_empty()
@@ -205,7 +336,7 @@ pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<usize>
         );
     }
     let mut updates: BTreeMap<String, BTreeMap<String, CacheUpdate>> = BTreeMap::new();
-    for sheet in &sheets {
+    for sheet in sheets {
         let (index, stored) = workbook
             .model()
             .sheets
@@ -253,12 +384,7 @@ pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<usize>
             );
         }
     }
-    let count = updates.values().map(BTreeMap::len).sum();
-    if count != 0 {
-        let output = patch_formula_caches(&original, &formula_parts, &updates)?;
-        publish_recalculated_candidate(path, &original, &output)?;
-    }
-    Ok(count)
+    Ok(updates)
 }
 
 /// Refresh only external-reference formula caches that can be resolved from
@@ -1194,6 +1320,57 @@ mod tests {
     };
     use anyhow::Context;
     use std::collections::HashMap;
+
+    #[test]
+    fn converted_formula_caches_prefer_aspose_and_fall_back_without_losing_the_candidate()
+    -> anyhow::Result<()> {
+        use super::{recalculate_converted_formula_caches, read_formula_cache, read_part};
+        use crate::conversion_engine::{TempDirGuard, unique_temp_dir};
+        use rust_xlsxwriter::{Formula, Workbook};
+        use std::{fs, io::Cursor};
+        use zip::ZipArchive;
+
+        let scratch = TempDirGuard(unique_temp_dir(&std::env::temp_dir().canonicalize()?)?);
+        let vba = b"inert VBA part for verifying unchanged package bytes";
+        let vba_path = scratch.0.join("project.bin");
+        fs::write(&vba_path, vba)?;
+        for (name, formula, expected_engine, expected_cache) in [
+            ("aspose.xlsx", "=SUM(A1:A2)", Some("aspose-rust"), "15"),
+            ("aspose.xlsm", "=SUM(A1:A2)", Some("aspose-rust"), "15"),
+            ("fallback.xlsx", "=RANK(A1,A1:A2,0)", Some("betteroffice"), "2"),
+            ("retain.xlsx", "=RUSTTOOLS_UNKNOWN_FUNCTION(A1)", None, "777"),
+        ] {
+            let path = scratch.0.join(name);
+            let mut workbook = Workbook::new();
+            if name.ends_with(".xlsm") {
+                workbook.add_vba_project(&vba_path)?;
+            }
+            let sheet = workbook.add_worksheet();
+            sheet.write_number(0, 0, 7)?.write_number(1, 0, 8)?;
+            sheet.write_formula(0, 1, Formula::new(formula).set_result("777"))?;
+            workbook.save(&path)?;
+            let original = fs::read(&path)?;
+            let result = recalculate_converted_formula_caches(&path);
+            let output = fs::read(&path)?;
+            if let Some(engine) = expected_engine {
+                let report = result?;
+                assert_eq!(report.engine, engine);
+                assert_eq!(report.updated_caches, 1);
+                assert_eq!(report.fallback_reason.is_some(), engine == "betteroffice");
+            } else {
+                assert!(result.is_err());
+                assert_eq!(output, original);
+            }
+            let mut zip = ZipArchive::new(Cursor::new(output.as_slice()))?;
+            if name.ends_with(".xlsm") {
+                assert_eq!(read_part(&mut zip, "xl/vbaProject.bin")?, vba);
+            }
+            let xml = read_part(&mut zip, "xl/worksheets/sheet1.xml")?;
+            assert_eq!(read_formula_cache(&xml, "B1")?.unwrap().value, expected_cache);
+            assert!(std::str::from_utf8(&xml)?.contains(&format!("<f>{}</f>", &formula[1..])));
+        }
+        Ok(())
+    }
 
     fn links() -> HashMap<(usize, String), CachedLinkSheet> {
         HashMap::from([(

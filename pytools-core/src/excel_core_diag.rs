@@ -23,6 +23,7 @@ pub fn engine_label(engine: EngineId) -> &'static str {
         EngineId::OpenpyxlWorker => "openpyxl",
         EngineId::Composite => "in-memory-composite",
         EngineId::AsposeWorker => "aspose_worker",
+        EngineId::AsposeRust => "aspose_rust",
     }
 }
 

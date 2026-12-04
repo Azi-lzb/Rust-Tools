@@ -9,7 +9,7 @@ use crate::{
     WorkbookFormat,
 };
 use anyhow::{bail, Context, Result};
-use excel_reader::{read_workbook, SheetDump};
+use excel_reader::{read_workbook, read_workbook_sheets, SheetDump, WorkbookDump};
 use serde::Deserialize;
 use std::{
     cell::RefCell,
@@ -828,7 +828,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
             {
                 if inspected_imports.insert(source_workbook) {
                     let profile =
-                        crate::inspect_xlsx_profile(source_workbook).map_err(|error| {
+                        crate::inspect_import_source_profile(source_workbook).map_err(|error| {
                             BackendFailure::failed(format!("inspect ImportRange source: {error:#}"))
                         })?;
                     if !profile.inventory_complete {
@@ -1153,7 +1153,7 @@ impl OutputValidator for OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
-        self.validate_internal(plan, candidate_output, false, false)
+        self.validate_internal(plan, candidate_output, false, false, false)
     }
 }
 
@@ -1171,6 +1171,7 @@ impl OpenpyxlXlsxValidator {
             plan,
             candidate_output,
             adjust_print_areas_for_row_deletions,
+            false,
             false,
         )
         .map(|_| ())
@@ -1210,7 +1211,16 @@ impl OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
-        self.validate_internal(plan, candidate_output, false, true)
+        self.validate_internal(plan, candidate_output, false, true, false)
+    }
+
+    pub fn validate_static_print_import(
+        &self,
+        plan: &ExcelEditPlan,
+        candidate_output: &Path,
+    ) -> Result<()> {
+        self.validate_internal(plan, candidate_output, false, true, true)
+            .map(|_| ())
     }
 
     fn validate_internal(
@@ -1219,12 +1229,13 @@ impl OpenpyxlXlsxValidator {
         candidate_output: &Path,
         adjust_print_areas_for_row_deletions: bool,
         aspose_defaults: bool,
+        static_print: bool,
     ) -> Result<Vec<String>> {
         let source =
             read_workbook(&plan.input).context("read source workbook for openpyxl validation")?;
         let output = read_workbook(candidate_output)
             .context("reopen openpyxl candidate with Calamine/OOXML reader")?;
-        let profile = crate::inspect_xlsx_profile(candidate_output)?;
+        let profile = crate::inspect_ooxml_workbook_profile(candidate_output)?;
         anyhow::ensure!(
             profile.inventory_complete,
             "openpyxl output contains unknown OOXML parts"
@@ -1234,11 +1245,38 @@ impl OpenpyxlXlsxValidator {
             "openpyxl output contains no worksheets"
         );
         validate_sheet_names(&source.sheets, &output.sheets, &plan.operations)?;
+        let mut imports = BTreeMap::<&Path, BTreeSet<&str>>::new();
+        for operation in &plan.operations {
+            if let EditOperation::ImportRange {
+                source_workbook,
+                source_sheet,
+                ..
+            } = operation
+            {
+                imports
+                    .entry(source_workbook)
+                    .or_default()
+                    .insert(source_sheet);
+            }
+        }
+        let imports = imports
+            .into_iter()
+            .map(|(path, names)| {
+                let workbook = read_workbook_sheets(path, &names).with_context(|| {
+                    format!(
+                        "read ImportRange source {} for output validation",
+                        path.display()
+                    )
+                })?;
+                Ok((path, workbook))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         validate_requested_operations(
             &source.sheets,
             &output.sheets,
             &plan.operations,
             !plan.preserve.contains(&PreservationRequirement::Styles),
+            &imports,
         )?;
         validate_calculation_properties(candidate_output, &plan.operations)?;
         let mut notes = Vec::new();
@@ -1249,6 +1287,7 @@ impl OpenpyxlXlsxValidator {
                 plan,
                 candidate_output,
                 is_append_only(plan, &source.sheets)?,
+                static_print,
             )?;
         }
         let array_results = ArrayFormulaResults::read(&plan.input)?;
@@ -1296,7 +1335,7 @@ impl OpenpyxlXlsxValidator {
         )?;
         validate_preserved_formulas(&source.sheets, &output.sheets, plan)?;
         validate_preserved_comments(&source.sheets, &output.sheets, plan)?;
-        validate_preserved_merges(&source.sheets, &output.sheets, plan)?;
+        validate_preserved_merges(&source.sheets, &output.sheets, plan, &imports)?;
         validate_preserved_ooxml_metadata_internal(
             &plan.input,
             candidate_output,
@@ -2155,16 +2194,20 @@ fn per_sheet_entries_match<T: PartialEq>(source: &[(String, T)], output: &[(Stri
     })
 }
 
-// Only the .rels part owned by a deliberately deleted worksheet is exempt.
-// Workbook/package and every surviving sheet relationship remain protected.
+// A deleted worksheet loses its private relationships and its workbook link.
+// Package links and links belonging to surviving worksheets still apply.
 fn relationships_for_surviving_sheets(
     source: &[(String, Vec<CanonicalXmlElement>)],
     parts: &BTreeMap<String, String>,
     deleted: &BTreeMap<String, String>,
 ) -> Vec<(String, Vec<CanonicalXmlElement>)> {
-    let removed = deleted
+    let removed_parts = deleted
         .keys()
         .filter_map(|name| parts.get(name))
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let removed_relationship_parts = removed_parts
+        .iter()
         .filter_map(|part| {
             let (parent, file) = part.rsplit_once('/')?;
             Some(format!("{parent}/_rels/{file}.rels"))
@@ -2172,8 +2215,26 @@ fn relationships_for_surviving_sheets(
         .collect::<BTreeSet<_>>();
     source
         .iter()
-        .filter(|(part, _)| !removed.contains(part))
-        .cloned()
+        .filter(|(part, _)| !removed_relationship_parts.contains(part))
+        .map(|(part, entries)| {
+            let retained = entries
+                .iter()
+                .filter(|entry| {
+                    if part != "xl/_rels/workbook.xml.rels" {
+                        return true;
+                    }
+                    let is_worksheet = entry.attributes.iter().any(|(_, name, value)| {
+                        name == "Type" && value.ends_with("/relationships/worksheet")
+                    });
+                    let points_to_deleted = entry.attributes.iter().any(|(_, name, value)| {
+                        name == "Target" && removed_parts.contains(value.as_str())
+                    });
+                    !(is_worksheet && points_to_deleted)
+                })
+                .cloned()
+                .collect();
+            (part.clone(), retained)
+        })
         .collect()
 }
 
@@ -3187,6 +3248,7 @@ fn validate_requested_operations(
     sheets: &[SheetDump],
     operations: &[EditOperation],
     ignore_date_format: bool,
+    imports: &BTreeMap<&Path, WorkbookDump>,
 ) -> Result<()> {
     let by_name: BTreeMap<_, _> = sheets
         .iter()
@@ -3278,12 +3340,8 @@ fn validate_requested_operations(
                 hide_zero,
                 ..
             } => {
-                let imported = read_workbook(source_workbook).with_context(|| {
-                    format!(
-                        "read ImportRange source {} for output validation",
-                        source_workbook.display()
-                    )
-                })?;
+                let imported = imports.get(source_workbook.as_path())
+                    .context("ImportRange source was not read for output validation")?;
                 validate_range_copy(
                     &imported.sheets,
                     sheets,
@@ -3366,6 +3424,7 @@ fn validate_umya_readback(
     plan: &ExcelEditPlan,
     candidate_output: &Path,
     append_only: bool,
+    static_print: bool,
 ) -> Result<Vec<String>> {
     let source = if plan.preserve.contains(&PreservationRequirement::Styles) {
         Some(crate::open_xlsx(&plan.input).context("open source workbook for style readback")?)
@@ -3381,7 +3440,7 @@ fn validate_umya_readback(
     };
 
     if plan.preserve.contains(&PreservationRequirement::Styles) {
-        let expected_styles = expected_import_styles(plan)?;
+        let expected_styles = expected_import_styles(plan, static_print)?;
         for ((sheet_name, address), expected) in expected_styles {
             let actual = style_at(&output, &sheet_name, &address)?;
             anyhow::ensure!(
@@ -4067,10 +4126,25 @@ fn read_local_print_area(path: &Path, sheet_name: &str) -> Result<Option<String>
 
 fn expected_import_styles(
     plan: &ExcelEditPlan,
+    static_print: bool,
 ) -> Result<BTreeMap<(String, String), umya_spreadsheet::Style>> {
     let mut styles = BTreeMap::new();
-    let mut normalized_import_sources: BTreeMap<PathBuf, NormalizedImportStyleSource> =
-        BTreeMap::new();
+    let mut import_sheets = BTreeMap::<&Path, BTreeSet<&str>>::new();
+    for operation in &plan.operations {
+        if let EditOperation::ImportRange {
+            source_workbook,
+            source_sheet,
+            style_mode: RangeStyleMode::Basic | RangeStyleMode::Full,
+            ..
+        } = operation
+        {
+            import_sheets
+                .entry(source_workbook)
+                .or_default()
+                .insert(source_sheet);
+        }
+    }
+    let mut normalized_import_sources = BTreeMap::<&Path, NormalizedImportStyleSource>::new();
     for operation in &plan.operations {
         let EditOperation::ImportRange {
             source_workbook: import_path,
@@ -4080,6 +4154,7 @@ fn expected_import_styles(
             target_start,
             style_mode,
             copy_merges,
+            materialize_blank_cells,
             ..
         } = operation
         else {
@@ -4088,23 +4163,29 @@ fn expected_import_styles(
         if *style_mode == RangeStyleMode::None {
             continue;
         }
-        if !normalized_import_sources.contains_key(import_path) {
+        if !normalized_import_sources.contains_key(import_path.as_path()) {
             let normalized = ScratchFile::create(&std::env::temp_dir(), "style-source-xlsx")?;
-            let probe_cells = materialize_implicit_style_zero(import_path, normalized.path())?;
+            let names = &import_sheets[import_path.as_path()];
+            let probe_cells =
+                materialize_implicit_style_zero(import_path, normalized.path(), Some(names))?;
+            let workbook = crate::open_xlsx(normalized.path()).with_context(|| {
+                format!("open ImportRange styles from {}", import_path.display())
+            })?;
             normalized_import_sources.insert(
-                import_path.clone(),
+                import_path,
                 NormalizedImportStyleSource {
-                    file: normalized,
+                    workbook,
                     probe_cells,
                 },
             );
         }
         let normalized_source = normalized_import_sources
-            .get(import_path)
+            .get(import_path.as_path())
             .context("normalized ImportRange style source missing")?;
-        let normalized_path = normalized_source.file.path();
-        let imported = crate::open_xlsx(normalized_path)
-            .with_context(|| format!("open ImportRange styles from {}", import_path.display()))?;
+        let imported = &normalized_source.workbook;
+        let worksheet = imported
+            .sheet_by_name(source_sheet)
+            .with_context(|| format!("ImportRange source sheet {source_sheet:?} missing"))?;
         let (min_row, min_col, max_row, max_col) = parse_range(source_range)?;
         let (target_row, target_col) = parse_cell(target_start)?;
         for row in min_row..=max_row {
@@ -4115,9 +4196,6 @@ fn expected_import_styles(
                     column_letters(target_col + column - min_col),
                     target_row + row - min_row
                 );
-                let worksheet = imported.sheet_by_name(source_sheet).with_context(|| {
-                    format!("ImportRange source sheet {source_sheet:?} missing")
-                })?;
                 // A merged range is rendered from its anchor cell. Some Rust
                 // readers expose the anchor's style on merged members even
                 // when the source OOXML stores no direct style there, while
@@ -4129,20 +4207,23 @@ fn expected_import_styles(
                     continue;
                 }
                 let style = if worksheet.cell(source_cell.as_str()).is_none() {
+                    if static_print && !materialize_blank_cells {
+                        continue;
+                    }
                     let probe = normalized_source
                         .probe_cells
                         .get(source_sheet)
                         .with_context(|| {
                             format!("XF0 probe for source sheet {source_sheet:?} missing")
                         })?;
-                    style_at(&imported, source_sheet, probe)?
+                    style_at(imported, source_sheet, probe)?
                 } else {
-                    style_at(&imported, source_sheet, &source_cell)?
+                    style_at(imported, source_sheet, &source_cell)?
                 };
                 styles.insert(
                     (target_sheet.clone(), target_cell),
                     project_import_style_for_openpyxl_merge(
-                        &imported,
+                        imported,
                         worksheet,
                         &source_cell,
                         &style,
@@ -4228,13 +4309,14 @@ fn is_merged_non_anchor(sheet: &umya_spreadsheet::Worksheet, address: &str) -> b
 /// absent source cells the probe reads the direct cell style used by the
 /// openpyxl worker; row/column dimensions remain separate worksheet objects.
 struct NormalizedImportStyleSource {
-    file: ScratchFile,
+    workbook: umya_spreadsheet::Workbook,
     probe_cells: BTreeMap<String, String>,
 }
 
 fn materialize_implicit_style_zero(
     source: &Path,
     output: &Path,
+    selected: Option<&BTreeSet<&str>>,
 ) -> Result<BTreeMap<String, String>> {
     let worksheet_parts = worksheet_parts_by_name(source)?;
     let mut input = zip::ZipArchive::new(File::open(source)?)?;
@@ -4252,22 +4334,21 @@ fn materialize_implicit_style_zero(
             continue;
         }
 
-        writer.start_file(name.clone(), options)?;
-        if worksheet_parts.values().any(|part| part == &name) {
+        let sheet = worksheet_parts.iter().find(|(sheet, part)| {
+            *part == &name && selected.is_none_or(|sheets| sheets.contains(sheet.as_str()))
+        });
+        if let Some((sheet_name, _)) = sheet {
+            writer.start_file(name.clone(), options)?;
             let mut xml = Vec::new();
             entry.read_to_end(&mut xml)?;
             let xml = std::str::from_utf8(&xml)
                 .with_context(|| format!("worksheet part {name} is not UTF-8"))?;
             let normalized = materialize_implicit_style_zero_cells(xml)?;
             let (normalized, probe) = append_xf_zero_probe(&normalized)?;
-            let sheet_name = worksheet_parts
-                .iter()
-                .find_map(|(sheet, part)| (part == &name).then_some(sheet.clone()))
-                .context("worksheet part has no workbook sheet identity")?;
-            probe_cells.insert(sheet_name, probe);
+            probe_cells.insert(sheet_name.clone(), probe);
             writer.write_all(normalized.as_bytes())?;
         } else {
-            std::io::copy(&mut entry, &mut writer)?;
+            writer.raw_copy_file(entry)?;
         }
     }
     writer.finish()?;
@@ -4643,11 +4724,15 @@ fn materialize_implicit_style_zero_cells(xml: &str) -> Result<String> {
     if insertions.is_empty() {
         return Ok(xml.to_owned());
     }
-    insertions.sort_unstable_by(|left, right| right.cmp(left));
-    let mut patched = bytes.to_vec();
+    insertions.sort_unstable();
+    let mut patched = Vec::with_capacity(bytes.len() + insertions.len() * 6);
+    let mut start = 0;
     for insertion in insertions {
-        patched.splice(insertion..insertion, b" s=\"0\"".iter().copied());
+        patched.extend_from_slice(&bytes[start..insertion]);
+        patched.extend_from_slice(b" s=\"0\"");
+        start = insertion;
     }
+    patched.extend_from_slice(&bytes[start..]);
     String::from_utf8(patched).context("patched worksheet XML is not UTF-8")
 }
 
@@ -5447,6 +5532,7 @@ fn validate_preserved_merges(
     source: &[SheetDump],
     output: &[SheetDump],
     plan: &ExcelEditPlan,
+    imports: &BTreeMap<&Path, WorkbookDump>,
 ) -> Result<()> {
     if !plan
         .preserve
@@ -5499,12 +5585,8 @@ fn validate_preserved_merges(
         else {
             continue;
         };
-        let imported = read_workbook(source_workbook).with_context(|| {
-            format!(
-                "read ImportRange source {} for merge validation",
-                source_workbook.display()
-            )
-        })?;
+        let imported = imports.get(source_workbook.as_path())
+            .context("ImportRange source was not read for merge validation")?;
         let imported_sheet = imported
             .sheets
             .iter()
@@ -6418,7 +6500,7 @@ mod tests {
         )
         .is_err());
         candidate.merges.clear();
-        assert!(validate_preserved_merges(&[source], &[candidate], &plan).is_err());
+        assert!(validate_preserved_merges(&[source], &[candidate], &plan, &BTreeMap::new()).is_err());
         Ok(())
     }
 
@@ -7966,7 +8048,7 @@ mod tests {
         let explicit_style_zero =
             ScratchFile::create(&std::env::temp_dir(), "explicit-xf0-reader-copy")?;
         let probes =
-            materialize_implicit_style_zero(styled_source.path(), explicit_style_zero.path())?;
+            materialize_implicit_style_zero(styled_source.path(), explicit_style_zero.path(), None)?;
         let normalized_umya = crate::open_xlsx(explicit_style_zero.path())?;
         let normalized_style = style_at(&normalized_umya, "Sheet1", "K5")?;
         assert_eq!(
@@ -8022,7 +8104,7 @@ mod tests {
             preserve: BTreeSet::new(),
             drop_allowed: BTreeMap::new(),
         };
-        let expected = expected_import_styles(&plan)?;
+        let expected = expected_import_styles(&plan, false)?;
         assert_eq!(
             expected[&(String::from("Target"), String::from("A1"))]
                 .alignment()

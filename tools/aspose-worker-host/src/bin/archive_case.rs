@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Convert" => backend.convert(&request)?,
             "Import" => backend.modify(&ModifyRequest {
                 workbook: request,
-                operations: vec![WorkbookOperation::EditPlanOperation { operation: json!({
+                operations: vec![WorkbookOperation::EditPlanOperation { write_mode: None, operation: json!({
                     "operation":"import_range", "source_workbook":imported, "source_sheet":"Data",
                     "source_range":"A1:A2", "target_sheet":"Data", "target_start":"D3",
                     "copy_values":true, "copy_formulas":false,"style_mode":"none","copy_comments":false,

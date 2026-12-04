@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/excel-aspose",
+    "crates/aspose-rea-xlsx",
+    "crates/aspose-rea-biff",
     "crates/excel-reader",
     "crates/excel-writer",
     "crates/excel-xls-simple",
@@ -12,6 +14,7 @@ members = [
 ]
 # vendor 修改版不作为成员（依赖图独立），仅通过 [patch.crates-io] 生效。
 exclude = [
+    "crates/aspose-rea-biff/vendor/calamine-report475",
     "vendor/betteroffice-xlsx-model",
     "vendor/betteroffice-xlsx-calc",
     "benchmark/excel-modify-engine",

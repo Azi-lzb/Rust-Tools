@@ -1,22 +1,16 @@
-//! Use a validated report-475 conversion build and restore VBA for XLSM
+//! Use the linked BIFF8 converter and restore VBA for XLSM
 //! before publishing.
 
 use anyhow::{Result, ensure};
 use std::path::Path;
 
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) use platform::ConverterSession;
+pub(crate) use platform::prepare;
 
-pub(crate) fn convert(
-    input: &Path,
-    output: &Path,
-    source: &str,
-    target: &str,
-    runtime: &mut crate::conversion_engine::ConversionRuntime,
-) -> Result<String> {
+pub(crate) fn convert(input: &Path, output: &Path, source: &str, target: &str) -> Result<String> {
     ensure!(
         source == "xls" && matches!(target, "xlsx" | "xlsm"),
-        "UNSUPPORTED: 独立 Rust 转换仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
+        "UNSUPPORTED: ASPOSE RUST 仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
     );
     ensure!(
         output
@@ -26,137 +20,77 @@ pub(crate) fn convert(
     );
     #[cfg(any(windows, target_os = "linux"))]
     {
-        platform::convert(input, output, target, &runtime.independent_xls)
+        prepare(input, output, target, None)?
+            .publish(input, output)
+            .map(|report| report.to_string())
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (input, runtime);
-        anyhow::bail!("该功能需要外部引擎: 当前平台没有经验证的独立 Rust XLS 转换器")
+        let _ = input;
+        anyhow::bail!("UNSUPPORTED: ASPOSE RUST 直连转换只支持 Windows 和 Linux")
     }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
 mod platform {
-    use crate::conversion::XLS_INDEPENDENT_ENGINE;
+    use crate::conversion::XLS_LINKED_ENGINE;
     use crate::conversion_engine::{TempDirGuard, unique_temp_dir};
-    use crate::file_commit::{create_target_from_candidate, sha256_file, verify_planning_snapshot};
-    use anyhow::{Context, Result, bail, ensure};
+    use crate::file_commit::{
+        create_target_from_validated_candidate, sha256_file, verify_planning_snapshot,
+    };
+    use anyhow::{Context, Result, ensure};
+    use serde_json::{Value, json};
     use std::{
         env, fs,
         path::{Path, PathBuf},
-        process::{Command, Stdio},
-        sync::{Arc, Mutex},
-        thread,
-        time::{Duration, Instant},
+        time::Instant,
     };
-    #[cfg(windows)]
-    use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
-    #[cfg(target_os = "linux")]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(windows)]
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-    #[cfg(windows)]
-    const CONVERTER_NAME: &str = "xlsx-research.exe";
-    #[cfg(target_os = "linux")]
-    const CONVERTER_NAME: &str = "xlsx-research";
-    #[cfg(windows)]
-    const CONVERTER_SHA256: &str =
-        "76cd36ff4581bc4f0ff46725cabeb467bc7fdbeeac070615eaa6a52eeefac26e";
-    #[cfg(windows)]
-    const OPTIMIZED_CONVERTER_SHA256: &str =
-        "48d82caf6348b8c96e2a141a6cb1dbc54f8d4f8fc9c5dd1637c4858bdfa55ac0";
-    #[cfg(target_os = "linux")]
-    const CONVERTER_SHA256: &str =
-        "16ba45e0b57ae890d7aa38ab65135454801cd4dc8b833072806e58a6365952dc";
-    #[cfg(target_os = "linux")]
-    const OPTIMIZED_CONVERTER_SHA256: &str =
-        "c082d09224e86a2fc7fcd4d8583dfbc71a28d292a73006a0a30dd2eb36f533d5";
-    const CONVERTER_TIMEOUT: Duration = Duration::from_secs(300);
-    #[cfg(windows)]
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const LINKED_SOURCE_SHA256: &str =
+        "65749264f3d31ca1d8e32b254d9399eed0d906f7d90c07efe674ab73ef6ebb9e";
 
-    #[derive(Clone, Default)]
-    pub(crate) struct ConverterSession(Arc<Mutex<Option<Arc<VerifiedConverter>>>>);
+    pub(crate) struct PreparedConversion {
+        candidate: PathBuf,
+        source_hash: String,
+        validated_sha256: String,
+        report: Value,
+        notices: Vec<String>,
+        publication_started: Instant,
+        _scratch: TempDirGuard,
+    }
 
-    impl ConverterSession {
-        fn converter(&self) -> Result<(Arc<VerifiedConverter>, bool)> {
-            let mut saved = self.0.lock().map_err(|_| anyhow::anyhow!("独立转换器会话锁不可用"))?;
-            if let Some(converter) = saved.as_ref() {
-                return Ok((Arc::clone(converter), true));
-            }
-            let converter = Arc::new(VerifiedConverter::start()?);
-            *saved = Some(Arc::clone(&converter));
-            Ok((converter, false))
+    impl PreparedConversion {
+        pub(crate) fn publish(mut self, input: &Path, output: &Path) -> Result<Value> {
+            verify_planning_snapshot(input, Some(&self.source_hash))?;
+            let publication = create_target_from_validated_candidate(
+                &self.candidate,
+                output,
+                &self.validated_sha256,
+            )?;
+            self.notices.extend(publication.cleanup_warning);
+            self.report["notices"] = json!(self.notices);
+            self.report["phase_elapsed_ms"]["publication"] =
+                json!(self.publication_started.elapsed().as_secs_f64() * 1000.0);
+            Ok(self.report)
         }
     }
 
-    struct VerifiedConverter {
-        executable: PathBuf,
-        sha256: String,
-        // Release the lock before the directory guard removes the executable.
-        #[cfg(windows)]
-        _read_lock: fs::File,
-        directory: TempDirGuard,
-    }
-
-    impl VerifiedConverter {
-        fn start() -> Result<Self> {
-            let source = match env::var_os("RUSTTOOLS_XLS_CONVERTER_EXE") {
-                Some(path) => PathBuf::from(path),
-                None => env::current_exe()?
-                    .with_file_name("workers")
-                    .join("xls-converter")
-                    .join(CONVERTER_NAME),
-            };
-            ensure!(
-                source.is_absolute() && source.is_file(),
-                "该功能需要外部引擎: 请通过 RUSTTOOLS_XLS_CONVERTER_EXE 设置本平台已验证的 ASPOSE RUST CLI 绝对路径"
-            );
-            let directory = TempDirGuard(unique_temp_dir(&env::temp_dir().canonicalize()?)?);
-            #[cfg(target_os = "linux")]
-            fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o700))?;
-            let executable = directory.0.join(CONVERTER_NAME);
-            fs::copy(&source, &executable).context("复制独立 Rust XLS 转换器失败")?;
-            #[cfg(target_os = "linux")]
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o500))?;
-            // Keep the verified file open without write/delete sharing for
-            // the entire batch. The loader and hash reader can both read it.
-            #[cfg(windows)]
-            let read_lock = fs::File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(&executable)
-                .context("锁定独立 Rust XLS 转换器副本失败")?;
-            let sha256 = sha256_file(&executable)?;
-            ensure!(
-                sha256 == CONVERTER_SHA256 || sha256 == OPTIMIZED_CONVERTER_SHA256,
-                "该功能需要外部引擎: 独立 Rust XLS 转换器 SHA-256 与已登记的报告 475 构建不符"
-            );
-            Ok(Self {
-                executable,
-                sha256,
-                #[cfg(windows)]
-                _read_lock: read_lock,
-                directory,
-            })
-        }
-    }
-
-    pub(super) fn convert(
+    pub(crate) fn prepare(
         input: &Path,
         output: &Path,
         target: &str,
-        session: &ConverterSession,
-    ) -> Result<String> {
+        expected_source_hash: Option<&str>,
+    ) -> Result<PreparedConversion> {
         let started = Instant::now();
-        let (converter, converter_session_reused) = session.converter()?;
-        let scratch = TempDirGuard(unique_temp_dir(&converter.directory.0)?);
-        let source_hash = sha256_file(input)?;
+        let scratch = TempDirGuard(unique_temp_dir(&env::temp_dir().canonicalize()?)?);
+        let source_hash = match expected_source_hash {
+            Some(hash) => hash.to_owned(),
+            None => sha256_file(input)?,
+        };
         let staged_input = scratch
             .0
             .join(input.file_name().context("XLS 输入缺少文件名")?);
-        // Separate generated files from the source copy and worker executable.
+        // Separate generated files from the source copy.
         let candidate_dir = scratch.0.join("output");
         fs::create_dir(&candidate_dir)?;
         let candidate = candidate_dir.join(output.file_name().context("输出缺少文件名")?);
@@ -176,34 +110,9 @@ mod platform {
         ensure!(format == target, "UNSUPPORTED: XLS 不含可保留的 VBA，请输出 XLSX");
 
         let converter_started = Instant::now();
-        let mut command = Command::new(&converter.executable);
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = command
-            .arg("convert-xls")
-            .arg(&staged_input)
-            .arg(&converted)
-            .current_dir(&scratch.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("启动独立 Rust XLS 转换器失败")?;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if converter_started.elapsed() < CONVERTER_TIMEOUT => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                result => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    result.context("读取独立 Rust XLS 转换器退出状态失败")?;
-                    bail!("独立 Rust XLS 转换器超时（300 秒）");
-                }
-            }
-        };
-        ensure!(status.success(), "独立 Rust XLS 转换失败（{status}）");
+        std::panic::catch_unwind(|| aspose_rea_biff::convert_xls_to_xlsx_quiet(&staged_input, &converted))
+            .map_err(|_| anyhow::anyhow!("ASPOSE RUST 直连转换发生内部异常"))?
+            .context("ASPOSE RUST 直连转换失败")?;
         let validation_started = Instant::now();
         let source_sheets = excel_reader::verify_readable_workbook(&staged_input)?;
         let candidate_sheets = excel_reader::verify_readable_workbook(&converted)
@@ -223,15 +132,11 @@ mod platform {
         let restored_tables = excel_xls_simple::attach_legacy_tables(&staged_input, &candidate)?;
         let recalculation_started = Instant::now();
         let recalculation = match crate::xls_simple_recalc::recalculate_converted_formula_caches(&candidate) {
-            Ok(updated) => serde_json::json!({
-                "engine": "betteroffice",
-                "status": "completed",
-                "updated_caches": updated,
-            }),
+            Ok(recalculation) => json!(recalculation),
             Err(error) => {
-                notices.push(format!("BetterOffice 重算未应用，保留原有缓存：{error:#}"));
+                notices.push(format!("转换后重算未应用，保留原有缓存：{error:#}"));
                 serde_json::json!({
-                    "engine": "betteroffice",
+                    "engine": Value::Null,
                     "status": "retained_source_caches",
                     "updated_caches": 0,
                 })
@@ -239,14 +144,17 @@ mod platform {
         };
         let publication_started = Instant::now();
         verify_planning_snapshot(&staged_input, Some(&source_hash))?;
-        verify_planning_snapshot(input, Some(&source_hash))?;
-        let publication = create_target_from_candidate(&candidate, output)?;
-        notices.extend(publication.cleanup_warning);
-        Ok(serde_json::json!({
-            "engine": XLS_INDEPENDENT_ENGINE,
+        // Validate the final bytes before crossing the fallback boundary.
+        let validated_sha256 = sha256_file(&candidate)?;
+        excel_reader::verify_readable_workbook(&candidate)
+            .context("ASPOSE RUST 直连候选无法读回")?;
+        let report = json!({
+            "engine": XLS_LINKED_ENGINE,
             "status": "converted",
-            "converter_sha256": converter.sha256,
-            "converter_session_reused": converter_session_reused,
+            "transport": "in_process",
+            "converter_sha256": Value::Null,
+            "converter_source_sha256": LINKED_SOURCE_SHA256,
+            "converter_session_reused": false,
             "vba_preserved": target == "xlsm",
             "corrected_formulas": corrected_formulas,
             "restored_tables": restored_tables,
@@ -256,10 +164,16 @@ mod platform {
                 "converter": (validation_started - converter_started).as_secs_f64() * 1000.0,
                 "validation_and_preservation": (recalculation_started - validation_started).as_secs_f64() * 1000.0,
                 "recalculation": (publication_started - recalculation_started).as_secs_f64() * 1000.0,
-                "publication": publication_started.elapsed().as_secs_f64() * 1000.0,
             },
-            "notices": notices,
+        });
+        Ok(PreparedConversion {
+            candidate,
+            source_hash,
+            validated_sha256,
+            report,
+            notices,
+            publication_started,
+            _scratch: scratch,
         })
-        .to_string())
     }
 }

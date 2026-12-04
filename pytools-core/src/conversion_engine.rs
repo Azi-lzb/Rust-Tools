@@ -46,8 +46,6 @@ const WPS_NATIVE_FILE_FORMAT_MIN: i32 = 65_521;
 /// State scoped to one user conversion request or batch.
 pub struct ConversionRuntime {
     pub(crate) aspose_converter: Option<crate::aspose_conversion::AsposeConversionSession>,
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) independent_xls: crate::independent_xls::ConverterSession,
     pub(crate) aspose_document_converter: Option<crate::aspose_documents::AsposeDocumentSession>,
     validation_execution: crate::aspose_integration::ValidationExecution,
     aspose_calculator: Option<crate::aspose_integration::AsposeCalculationSession>,
@@ -64,8 +62,6 @@ impl Default for ConversionRuntime {
     fn default() -> Self {
         Self {
             aspose_converter: None,
-            #[cfg(any(windows, target_os = "linux"))]
-            independent_xls: Default::default(),
             aspose_document_converter: None,
             validation_execution: crate::aspose_integration::ValidationExecution::default(),
             aspose_calculator: None,
@@ -468,24 +464,22 @@ fn copy_template_regions(
                 !dependency_sheets.is_empty(),
                 "OOXML 请求 Openpyxl 回退，但没有找到缺失的辅助工作表"
             );
-            if let Err(fallback) = ConversionRuntime::import_validation_dependencies_openpyxl(
+            let engine = ConversionRuntime::import_validation_dependencies(
                 template,
                 source_copy,
                 &dependency_sheets,
-            ) {
-                return Err(anyhow!(
-                    "OOXML 定点复制辅助表失败：{primary:#}；受保护的 Openpyxl 回退也未通过：{fallback:#}"
-                ));
-            }
+                None,
+            )
+            .with_context(|| format!("OOXML 定点复制辅助表失败：{primary:#}"))?;
             let mut copied = ooxml_patch::copy_cell_region(template, source_copy, copy_requests)
                 .with_context(|| {
                     format!(
-                        "Openpyxl 已补装辅助表，但随后用 OOXML 复制校验区域公式失败（模板：{}）",
+                        "{engine} 已补装辅助表，但随后用 OOXML 复制校验区域公式失败（模板：{}）",
                         template.display()
                     )
                 })?;
             copied.sheets_copied = dependency_sheets;
-            Ok((copied, "Openpyxl 回退 + OOXML".to_owned()))
+            Ok((copied, format!("{engine} 回退 + OOXML")))
         }
         Err(error) => Err(error).with_context(|| {
             format!(
@@ -523,11 +517,16 @@ impl ConversionRuntime {
                 config.fallback_com = false;
                 config.fallback_libreoffice = false;
             }
-            ValidationCalcMode::Com | ValidationCalcMode::Aspose => {
+            ValidationCalcMode::Com | ValidationCalcMode::Aspose | ValidationCalcMode::AsposeRust => {
                 config.enabled = false;
             }
         }
         config
+    }
+
+    pub(crate) fn validation_prefers_aspose_rust(&self, betteroffice_enabled: bool) -> bool {
+        self.validation_execution.mode == crate::aspose_integration::ValidationCalcMode::Auto
+            && betteroffice_enabled
     }
 
     /// Run the dedicated 5-1 legacy XLS operation through Excel/WPS COM.
@@ -1005,7 +1004,15 @@ impl ConversionRuntime {
         regions: &[NamedValidationRegionRequest],
         prepared: &PreparedValidationCopy,
     ) -> Result<NamedValidationCalculation> {
-        if std::env::var_os("PYTOOLS_CONVERT_ENGINES_DISABLED").is_some() {
+        if self.validation_prefers_aspose_rust(self.validation_bo_config().enabled) {
+            match recalculate_named_validation_with_rust(source_copy, regions, prepared) {
+                Err(error) if error.is::<AsposeRustRecalcRefusal>() => {}
+                result => return result,
+            }
+        }
+        if self.validation_execution.mode != crate::aspose_integration::ValidationCalcMode::AsposeRust
+            && std::env::var_os("PYTOOLS_CONVERT_ENGINES_DISABLED").is_some()
+        {
             bail!("校验区域计算需要 Excel/WPS COM 或 LibreOffice；当前环境已禁用外部引擎");
         }
         self.compute_prepared_copy(source_copy, regions, prepared, None)
@@ -1050,7 +1057,12 @@ impl ConversionRuntime {
         prepared: &PreparedValidationCopy,
         forced_fallback: Option<String>,
     ) -> Result<NamedValidationCalculation> {
-        if self.validation_execution.mode == crate::aspose_integration::ValidationCalcMode::Aspose {
+        use crate::aspose_integration::ValidationCalcMode;
+        if self.validation_execution.mode == ValidationCalcMode::AsposeRust {
+            ensure!(forced_fallback.is_none(), "ASPOSE RUST 显式重算不接受回退请求");
+            return recalculate_named_validation_with_rust(source_copy, regions, prepared);
+        }
+        if self.validation_execution.mode == ValidationCalcMode::Aspose {
             ensure!(
                 forced_fallback.is_none(),
                 "强制 Aspose 模式不能接收其他引擎的回退请求"
@@ -1181,63 +1193,42 @@ impl ConversionRuntime {
         }
     }
 
-    /// Use the existing Openpyxl plan executor only when the narrow OOXML
-    /// worksheet copier cannot carry an auxiliary sheet relationship. The
-    /// target here is already an isolated working copy; the backend still
-    /// creates and validates a separate candidate, and its merged-payload
-    /// preflight refuses workbooks that Openpyxl would alter lossily.
-    fn import_validation_dependencies_openpyxl(
+    /// Import missing dependency sheets into the isolated calculation workbook.
+    fn import_validation_dependencies(
         template: &Path,
         working_copy: &Path,
         dependency_sheets: &[String],
-    ) -> Result<()> {
-        let binary =
-            std::env::current_exe().context("定位 rustTools 程序以解析 Openpyxl 运行时")?;
-        let config = OpenpyxlWorkerConfig::resolve_runtime(&binary, "pytools")
-            .context("解析随包 Openpyxl Worker 运行时")?;
-        Self::import_validation_dependencies_with_config(
-            template,
-            working_copy,
-            dependency_sheets,
-            config,
-        )
-    }
-
-    fn import_validation_dependencies_with_config(
-        template: &Path,
-        working_copy: &Path,
-        dependency_sheets: &[String],
-        config: OpenpyxlWorkerConfig,
-    ) -> Result<()> {
+        openpyxl_config: Option<OpenpyxlWorkerConfig>,
+    ) -> Result<&'static str> {
         ensure!(
             !dependency_sheets.is_empty(),
-            "Openpyxl 回退没有需要补装的辅助表"
+            "没有需要补装的辅助表"
         );
         ensure!(
             template.extension().and_then(|value| value.to_str()) == Some("xlsx")
                 && working_copy.extension().and_then(|value| value.to_str()) == Some("xlsx"),
-            "受保护的 Openpyxl 辅助表回退目前仅支持 .xlsx 模板和工作副本"
+            "受保护的辅助表回退目前仅支持 .xlsx 模板和工作副本"
         );
 
-        let template_dump = read_workbook(template).context("Openpyxl 回退读取模板工作簿")?;
+        let template_dump = read_workbook(template).context("读取辅助表模板工作簿")?;
         let target_profile = excel_editor::inspect_xlsx_profile(working_copy)
-            .context("Openpyxl 回退检查工作副本 OOXML 结构")?;
+            .context("检查辅助表目标副本 OOXML 结构")?;
         ensure!(
             target_profile.format == WorkbookFormat::Xlsx && target_profile.inventory_complete,
-            "Openpyxl 回退要求工作副本为结构清单完整的 .xlsx 工作簿"
+            "辅助表回退要求工作副本为结构清单完整的 .xlsx 工作簿"
         );
 
-        let mut operations = Vec::new();
+        let mut operations: Vec<_> = dependency_sheets
+            .iter()
+            .map(|name| EditOperation::CreateSheet { name: name.clone() })
+            .collect();
         for sheet_name in dependency_sheets {
             let source_sheet = template_dump
                 .sheets
                 .iter()
                 .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name))
-                .with_context(|| format!("Openpyxl 回退模板缺少辅助工作表 {sheet_name:?}"))?;
+                .with_context(|| format!("模板缺少辅助工作表 {sheet_name:?}"))?;
             let source_range = sheet_used_range(source_sheet);
-            operations.push(EditOperation::CreateSheet {
-                name: sheet_name.clone(),
-            });
             operations.push(EditOperation::ImportRange {
                 source_workbook: template.to_path_buf(),
                 source_sheet: source_sheet.name.clone(),
@@ -1281,11 +1272,13 @@ impl ConversionRuntime {
         .into_iter()
         .collect();
         let request_id = format!(
-            "validation-openpyxl-{}-{}",
+            "validation-dependencies-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let output = unique_validation_fallback_output(working_copy)?;
+        let candidate_directory = unique_validation_fallback_directory(working_copy)?;
+        let _candidate_cleanup = TempDirGuard(candidate_directory.clone());
+        let output = candidate_directory.join("candidate.xlsx");
         let plan = ExcelEditPlan {
             request_id,
             input: working_copy.to_path_buf(),
@@ -1296,40 +1289,73 @@ impl ConversionRuntime {
             preserve: preserve.clone(),
             drop_allowed: Default::default(),
         };
-        plan.validate().context("校验 Openpyxl 辅助表回退计划")?;
+        plan.validate().context("校验辅助表回退计划")?;
 
-        let platform = crate::inplace_edit::platform_id();
-        let capability = BackendCapability {
-            engine: EngineId::OpenpyxlWorker,
-            status: CapabilityStatus::Passed,
-            format: WorkbookFormat::Xlsx,
-            operations: plan.operations.iter().map(EditOperation::kind).collect(),
-            supported_features: target_profile.features_present,
-            preserved: preserve,
-            platform: platform.clone(),
-            evidence: Some(CapabilityEvidence {
-                sample_id: "named-validation-auxiliary-sheet-fallback".to_owned(),
-                report_path: "pytools-core/src/conversion_engine.rs".to_owned(),
-                adapter_version: format!("pytools/{}", env!("CARGO_PKG_VERSION")),
-                engine_version: "bundled openpyxl worker".to_owned(),
-                platform: platform.clone(),
-            }),
-        };
         let original_hash = crate::file_commit::sha256_file(working_copy)?;
-        let execution = match crate::edit_plan::apply_plan_with_openpyxl_config(
-            &plan, capability, config, &platform,
-        ) {
-            Ok(execution) => execution,
-            Err(error) => {
-                let _ = fs::remove_file(&output);
-                return Err(error).context("通过 Openpyxl 受保护回退复制模板辅助工作表");
+        let linked_execution = if crate::aspose_edit::rust_editing_available() && openpyxl_config.is_none() {
+            use crate::excel_edit_router::{
+                RouteConfig, RouteMode, execute_candidate_with_route_config,
+            };
+            use excel_editor::ExcelModifierErrorKind;
+            match execute_candidate_with_route_config(
+                &plan,
+                &RouteConfig::new(RouteMode::AsposeRustOnly),
+            ) {
+                Ok(report) => Some(report),
+                Err(error) if error.downcast_ref::<excel_editor::ExcelModifierError>()
+                    .is_some_and(|error| matches!(error.kind,
+                        ExcelModifierErrorKind::NoEligibleBackend
+                        | ExcelModifierErrorKind::AllBackendsRejectedBeforeWrite
+                    )) => None,
+                Err(error) => return Err(error).context("ASPOSE RUST 复制模板辅助工作表"),
             }
+        } else {
+            None
         };
-        ensure!(
-            execution.engine == EngineId::OpenpyxlWorker,
-            "辅助工作表回退实际使用了非 Openpyxl 引擎：{}",
-            execution.engine
-        );
+        let engine = if let Some(report) = linked_execution {
+            ensure!(
+                report.engine == EngineId::AsposeRust,
+                "辅助表使用了非预期引擎 {}",
+                report.engine
+            );
+            "ASPOSE RUST"
+        } else {
+            let config = match openpyxl_config {
+                Some(config) => config,
+                None => {
+                    let binary = std::env::current_exe().context("定位 RustTools 程序")?;
+                    OpenpyxlWorkerConfig::resolve_runtime(&binary, "pytools")
+                        .context("解析随包 Openpyxl Worker 运行时")?
+                }
+            };
+            let platform = crate::inplace_edit::platform_id();
+            let capability = BackendCapability {
+                engine: EngineId::OpenpyxlWorker,
+                status: CapabilityStatus::Passed,
+                format: WorkbookFormat::Xlsx,
+                operations: plan.operations.iter().map(EditOperation::kind).collect(),
+                supported_features: target_profile.features_present,
+                preserved: preserve,
+                platform: platform.clone(),
+                evidence: Some(CapabilityEvidence {
+                    sample_id: "named-validation-auxiliary-sheet-fallback".to_owned(),
+                    report_path: "pytools-core/src/conversion_engine.rs".to_owned(),
+                    adapter_version: format!("pytools/{}", env!("CARGO_PKG_VERSION")),
+                    engine_version: "bundled openpyxl worker".to_owned(),
+                    platform: platform.clone(),
+                }),
+            };
+            let execution = crate::edit_plan::apply_plan_with_openpyxl_config(
+                &plan, capability, config, &platform,
+            )
+            .context("通过 Openpyxl 受保护回退复制模板辅助工作表")?;
+            ensure!(
+                execution.engine == EngineId::OpenpyxlWorker,
+                "辅助表使用了非预期引擎 {}",
+                execution.engine
+            );
+            "Openpyxl"
+        };
         let commit = match crate::file_commit::replace_target_from_candidate(
             &output,
             working_copy,
@@ -1341,15 +1367,14 @@ impl ConversionRuntime {
                 return Err(error).context("将已验证的辅助工作表候选替换到隔离工作副本");
             }
         };
-        let _ = fs::remove_file(&output);
         if let Some(backup) = commit.backup_path {
             bail!(
-                "Openpyxl 回退已完成，但隔离工作副本的回滚备份未能清理：{}；{}",
+                "{engine} 回退已完成，但隔离工作副本的回滚备份未能清理：{}；{}",
                 backup.display(),
                 commit.cleanup_warning.unwrap_or_default()
             );
         }
-        Ok(())
+        Ok(engine)
     }
 
     #[cfg(windows)]
@@ -1712,21 +1737,23 @@ pub(crate) struct NamedValidationCalculation {
     pub dependency_copy_engine: String,
 }
 
-fn unique_validation_fallback_output(working_copy: &Path) -> Result<PathBuf> {
+fn unique_validation_fallback_directory(working_copy: &Path) -> Result<PathBuf> {
     let parent = working_copy
         .parent()
         .context("validation working copy has no parent directory")?;
     for attempt in 0..256u32 {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let output = parent.join(format!(
-            ".named-validation-openpyxl-{}-{nonce}-{attempt}.xlsx",
+            ".named-validation-{}-{nonce}-{attempt}",
             std::process::id()
         ));
-        if !output.exists() {
-            return Ok(output);
+        match fs::create_dir(&output) {
+            Ok(()) => return Ok(output),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("创建辅助表候选目录"),
         }
     }
-    bail!("could not reserve an Openpyxl validation fallback candidate")
+    bail!("无法为模板辅助表分配隔离候选目录")
 }
 
 fn sheet_used_range(sheet: &excel_reader::SheetDump) -> String {
@@ -1854,6 +1881,92 @@ fn named_validation_formula_caches(
         }
     }
     Ok(selected)
+}
+
+#[derive(Debug)]
+pub(crate) struct AsposeRustRecalcRefusal(String);
+
+impl std::fmt::Display for AsposeRustRecalcRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AsposeRustRecalcRefusal {}
+
+pub(crate) fn recalculate_named_validation_with_rust(
+    source_copy: &Path,
+    regions: &[NamedValidationRegionRequest],
+    prepared: &PreparedValidationCopy,
+) -> Result<NamedValidationCalculation> {
+    if !source_copy
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+    {
+        bail!(AsposeRustRecalcRefusal(
+            "ASPOSE RUST 重算仅支持 XLSX 副本，XLSM 请选择其他计算模式".to_owned(),
+        ));
+    }
+    let working_copy = fs::canonicalize(source_copy).context("定位 ASPOSE RUST 校验副本失败")?;
+    let parent = working_copy.parent().context("校验副本缺少父目录")?;
+    let before = crate::file_commit::sha256_file(&working_copy)?;
+    let scratch = TempDirGuard(unique_temp_dir(parent)?);
+    let candidate = scratch.0.join("recalculated.xlsx");
+    let recalculation = std::panic::catch_unwind(|| {
+        excel_aspose::recalculate_rust_xlsx_copy(&working_copy, &candidate)
+    })
+    .map_err(|_| anyhow!("ASPOSE RUST 重算发生内部异常"))?;
+    if let Err(error) = recalculation {
+        const UNSUPPORTED: &[&str] = &[
+            "unsupported function or arguments ",
+            "unsupported grouped formula ",
+            "unsupported three-dimensional reference ",
+            "unsupported union reference",
+            "iterative array calculation is unsupported",
+        ];
+        for cause in error.chain() {
+            let message = cause.to_string();
+            if UNSUPPORTED.iter().any(|prefix| message.starts_with(prefix)) {
+                bail!(AsposeRustRecalcRefusal(message));
+            }
+        }
+        return Err(error).context("ASPOSE RUST 重算失败，校验副本未提交");
+    }
+
+    let expected = excel_reader::read_sheet_names(&working_copy)?;
+    let actual = excel_reader::verify_readable_workbook(&candidate)
+        .context("ASPOSE RUST 重算候选无法回读")?;
+    ensure!(actual == expected, "ASPOSE RUST 重算改变了工作表名称或顺序");
+    let cached = named_validation_formula_caches(&candidate, regions)?;
+    if let Some((sheet, address)) = prepared
+        .expected_formulas
+        .iter()
+        .find(|position| !cached.contains_key(*position))
+    {
+        bail!("ASPOSE RUST 重算候选缺少校验公式：{sheet}!{address}");
+    }
+    if crate::result_validation::check_content() {
+        let arrays = excel_editor::ArrayFormulaResults::read(&working_copy)?;
+        ensure!(
+            arrays == excel_editor::ArrayFormulaResults::read(&candidate)?,
+            "ASPOSE RUST 重算改变了数组公式结果范围"
+        );
+        crate::aspose_integration::validate_recalculated_workbook_with_arrays(
+            &excel_reader::read_workbook(&working_copy)?,
+            &excel_reader::read_workbook(&candidate)?,
+            &arrays,
+        )?;
+    }
+    let cells = extract_named_validation_cells(&cached, &prepared.expected_formulas, regions)?;
+    crate::file_commit::replace_target_from_candidate(&candidate, &working_copy, &before)
+        .context("ASPOSE RUST 重算候选未通过快照检查或安全提交失败")?;
+    Ok(NamedValidationCalculation {
+        application: crate::aspose_integration::ValidationCalcMode::AsposeRust.label().to_owned(),
+        cells,
+        copied_formula_cells: prepared.copied_formula_cells,
+        copied_template_sheets: prepared.copied_template_sheets.clone(),
+        dependency_copy_engine: prepared.dependency_copy_engine.clone(),
+    })
 }
 
 fn read_named_validation_results(
@@ -3538,6 +3651,16 @@ mod tests {
     #[ignore = "requires the packaged Openpyxl runtime; run explicitly for fallback verification"]
     fn named_validation_uses_protected_openpyxl_fallback_for_unsupported_helper_relations()
     -> Result<()> {
+        check_validation_auxiliary_sheet_import(true)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_validation_imports_linked_cross_sheet_dependencies() -> Result<()> {
+        check_validation_auxiliary_sheet_import(false)
+    }
+
+    fn check_validation_auxiliary_sheet_import(force_openpyxl: bool) -> Result<()> {
         let root = unique_test_root("named-validation-openpyxl-fallback")?;
         let template = root.join("template.xlsx");
         let working_copy = root.join("source-copy.xlsx");
@@ -3548,12 +3671,17 @@ mod tests {
         validation.write_formula(1, 1, "='参照表'!D2")?;
         let helper = template_book.add_worksheet();
         helper.set_name("参照表")?;
-        helper.write_formula(1, 3, "='基础参数'!A1*2")?;
+        helper.write_formula(
+            1,
+            3,
+            rust_xlsxwriter::Formula::new("='基础参数'!A1*2").set_result("42"),
+        )?;
         let parameters = template_book.add_worksheet();
         parameters.set_name("基础参数")?;
         parameters.write_number(0, 0, 21.0)?;
         template_book.save(&template)?;
         add_formula_sheet_drawing_relation(&template)?;
+        let source_hash = crate::file_commit::sha256_file(&template)?;
 
         let mut source_book = rust_xlsxwriter::Workbook::new();
         source_book.add_worksheet().set_name("检查表")?;
@@ -3574,18 +3702,24 @@ mod tests {
             ooxml_patch::missing_formula_dependency_sheets(&template, &working_copy, &requests)?;
         assert_eq!(dependencies.len(), 2);
 
-        let dist_python = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist/python");
-        let config = OpenpyxlWorkerConfig::new(
-            dist_python.join("python.exe"),
-            dist_python.join("openpyxl_worker.py"),
-        )?;
-        ConversionRuntime::import_validation_dependencies_with_config(
-            &template,
-            &working_copy,
-            &dependencies,
-            config,
-        )?;
-        let copied = copy_cell_region(&template, &working_copy, &requests)?;
+        let copied = if force_openpyxl {
+            let dist_python = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist/python");
+            let config = OpenpyxlWorkerConfig::new(
+                dist_python.join("python.exe"),
+                dist_python.join("openpyxl_worker.py"),
+            )?;
+            let engine = ConversionRuntime::import_validation_dependencies(
+                &template, &working_copy, &dependencies, Some(config),
+            )?;
+            assert_eq!(engine, "Openpyxl");
+            copy_cell_region(&template, &working_copy, &requests)?
+        } else {
+            let (copied, route) = super::copy_template_regions(&template, &working_copy, &requests)?;
+            assert_eq!(route, "ASPOSE RUST 回退 + OOXML");
+            assert_eq!(copied.sheets_copied, dependencies);
+            copied
+        };
+        assert_eq!(crate::file_commit::sha256_file(&template)?, source_hash);
         assert_eq!(copied.cells_with_formula, 1);
         let output = super::read_workbook(&working_copy)?;
         let names = output
@@ -3595,6 +3729,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"参照表"));
         assert!(names.contains(&"基础参数"));
+        if !force_openpyxl {
+            assert_eq!(output.sheets[1].values["D2"]["value"], 42.0);
+        }
         assert_eq!(
             output.sheets[0].formulas.get("B2").map(String::as_str),
             Some("'参照表'!D2")
@@ -3910,6 +4047,71 @@ mod tests {
         assert!(!libreoffice_batch_request("xlsx", "xlsx", "lo"));
         assert!(!libreoffice_batch_request("xls", "xlsx", "com"));
         assert!(!libreoffice_batch_request("xls", "xlsx", "auto"));
+    }
+
+    #[test]
+    fn aspose_rust_named_validation_publishes_checked_caches_and_rejects_unsupported_formulas()
+    -> Result<()> {
+        use crate::aspose_integration::{ValidationCalcMode, ValidationExecution};
+        use rust_xlsxwriter::{Formula, Workbook};
+
+        let root = super::TempDirGuard(unique_test_root("aspose-rust-validation")?);
+        let regions = [NamedValidationRegionRequest {
+            template_sheet: "检查表".to_owned(),
+            source_sheet: "检查表".to_owned(),
+            address: "B2:B3".to_owned(),
+        }];
+        let mut runtime = ConversionRuntime::default();
+        runtime.set_validation_execution(ValidationExecution {
+            mode: ValidationCalcMode::AsposeRust,
+            ..Default::default()
+        });
+        for (name, formula, supported) in [
+            ("supported.xlsx", "=IF(A1=42,\"错|核对\",\"\")", true),
+            ("unsupported.xlsx", "=RUSTTOOLS_UNKNOWN_FUNCTION(A1)", false),
+        ] {
+            let working_copy = root.0.join(name);
+            let mut book = Workbook::new();
+            let sheet = book.add_worksheet().set_name("检查表")?;
+            sheet.write_number(0, 0, 42)?;
+            sheet.write_formula(1, 1, Formula::new(formula).set_result("旧缓存"))?;
+            sheet.write_formula(2, 1, "=1/0")?;
+            book.save(&working_copy)?;
+            let before = crate::file_commit::sha256_file(&working_copy)?;
+            let prepared = super::PreparedValidationCopy {
+                copied_formula_cells: 2,
+                copied_template_sheets: Vec::new(),
+                dependency_copy_engine: "fixture".to_owned(),
+                expected_formulas: super::named_validation_formula_caches(&working_copy, &regions)?
+                    .into_keys()
+                    .collect(),
+                expected_sheets: vec!["检查表".to_owned()],
+            };
+            let result = runtime.compute_prepared_copy(&working_copy, &regions, &prepared, None);
+            if supported {
+                let result = result?;
+                assert_eq!(result.application, "ASPOSE RUST");
+                assert_eq!(result.cells.len(), 2);
+                assert_eq!(result.cells[0].value, "错|核对");
+                assert_eq!(result.cells[1].value, "#DIV/0!");
+                assert_ne!(crate::file_commit::sha256_file(&working_copy)?, before);
+                let workbook = excel_reader::read_workbook(&working_copy)?;
+                assert_eq!(workbook.sheets[0].formulas["B2"], &formula[1..]);
+            } else {
+                let error = result.err().expect("unsupported formula must fail");
+                assert!(error.is::<super::AsposeRustRecalcRefusal>());
+                assert!(format!("{error:#}").contains("RUSTTOOLS_UNKNOWN_FUNCTION"));
+                assert_eq!(crate::file_commit::sha256_file(&working_copy)?, before);
+            }
+            let missing = root.0.join("missing.xlsx");
+            let error = runtime
+                .compute_prepared_copy(&missing, &regions, &prepared, None)
+                .err()
+                .expect("missing workbook must fail");
+            assert!(!error.is::<super::AsposeRustRecalcRefusal>());
+        }
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        Ok(())
     }
 
     #[test]

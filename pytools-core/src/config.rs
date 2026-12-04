@@ -37,7 +37,7 @@ pub struct GlobalConfig {
     pub emit_plan_files: bool,
     pub result_validation: crate::result_validation::ResultValidation,
     /// `--log-dir` 显式覆盖。交互菜单在启动、配置初始化与重载之间必须
-    /// 保留它，否则重新加载配置会把日志目录悄悄改回配置值或用户状态目录。
+    /// 重新加载配置时继续优先使用这个显式目录。
     pub log_dir_override: Option<PathBuf>,
     /// 1-4 校验区域重算的计算引擎：`betteroffice`（纯 Rust 优先，默认）、
     /// `com`/`off`（直接走 Excel/WPS COM 或 LibreOffice 旧路由）。
@@ -128,10 +128,8 @@ pub struct ExtractTask {
 
 /// Load the global key/value settings from the configuration workbook.
 ///
-/// Relative input, output, and explicitly configured log paths use the same
-/// base as the Python tools: the parent directory of the `PyCode` directory
-/// containing the workbook. If no log path is configured, use the per-user
-/// writable state directory instead of the process working directory.
+/// Relative input, output, and explicitly configured log paths retain the
+/// Python tools' configuration base. Blank log paths use the runtime root.
 pub fn load_global(config_path: impl AsRef<Path>) -> Result<GlobalConfig> {
     let config_path = config_path.as_ref();
     let workbook = read_workbook(config_path)
@@ -161,7 +159,11 @@ pub fn load_global(config_path: impl AsRef<Path>) -> Result<GlobalConfig> {
             default,
         )
     };
-    let log_dir = resolve_log_dir(&base, values.get("日志目录").map(String::as_str));
+    let log_dir = resolve_log_dir(
+        config_path,
+        &base,
+        values.get("日志目录").map(String::as_str),
+    );
 
     let mut source_exts = split(values.get("源文件扩展名").map(String::as_str).unwrap_or(""));
     if source_exts.is_empty() {
@@ -1083,11 +1085,32 @@ fn resolve_config_path(base: &Path, configured: &str, default: &str) -> PathBuf 
     canonicalize_displayable(&normalized)
 }
 
-fn resolve_log_dir(base: &Path, configured: Option<&str>) -> PathBuf {
+/// A configuration workbook beside the executable uses that directory.
+/// Packaged `config/` and legacy `PyCode/` layouts use their parent.
+pub fn default_log_dir_for_config(config_path: &Path) -> PathBuf {
+    let Ok(absolute) = std::path::absolute(config_path) else {
+        return crate::run_logging::user_state_log_dir();
+    };
+    let directory = absolute.parent().unwrap_or(absolute.as_path());
+    let nested = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("config") || name.eq_ignore_ascii_case("PyCode")
+        });
+    let root = if nested {
+        directory.parent().unwrap_or(directory)
+    } else {
+        directory
+    };
+    crate::run_logging::default_log_dir_under(&canonicalize_displayable(root))
+}
+
+fn resolve_log_dir(config_path: &Path, base: &Path, configured: Option<&str>) -> PathBuf {
     configured
         .filter(|value| !value.trim().is_empty())
         .map(|value| resolve_config_path(base, value, ""))
-        .unwrap_or_else(crate::run_logging::default_log_dir)
+        .unwrap_or_else(|| default_log_dir_for_config(config_path))
 }
 
 #[cfg(test)]
@@ -1129,7 +1152,7 @@ mod tests {
         let global_json = json!({
             "input_dir": normalized_path(&global.input_dir, base),
             "output_dir": normalized_path(&global.output_dir, base),
-            // 新日志语义：未配置"日志目录"时回退到用户状态目录（绝对路径）。
+            // RustTools locates blank log directories using its own runtime layout.
             "log_dir": serde_json::Value::String(global.log_dir.to_string_lossy().into_owned()),
             "error_policy": global.error_policy,
             "default_encoding": global.default_encoding,
@@ -1195,10 +1218,9 @@ mod tests {
                 .expect("Python baseline report must be valid JSON");
 
         assert_eq!(baseline["python_baseline"]["status"], "保留");
-        // 基线在构建机上生成，日志回退目录是平台相关的用户状态路径；
-        // 结构必须一致，取值以当前平台的 default_log_dir() 为准。
+        // The historical baseline predates the runtime-root log directory.
         baseline["result"]["global"]["log_dir"] = serde_json::Value::String(
-            crate::run_logging::default_log_dir()
+            default_log_dir_for_config(&config_path)
                 .to_string_lossy()
                 .into_owned(),
         );
@@ -1206,19 +1228,12 @@ mod tests {
     }
 
     #[test]
-    fn explicit_log_directory_uses_config_base_and_missing_value_uses_user_state() {
-        let base = std::env::temp_dir().join("rust-tools-config-log-path-test");
+    fn explicit_log_directory_retains_the_configured_base() {
+        let base = std::env::temp_dir();
+        let config = base.join("unrelated/config.xlsx");
         assert_eq!(
-            resolve_log_dir(&base, Some("logs")),
-            resolve_config_path(&base, "logs", "")
-        );
-        assert_eq!(
-            resolve_log_dir(&base, Some("  ")),
-            crate::run_logging::default_log_dir()
-        );
-        assert_eq!(
-            resolve_log_dir(&base, None),
-            crate::run_logging::default_log_dir()
+            resolve_log_dir(&config, &base, Some(" custom-logs ")),
+            resolve_config_path(&base, "custom-logs", "")
         );
     }
 }

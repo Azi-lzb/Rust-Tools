@@ -25,7 +25,7 @@ use pytools_core::dedup_ops::{
     precheck_dedup_tasks, write_config_duplicate_check_candidate,
     write_config_duplicate_delete_candidate,
     write_existing_xls_append_candidate, write_new_append_candidate, AppendTargetPlan,
-    DuplicateAction,
+    AsposeRustAppendPilot, DuplicateAction, ASPOSE_RUST_APPEND_ENGINE,
 };
 use pytools_core::edit_plan::{apply_plan_file, apply_plan_with_capability_file};
 use pytools_core::file_commit::{
@@ -51,7 +51,7 @@ use pytools_core::print_ops::{
 };
 use pytools_core::quick::{open_config, open_latest_output, open_output_directory};
 use pytools_core::region_sum::{run_region_sum_check_with_progress, RegionSumRunEvent};
-use pytools_core::sheet_extract::run_extract_sheets_candidate_with_progress;
+use pytools_core::sheet_extract::run_extract_sheets_candidate_with_options;
 use pytools_core::sheet_rename::{build_sheet_rename_plan, run_batch_sheet_rename};
 use pytools_core::source_discovery::discover_configured_source_files;
 use pytools_core::submission_check::{
@@ -544,7 +544,7 @@ fn fallback_menu_global(config_path: &Path) -> Result<GlobalConfig> {
     Ok(GlobalConfig::new(
         base.join("input"),
         base.join("output"),
-        pytools_core::run_logging::default_log_dir(),
+        pytools_core::config::default_log_dir_for_config(config_path),
     ))
 }
 
@@ -882,6 +882,10 @@ where
                     writeln!(output, "当前配置不可用；请先进入 7-1 初始化/修复配置。")?;
                     return Ok(());
                 }
+                let Some(route) = choose_workbook_edit_route(input, output, "1-1 时序宽表汇总（修改已有目标）", "修改引擎> ")? else {
+                    continue;
+                };
+                let _engine_scope = route.enter()?;
                 let Some(sources) = choose_source_files_or_folders_impl(
                     "选择时序宽表汇总源文件或文件夹",
                     NativeFileFilter::ExcelWorkbooks,
@@ -895,7 +899,7 @@ where
                     writeln!(output, "[已取消]")?;
                     return Ok(());
                 };
-                write_menu_edit_route(output, log_view, "1-1")?;
+                write_menu_route(output, log_view, route.label())?;
                 let mut arguments = config_cli_arguments(config_path);
                 arguments.extend(summary_cli_arguments(global, log_view));
                 if let (Some(capabilities), Some(platform)) = (capabilities, platform) {
@@ -913,6 +917,19 @@ where
                 return Ok(());
             }
             "data.used_range_summary" => {
+                writeln!(output, "------ 1-2 按使用区域快速汇总 ------")?;
+                writeln!(output, "  1 新建汇总工作簿")?;
+                writeln!(output, "  2 替换已有 XLSX 中的指定工作表")?;
+                writeln!(output, "  0 返回")?;
+                let replace = match read_menu_choice(input, output, "输出方式> ")?.as_deref() {
+                    Some("1") | Some("") => false,
+                    Some("2") => true,
+                    Some("0") | None => continue,
+                    _ => {
+                        writeln!(output, "请选择 1、2 或 0。")?;
+                        continue;
+                    }
+                };
                 let Some(sources) = choose_workbooks(
                     "选择按使用区域快速汇总的源文件（可多选）",
                     true,
@@ -924,13 +941,32 @@ where
                     writeln!(output, "[已取消]")?;
                     return Ok(());
                 };
+                let mut replacement = None;
+                let mut _engine_scope = None;
+                if replace {
+                    let Some(route) = choose_workbook_edit_route(
+                        input, output, "1-2 替换已有汇总表", "修改引擎> ",
+                    )? else { continue; };
+                    let Some(target) = choose_input_paths(
+                        "选择已有目标工作簿（.xlsx）", false, NativeFileFilter::XlsxOnly,
+                        input, output, allow_native_dialog,
+                    )?.and_then(|paths| paths.into_iter().next()) else { continue; };
+                    let Some(sheet) = read_menu_choice(input, output, "输入要替换的现有工作表名称> ")?
+                        .filter(|sheet| !sheet.trim().is_empty()) else { continue; };
+                    let target = std::fs::canonicalize(target)?;
+                    let hash = sha256_file(&target)?;
+                    replacement = Some(UsedRangeReplacement {
+                        target, sheet: sheet.trim().to_owned(), hash,
+                    });
+                    _engine_scope = Some(route.enter()?);
+                }
                 let mut arguments = summary_cli_arguments(global, log_view);
                 arguments.extend(
                     sources
                         .into_iter()
                         .map(|path| path.to_string_lossy().into_owned()),
                 );
-                run_summary_used_range_cli(arguments, true)?;
+                run_summary_used_range(arguments, true, replacement)?;
                 return Ok(());
             }
             "data.named_range_summary" => {
@@ -1292,6 +1328,7 @@ fn config_unified_status(facts: &ConfigMenuRunFacts) -> pytools_core::run_loggin
     match facts.status {
         "failed" => TaskStatus::Failed,
         "partial" => TaskStatus::PartialSuccess,
+        "cancelled" => TaskStatus::Cancelled,
         _ if facts.metrics["operation"] == "already_complete" => TaskStatus::NoOp,
         _ if facts.metrics["operation"] == "candidate_retained" => TaskStatus::Cancelled,
         _ => TaskStatus::Success,
@@ -1536,9 +1573,7 @@ where
                     writeln!(output, "[已取消] 配置文件未修改。")?;
                     continue;
                 }
-                if config_path.is_file() {
-                    write_menu_edit_route(output, log_view, "7-1")?;
-                } else {
+                if !config_path.is_file() {
                     write_menu_route(output, log_view, "rust_xlsxwriter 新建配置 XLSX")?;
                 }
                 let started_at = Local::now();
@@ -1990,6 +2025,12 @@ where
         refresh_interactive_global(config_path, global, config_error);
         return Ok(());
     };
+    let Some(route) = choose_workbook_edit_route(input, output, "7-1 配置修复", "修改引擎> ")? else {
+        facts.status = "cancelled";
+        writeln!(output, "[已取消] 配置文件未修改。")?;
+        return Ok(());
+    };
+    let _engine_scope = route.enter()?;
     facts.metrics = serde_json::json!({
         "operation": "repair_plan",
         "execution_mode": "plan_only",
@@ -2045,7 +2086,7 @@ where
         excel_editor::EngineId::OpenpyxlWorker => "openpyxl".to_owned(),
         engine => engine.to_string(),
     });
-    if execution.engine == excel_editor::EngineId::AsposeWorker {
+    if matches!(execution.engine, excel_editor::EngineId::AsposeWorker | excel_editor::EngineId::AsposeRust) {
         facts.add_component("excel_aspose::AsposeWorkerBackend");
     } else {
         facts.add_component("excel_editor::OpenpyxlXlsxBackend");
@@ -2715,7 +2756,10 @@ where
             output,
             "  2  按配置删除重复  【去重追加数据配置：源数据工作簿/源数据工作表/标识列序号】"
         )?;
-        writeln!(output, "  3  按配置去重追加到目标工作簿  【去重追加数据配置：源数据/标识列/目标工作簿/目标工作表】")?;
+        writeln!(
+            output,
+            "  3  按配置去重追加到目标工作簿  【去重追加数据配置：源数据/标识列/目标工作簿/目标工作表】"
+        )?;
         writeln!(output, "  4  去重/追加配置预校验  【去重追加数据配置】")?;
         writeln!(output, "  0  返回")?;
         writeln!(output, "----------------------")?;
@@ -2804,9 +2848,15 @@ where
             }
             "3" | "4" => {
                 if choice == "3" {
-                    if log_view == "developer" {
-                        write_menu_edit_route(output, log_view, "2-1")?;
-                    }
+                    let Some(route) = choose_workbook_edit_route(
+                        input,
+                        output,
+                        "2-1 按配置检查重复",
+                        "修改引擎> ",
+                    )?
+                    else {
+                        continue;
+                    };
                     // 2-1 改为在源工作簿上就地标红标记重复行（对齐旧版 Python
                     // `dedup_311.py`），不再生成标记副本工作簿。
                     let label = "按配置检查重复（在源工作簿上标红标记重复行）";
@@ -2819,12 +2869,23 @@ where
                     }
                     let mut log = ConfiguredRunLog::new(global, "2-1", label, log_view);
                     pytools_core::aspose_edit::bind_run_id(&log.tracker.run_id);
+                    let mut fill_worker = (route != WorkbookEditRoute::Openpyxl).then(|| {
+                        pytools_core::dedup_ops::AsposeRustFillPilot::new(
+                            &log.tracker.run_id,
+                            &global.log_dir,
+                            route == WorkbookEditRoute::Auto,
+                        )
+                    });
+                    log.set_business_metric("选择引擎", serde_json::json!(route.label()));
                     let mut report_tasks = Vec::new();
                     let mut progress_write_error = None;
                     let result = match load_dedup_tasks(config_path) {
                         Ok(tasks) => {
                             let enabled_count = tasks.iter().filter(|task| task.enabled).count();
-                            log.set_business_metric("启用配置项数", serde_json::json!(enabled_count));
+                            log.set_business_metric(
+                                "启用配置项数",
+                                serde_json::json!(enabled_count),
+                            );
                             if log_view == "developer" {
                                 writeln!(
                                     output,
@@ -2832,17 +2893,17 @@ where
                                     pytools_core::engine_diag::now_prefix()
                                 )?;
                             }
-                            let result =
-                                pytools_core::dedup_ops::mark_duplicates_in_place_with_progress(
-                                    &tasks,
-                                    |task| {
-                                        if log_view == "developer" && progress_write_error.is_none()
-                                        {
-                                            progress_write_error =
-                                                write_dedup_task_start(output, task, false).err();
-                                        }
-                                    },
-                                );
+                            let result = pytools_core::dedup_ops::mark_duplicates_with_fill_worker(
+                                &tasks,
+                                fill_worker.as_mut(),
+                                route == WorkbookEditRoute::Openpyxl,
+                                |task| {
+                                    if log_view == "developer" && progress_write_error.is_none() {
+                                        progress_write_error =
+                                            write_dedup_task_start(output, task, false).err();
+                                    }
+                                },
+                            );
                             report_tasks = tasks;
                             result
                         }
@@ -2920,7 +2981,15 @@ where
                                         | pytools_core::engine_diag::DiagOutcome::Failed
                                 )
                             }) {
-                                writeln!(output, "{}", event.user_line())?;
+                                if event
+                                    .details
+                                    .as_ref()
+                                    .is_some_and(|details| details["fallback"] == "openpyxl")
+                                {
+                                    writeln!(output, "[INFO] ASPOSE RUST 未写入，切换 Openpyxl。")?;
+                                } else {
+                                    writeln!(output, "{}", event.user_line())?;
+                                }
                             }
                             write_unified_terminal_summary(output, &summary, &run.saved_books)?;
                         }
@@ -2931,9 +3000,10 @@ where
                     return Ok(());
                 }
                 if choice == "4" {
-                    if log_view == "developer" {
-                        write_menu_edit_route(output, log_view, "2-2")?;
-                    }
+                    let Some(route) = choose_workbook_edit_route(
+                        input, output, "2-2 按配置删除重复", "修改引擎> ",
+                    )? else { continue; };
+                    let _engine_scope = route.enter()?;
                     // 2-2 改为在源工作簿上就地删除重复行（保留首次出现），
                     // 不再生成删除结果副本工作簿。
                     let label = "按配置删除重复（在源工作簿上就地删除重复行）";
@@ -2945,12 +3015,16 @@ where
                         )?;
                     }
                     let mut log = ConfiguredRunLog::new(global, "2-2", label, log_view);
+                    log.set_business_metric("选择引擎", serde_json::json!(route.label()));
                     let mut report_tasks = Vec::new();
                     let mut progress_write_error = None;
                     let result = match load_dedup_tasks(config_path) {
                         Ok(tasks) => {
                             let enabled_count = tasks.iter().filter(|task| task.enabled).count();
-                            log.set_business_metric("启用配置项数", serde_json::json!(enabled_count));
+                            log.set_business_metric(
+                                "启用配置项数",
+                                serde_json::json!(enabled_count),
+                            );
                             if log_view == "developer" {
                                 writeln!(
                                     output,
@@ -2986,10 +3060,11 @@ where
                             );
                             log.set_business_metric(
                                 "已修改工作簿数",
-                                serde_json::json!(run
-                                    .saved_books
-                                    .len()
-                                    .saturating_sub(run.conflict_copy_count)),
+                                serde_json::json!(
+                                    run.saved_books
+                                        .len()
+                                        .saturating_sub(run.conflict_copy_count)
+                                ),
                             );
                             if run.conflict_copy_count > 0 {
                                 log.set_business_metric(
@@ -3062,14 +3137,19 @@ where
                 }
             }
             "5" => {
+                let Some(route) =
+                    choose_workbook_edit_route(input, output, "2-3 按配置去重追加", "追加引擎> ")?
+                else {
+                    continue;
+                };
                 run_interactive_dedup_append_menu(
-                    input,
                     output,
                     config_path,
                     global,
                     log_view,
                     capabilities,
                     platform,
+                    route,
                 )?;
                 return Ok(());
             }
@@ -3093,27 +3173,93 @@ where
     }
 }
 
-fn run_interactive_dedup_append_menu<R, W>(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkbookEditRoute {
+    Auto,
+    AsposeRust,
+    Openpyxl,
+}
+
+impl WorkbookEditRoute {
+    fn enter(self) -> Result<pytools_core::aspose_edit::ModifyExecutionScope> {
+        use pytools_core::aspose_edit::{ModifyExecutionScope, ModifyMode};
+        ModifyExecutionScope::enter_menu(match self {
+            Self::Auto => ModifyMode::AsposeRustAuto,
+            Self::AsposeRust => ModifyMode::AsposeRust,
+            Self::Openpyxl => ModifyMode::Openpyxl,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动路由（ASPOSE RUST → Openpyxl）",
+            Self::AsposeRust => "ASPOSE RUST",
+            Self::Openpyxl => "Openpyxl",
+        }
+    }
+}
+
+fn choose_workbook_edit_route<R: BufRead, W: Write>(
     input: &mut R,
+    output: &mut W,
+    title: &str,
+    prompt: &str,
+) -> Result<Option<WorkbookEditRoute>> {
+    writeln!(output, "------ {title} ------")?;
+    writeln!(output, "  1  {}", WorkbookEditRoute::Auto.label())?;
+    if pytools_core::aspose_edit::rust_editing_available() {
+        writeln!(output, "  2  ASPOSE RUST")?;
+    } else {
+        writeln!(output, "  2  ASPOSE RUST（工作簿编辑需要 Windows 或 Linux x86_64）")?;
+    }
+    writeln!(output, "  3  Openpyxl")?;
+    writeln!(output, "  0  返回")?;
+    loop {
+        match read_menu_choice(input, output, prompt)?.as_deref() {
+            Some("1") => return Ok(Some(WorkbookEditRoute::Auto)),
+            Some("2") if pytools_core::aspose_edit::rust_editing_available() => {
+                return Ok(Some(WorkbookEditRoute::AsposeRust));
+            }
+            Some("2") => writeln!(output, "当前平台请选择自动路由或 Openpyxl")?,
+            Some("3") => return Ok(Some(WorkbookEditRoute::Openpyxl)),
+            Some("0") | None => return Ok(None),
+            _ => writeln!(output, "请选择 1、2、3 或 0")?,
+        }
+    }
+}
+
+fn run_interactive_dedup_append_menu<W: Write>(
     output: &mut W,
     config_path: &Path,
     global: &GlobalConfig,
     log_view: &str,
     capabilities: Option<&Path>,
     platform: Option<&str>,
-) -> Result<()>
-where
-    R: BufRead,
-    W: Write,
-{
+    route: WorkbookEditRoute,
+) -> Result<()> {
     anyhow::ensure!(
         capabilities.is_some() == platform.is_some(),
         "--capabilities and --platform must be provided together"
     );
+    let rea_auto = pytools_core::aspose_edit::rust_editing_available()
+        && matches!(route, WorkbookEditRoute::Auto);
+    let rea_append_pilot = matches!(route, WorkbookEditRoute::AsposeRust);
+    // All 2-3 XLSX fallbacks use Openpyxl, independent of the global edit route.
+    let _xlsx_route = pytools_core::aspose_edit::ModifyExecutionScope::enter(
+        pytools_core::aspose_edit::ModifyMode::Openpyxl,
+    )?;
     if log_view == "developer" {
-        write_menu_edit_route(output, log_view, "2-3")?;
+        let label = match route {
+            WorkbookEditRoute::Auto => "自动路由（ASPOSE RUST → Openpyxl）",
+            WorkbookEditRoute::AsposeRust => "ASPOSE RUST（XLSX 或 XLSM 已有表，XLSX 可新建表）",
+            WorkbookEditRoute::Openpyxl => "Openpyxl",
+        };
+        writeln!(output, "2-3 追加引擎：{label}")?;
     }
     let mut diagnostic = ConfiguredRunLog::new(global, "2-3", "按配置去重追加", log_view);
+    let mut pilot = (rea_append_pilot || rea_auto)
+        .then(|| AsposeRustAppendPilot::new(diagnostic.tracker.run_id.clone(), &global.log_dir));
+    let mut pilot_unavailable = None;
     let started_at = Local::now();
     let started = Instant::now();
     match log_view {
@@ -3224,12 +3370,76 @@ where
             )?;
         }
         let mut executor_invoked = false;
+        let mut pilot_target = pilot.is_some()
+            && if rea_auto {
+                AsposeRustAppendPilot::supports_auto(plan)
+            } else {
+                AsposeRustAppendPilot::supports(plan)
+            };
+        if pilot.is_some() {
+            report[index]["aspose_rust_pilot"] = serde_json::json!(if pilot_target {
+                "selected"
+            } else {
+                "outside_scope"
+            });
+        }
         let direct_existing = plan.target_existed && capabilities.is_none();
+        let macro_target = plan.target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xlsm"));
         let write_started = Instant::now();
         let execution = (|| -> Result<serde_json::Value> {
+            if let Some(pilot) = pilot.as_mut().filter(|_| pilot_target) {
+                let fallback = if rea_auto && !macro_target {
+                    if pilot_unavailable.is_none() {
+                        pilot_unavailable =
+                            pilot.preflight().err().map(|error| format!("{error:#}"));
+                    }
+                    pilot_unavailable
+                        .clone()
+                        .map(|reason| ("unavailable", reason))
+                } else {
+                    None
+                };
+                let (status, reason) = if let Some(fallback) = fallback {
+                    fallback
+                } else {
+                    executor_invoked = true;
+                    match run_dedup_append_direct_existing(plan, Some(pilot)) {
+                        Ok(mut result) => {
+                            if rea_auto {
+                                result["route"] = serde_json::json!("aspose_rust_append_auto");
+                            }
+                            return Ok(result);
+                        }
+                        Err(error)
+                            if rea_auto && !macro_target
+                                && matches!(
+                                    error.downcast_ref::<excel_aspose::EngineError>(),
+                                    Some(excel_aspose::EngineError::UnsupportedBeforeWrite(_))
+                                ) =>
+                        {
+                            ("unsupported", format!("{error:#}"))
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                pilot_target = false;
+                report[index]["aspose_rust_pilot"] = serde_json::json!(status);
+                diagnostic_events.push(
+                    pytools_core::engine_diag::DiagEvent::new(
+                        ASPOSE_RUST_APPEND_ENGINE,
+                        pytools_core::engine_diag::DiagStage::ModifyWorkbook,
+                        pytools_core::engine_diag::DiagOutcome::Skipped,
+                    )
+                    .with_file(plan.target.to_string_lossy().into_owned())
+                    .with_message(reason),
+                );
+            }
+            if plan.target_existed && (rea_append_pilot || macro_target) && route != WorkbookEditRoute::Openpyxl {
+                bail!("目标追加超出 ASPOSE RUST 支持范围；XLSM 仅可追加到已有工作表");
+            }
             if direct_existing {
                 executor_invoked = true;
-                return run_dedup_append_direct_existing(plan);
+                return run_dedup_append_direct_existing(plan, None);
             }
             let plan_file = write_temporary_dedup_append_plan(plan)?;
             let mut arguments = vec![
@@ -3257,7 +3467,7 @@ where
         })();
         report[index]["target_elapsed_ms"] = serde_json::json!(write_started.elapsed().as_millis());
         if executor_invoked {
-            if plan.target_existed && !direct_existing {
+            if plan.target_existed && !direct_existing && !pilot_target {
                 modifier_invoked = true;
             } else if !plan.target_existed {
                 writer_invoked = true;
@@ -3318,6 +3528,7 @@ where
                     pytools_core::engine_diag::DiagStage::ReadConfig
                 } else if error_message.contains("stage=excel_modifier")
                     || error_message.contains("stage=direct_append_candidate")
+                    || error_message.contains("stage=rea_append_candidate")
                 {
                     pytools_core::engine_diag::DiagStage::ModifyWorkbook
                 } else {
@@ -3325,7 +3536,9 @@ where
                 };
                 diagnostic_events.push(
                     pytools_core::engine_diag::DiagEvent::new(
-                        if plan.target_existed {
+                        if pilot_target {
+                            ASPOSE_RUST_APPEND_ENGINE
+                        } else if plan.target_existed {
                             "openpyxl"
                         } else {
                             "rust_xlsxwriter"
@@ -3516,22 +3729,20 @@ where
             sheet_name: None,
         });
     } else if failed_targets > 0 {
+        let failed_target = report
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["status"] == "failed");
+        let error = failed_target
+            .and_then(|item| item["error"].as_str())
+            .unwrap_or("目标写入失败");
+        let (stage, _) = append_target_failure_stage(error);
         diagnostic.set_error_summary(pytools_core::run_logging::ErrorSummary {
-            stage: "target_commit".to_owned(),
+            stage: stage.to_owned(),
             code: "DEDUP_APPEND_TARGET_FAILED".to_owned(),
-            message: report
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|item| item["status"] == "failed")
-                .and_then(|item| item["error"].as_str())
-                .unwrap_or("目标写入失败")
-                .to_owned(),
-            file_name: report
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|item| item["status"] == "failed")
+            message: error.to_owned(),
+            file_name: failed_target
                 .and_then(|item| item["target"].as_str())
                 .map(|path| pytools_core::run_logging::portable_file_name(Path::new(path))),
             sheet_name: None,
@@ -3667,6 +3878,39 @@ struct AppendTaskCounts {
     failed: usize,
 }
 
+fn append_target_failure_stage(error: &str) -> (&str, &str) {
+    error
+        .strip_prefix("stage=")
+        .and_then(|message| message.split_once(": "))
+        .unwrap_or(("target_write", error))
+}
+
+fn append_target_failure_reason(error: &str) -> String {
+    // The worker diagnostics contain “超时=否” even for ordinary save errors.
+    // Classify the primary failure before the traceback and runtime metadata.
+    let first_line = error.lines().next().unwrap_or(error);
+    let failure = first_line
+        .split("；stderr 摘要：")
+        .next()
+        .unwrap_or(first_line);
+    if failure.contains("worker --version 探测超时") {
+        return "Openpyxl 启动检查超时，结果未提交".to_owned();
+    }
+    if failure.contains("openpyxl worker 超时（")
+        || failure.contains("openpyxl worker timed out after ")
+    {
+        return "Openpyxl 写入候选文件超时，结果未提交".to_owned();
+    }
+    let lower = failure.to_ascii_lowercase();
+    if lower.contains("no space left on device")
+        || lower.contains("not enough space on the disk")
+        || failure.contains("磁盘空间不足")
+    {
+        return "保存候选文件时磁盘空间不足，结果未提交".to_owned();
+    }
+    pytools_core::run_logging::summarize_error_message(failure)
+}
+
 fn record_append_config_results(
     tasks: &[pytools_core::config::DedupTask],
     plans: &[AppendTargetPlan],
@@ -3679,7 +3923,7 @@ fn record_append_config_results(
     use pytools_core::dedup_ops::AppendConfigOutcome;
     use pytools_core::engine_diag::{DiagEvent, DiagOutcome, DiagStage};
     use pytools_core::run_logging::{
-        disambiguated_file_names, summarize_error_message, terminal_config_result, Level,
+        disambiguated_file_names, terminal_config_result, Level,
     };
     use std::collections::BTreeMap;
 
@@ -3701,20 +3945,16 @@ fn record_append_config_results(
         let target = &mut report[index];
         let execution = target["execution"].as_str().unwrap_or("not_processed");
         let target_error = target["error"].as_str().unwrap_or("保存未完成");
-        let (failure_stage, target_error) = target_error
-            .strip_prefix("stage=")
-            .and_then(|message| message.split_once(": "))
-            .unwrap_or(("target_write", target_error));
-        let target_reason = if target_error.contains("超时") || target_error.contains("timed out")
-        {
-            "目标写入超时，结果未提交".to_owned()
-        } else {
-            summarize_error_message(target_error)
-        };
+        let (failure_stage, target_error) = append_target_failure_stage(target_error);
+        let target_reason = append_target_failure_reason(target_error);
         let engine = target["execution_result"]["engine"]
             .as_str()
             .or_else(|| target["execution_result"]["candidate_engine"].as_str())
-            .unwrap_or("Rust append planning");
+            .unwrap_or(if target["aspose_rust_pilot"] == "selected" {
+                ASPOSE_RUST_APPEND_ENGINE
+            } else {
+                "Rust append planning"
+            });
         let mut results = Vec::new();
         for row in &plan.config_results {
             let (status, level, written, copied, message) = match &row.outcome {
@@ -4132,7 +4372,7 @@ impl ConfiguredRunLog {
     fn new(global: &GlobalConfig, feature: &str, label: &str, log_view: &str) -> Self {
         use pytools_core::run_logging::{EventWriter, Level, RunTracker};
         let tracker = RunTracker::new(feature, label, &[]);
-        pytools_core::aspose_edit::bind_run_id(&tracker.run_id);
+        pytools_core::aspose_edit::bind_run_logs(&tracker.run_id, &global.log_dir);
         let writer = if log_view == "off" {
             None
         } else {
@@ -5461,7 +5701,7 @@ where
     use pytools_core::engine_diag::{DiagOutcome, DiagStage};
     use pytools_core::run_logging::{EventWriter, Level, RunTracker, TaskStatus};
     let tracker = RunTracker::new(feature_id, "按配置生成静态打印文件", &[]);
-    pytools_core::aspose_edit::bind_run_id(&tracker.run_id);
+    pytools_core::aspose_edit::bind_run_logs(&tracker.run_id, &global.log_dir);
     let mut diagnostic = if log_view == "off" {
         None
     } else {
@@ -5980,6 +6220,9 @@ where
                     )?;
                     writeln!(output, "    默认优先 Excel COM，再尝试 WPS COM。COM 读取版式，Rust 生成 XLSX。WPS 业务样本尚未验收。")?;
                 }
+                if pytools_core::aspose_edit::rust_editing_available() {
+                    writeln!(output, "  4 ASPOSE RUST（XLSX/XLSM 源 → XLSX）")?;
+                }
                 writeln!(output, "  0 返回")?;
                 write_note(output, "3-1")?;
                 if cfg!(windows) {
@@ -5990,6 +6233,9 @@ where
                     Some("1") => StaticPrintEngine::Openpyxl,
                     Some("2") => StaticPrintEngine::RustWriter,
                     Some("3") if cfg!(windows) => StaticPrintEngine::Com,
+                    Some("4") if pytools_core::aspose_edit::rust_editing_available() => {
+                        StaticPrintEngine::AsposeRust
+                    }
                     Some("0") | None => continue,
                     _ => {
                         writeln!(output, "请选择列表中的打印模式，或输入 0 返回")?;
@@ -6528,6 +6774,14 @@ where
         } else {
             "auto"
         };
+        let rename_route = if operation_id == "files.rename_sheets" {
+            let Some(route) = choose_workbook_edit_route(
+                input, output, "4-5 按配置修改 Sheet 名", "修改引擎> ",
+            )? else { continue; };
+            Some(route)
+        } else {
+            None
+        };
         let (title, filter) = match operation_id {
             "files.institution_filename_normalize" => {
                 ("批量重命名文件", NativeFileFilter::AllFiles)
@@ -6545,7 +6799,7 @@ where
                     conversion_engine,
                     "aspose"
                         | pytools_core::conversion::XLS_SIMPLE_FULL_ENGINE
-                        | pytools_core::conversion::XLS_INDEPENDENT_ENGINE
+                        | pytools_core::conversion::XLS_LINKED_ENGINE
                 ) || cfg!(target_os = "linux")
                 {
                     NativeFileFilter::XlsOnly
@@ -6557,7 +6811,10 @@ where
             "files.office_conversion.word" => {
                 ("批量转换 Word 文件", NativeFileFilter::WordDocuments)
             }
-            "files.rename_sheets" => ("批量修改 Sheet 名", NativeFileFilter::ExcelWorkbooks),
+            "files.rename_sheets" => (
+                "批量修改 Sheet 名",
+                if rename_route == Some(WorkbookEditRoute::Auto) { NativeFileFilter::ExcelWorkbooks } else { NativeFileFilter::XlsxOnly },
+            ),
             "files.submission_check" => ("检查提交文件", NativeFileFilter::AllFiles),
             "files.excel_open_repair" => (
                 "修复 Excel COM 无法打开的工作簿",
@@ -6588,15 +6845,15 @@ where
                         pytools_core::conversion::XLS_SIMPLE_FULL_ENGINE => {
                             pytools_core::conversion::XLS_SIMPLE_FULL_LABEL
                         }
-                        pytools_core::conversion::XLS_INDEPENDENT_ENGINE => {
-                            pytools_core::conversion::XLS_INDEPENDENT_LABEL
+                        pytools_core::conversion::XLS_LINKED_ENGINE => {
+                            pytools_core::conversion::XLS_LINKED_LABEL
                         }
                         _ => pytools_core::engine_reference::default_conversion_hint(operation_id),
                     },
                 )?;
                 arguments.extend(["--engine".to_owned(), conversion_engine.to_owned()]);
             }
-            "files.rename_sheets" => write_selected_edit_route(output, log_view, "4-5", &paths)?,
+            "files.rename_sheets" => write_menu_route(output, log_view, rename_route.expect("rename route chosen").label())?,
             _ => {}
         }
         match operation_id {
@@ -6659,6 +6916,7 @@ where
                     })
                 };
                 if execute {
+                    let _engine_scope = rename_route.expect("rename route chosen").enter()?;
                     let mut arguments = config_cli_arguments(config_path);
                     arguments.extend([
                         "--log-dir".to_owned(),
@@ -6913,7 +7171,7 @@ where
             "7" => "PT-7-7",
             "0" => return Ok(()),
             _ => {
-                writeln!(output, "仅接受 1、2、3、4、5、6、7 或 0")?;
+                writeln!(output, "请选择菜单中列出的编号，或输入 0 返回")?;
                 continue;
             }
         };
@@ -6926,13 +7184,36 @@ where
         } else {
             None
         };
-        if feature_id == "PT-7-5" {
-            write_menu_route(output, log_view, "Calamine 读取，rust_xlsxwriter 新建核对报告")?;
+        let edit_title = match feature_id {
+            "PT-7-1" => Some("5-1 拆分村镇银行数据"),
+            "PT-7-2" => Some("5-2 机构名称规范化"),
+            "PT-7-3" => Some("5-3 删除分机构表中的外资行"),
+            "PT-7-4" => Some("5-4 修改外汇工作表页眉单位"),
+            "PT-7-7" => Some("5-7 涉农贷款比上月修正"),
+            _ => None,
+        };
+        let edit_route = if let Some(title) = edit_title {
+            let Some(route) = choose_workbook_edit_route(input, output, title, "修改引擎> ")?
+            else {
+                continue;
+            };
+            write_menu_route(output, log_view, route.label())?;
+            route
         } else {
+            WorkbookEditRoute::Auto
+        };
+        if feature_id == "PT-7-5" {
+            write_menu_route(
+                output,
+                log_view,
+                "Calamine 读取，rust_xlsxwriter 新建核对报告",
+            )?;
+        } else if edit_title.is_none() {
             write_menu_edit_route(output, log_view, &format!("5-{choice}"))?;
         }
         match feature_id {
             "PT-7-1" => {
+                let _engine_scope = edit_route.enter()?;
                 writeln!(output, "→ 第一次文件选择：选择 本期商业银行共享一批")?;
                 let Some(current) = choose_single_excel_workbook(
                     "选择 本期商业银行共享一批",
@@ -7047,7 +7328,9 @@ where
                         )?;
                         continue;
                     }
-                    write_selected_edit_route(output, log_view, "5-1", &selected_targets)?;
+                    if extension == "xls" {
+                        write_selected_edit_route(output, log_view, "5-1", &selected_targets)?;
+                    }
                     let mut arguments = vec![
                         "--current".to_owned(),
                         current.to_string_lossy().into_owned(),
@@ -7096,14 +7379,15 @@ where
                         )?;
                         continue;
                     }
-                    if pytools_core::aspose_edit::xlsx_only_selection()
+                    if (edit_route == WorkbookEditRoute::AsposeRust
                         && !path
                             .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
+                            .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm")))
+                        || (edit_route == WorkbookEditRoute::Openpyxl && is_legacy_xls_path(&path))
                     {
                         writeln!(
                             output,
-                            "[跳过] {}：所选修改模式仅支持 XLSX；未回退 COM。",
+                            "[跳过] {}：所选修改模式要求 XLSX 或 XLSM；未回退 COM。",
                             display_path_for_user(&path)
                         )?;
                         continue;
@@ -7123,7 +7407,7 @@ where
                             }
                             _ => path.extension().is_some_and(|e| {
                                 let e = e.to_string_lossy().to_ascii_lowercase();
-                                matches!(e.as_str(), "xlsx" | "xltx")
+                                matches!(e.as_str(), "xlsx" | "xlsm" | "xltx")
                             }),
                         }
                     };
@@ -7151,15 +7435,18 @@ where
                     return Ok(());
                 }
                 writeln!(output, "所选源工作簿中的机构名称将直接修改，并保留备份。")?;
-                write_selected_edit_route(output, log_view, "5-2", &targets)?;
-
                 let mut arguments = vec![
                     "--config".to_owned(),
                     config_path.to_string_lossy().into_owned(),
                     "--view".to_owned(),
                     log_view.to_owned(),
                     "--in-place".to_owned(),
-                    "auto".to_owned(),
+                    match edit_route {
+                        WorkbookEditRoute::Auto => "aspose-rust-auto",
+                        WorkbookEditRoute::AsposeRust => "aspose-rust",
+                        WorkbookEditRoute::Openpyxl => "openpyxl-only",
+                    }
+                    .to_owned(),
                 ];
                 if log_view != "off" {
                     let nonce = SystemTime::now()
@@ -7195,6 +7482,7 @@ where
                     )?;
                     return Ok(());
                 }
+                let _engine_scope = edit_route.enter()?;
                 let allow_xls = cfg!(windows) && !pytools_core::aspose_edit::xlsx_only_selection();
                 let Some(selected) = choose_source_files_or_folders(
                     "选择要生成外发用副本的工作簿（删除分机构表外资行）",
@@ -7241,7 +7529,6 @@ where
                     return Ok(());
                 }
                 writeln!(output, "[副本模式] 删除分机构表中的外资行，生成原格式的“(金融局)”副本；原工作簿保持不变。")?;
-                write_selected_edit_route(output, log_view, "5-3", &targets)?;
 
                 let mut arguments = vec![
                     "--config".to_owned(),
@@ -7279,6 +7566,7 @@ where
                 return Ok(());
             }
             "PT-7-4" => {
+                let _engine_scope = edit_route.enter()?;
                 let allow_xls = cfg!(windows) && !pytools_core::aspose_edit::xlsx_only_selection();
                 let Some(selected) = choose_workbooks(
                     "选择要修改外汇页眉的 Excel 文件（可多选）",
@@ -7295,13 +7583,14 @@ where
                 for path in selected {
                     if path.extension().is_some_and(|extension| {
                         extension.eq_ignore_ascii_case("xlsx")
+                            || extension.eq_ignore_ascii_case("xlsm")
                             || (allow_xls && extension.eq_ignore_ascii_case("xls"))
                     }) {
                         targets.push(path);
                     } else {
                         writeln!(
                             output,
-                            "[跳过] {}：当前模式接受 XLSX，Windows 自动路由还支持 XLS；不修改 XLSM。",
+                            "[跳过] {}：当前模式接受 XLSX 和 XLSM，Windows 自动路由还支持 XLS。",
                             display_path_for_user(&path)
                         )?;
                     }
@@ -7311,7 +7600,6 @@ where
                     return Ok(());
                 }
                 writeln!(output, "所选源工作簿的外汇页眉将直接修改，并保留备份。")?;
-                write_selected_edit_route(output, log_view, "5-4", &targets)?;
                 let mut arguments = vec![
                     "--output-dir".to_owned(),
                     global.output_dir.to_string_lossy().into_owned(),
@@ -7401,15 +7689,27 @@ where
                 let Some(append_choice) = read_menu_choice(
                     input,
                     output,
-                    "若任务配置的输出工作簿已存在，是否追加新工作表？输入 y/yes/是 确认，其他输入保持新建输出模式> ",
+                    "若任务配置的输出工作簿已存在，是否追加新工作表？输入 y 追加纯值，ys 追加并保留整表样式，s 新建并保留整表样式，其他输入新建纯值工作簿> ",
                 )? else {
                     writeln!(output, "[已取消] 未选择工作表提取输出模式。")?;
                     return Ok(());
                 };
-                let append_existing = matches!(
-                    append_choice.trim().to_ascii_lowercase().as_str(),
-                    "y" | "yes" | "是"
-                );
+                let append_choice = append_choice.trim().to_ascii_lowercase();
+                let append_existing = matches!(append_choice.as_str(), "y" | "yes" | "是" | "ys");
+                let keep_full_sheet_style = matches!(append_choice.as_str(), "s" | "ys");
+                let _edit_scope = if append_existing || keep_full_sheet_style {
+                    let route_title = if append_existing {
+                        "5-6 追加到已有输出工作簿"
+                    } else {
+                        "5-6 新建输出并保留整表样式"
+                    };
+                    let Some(route) = choose_workbook_edit_route(input, output, route_title, "整表导入引擎> ")? else {
+                        continue;
+                    };
+                    Some(route.enter()?)
+                } else {
+                    None
+                };
                 let Some(selected) = choose_workbooks(
                     "选择要提取工作表数据的源文件（可多选）",
                     true,
@@ -7457,6 +7757,9 @@ where
                         "[追加模式] 已明确选择向配置指定的已有输出工作簿追加工作表。"
                     )?;
                 }
+                if keep_full_sheet_style {
+                    arguments.push("--keep-full-sheet-style".to_owned());
+                }
                 arguments.extend(
                     sources
                         .into_iter()
@@ -7492,9 +7795,18 @@ where
                     return Ok(());
                 };
                 writeln!(output, "{operation}将直接修改本期源工作簿，并保留备份。")?;
-                write_selected_edit_route(output, log_view, "5-7", std::slice::from_ref(&current))?;
+                if edit_route != WorkbookEditRoute::Auto
+                    && (is_legacy_xls_path(&current) || is_legacy_xls_path(&previous))
+                {
+                    writeln!(
+                        output,
+                        "[跳过] {} 要求本期和上期为 XLSX 或 XLSM。",
+                        edit_route.label()
+                    )?;
+                    return Ok(());
+                }
                 run_rural_loan_menu(
-                    &current, &previous, global, log_view, None, None, false, engine,
+                    &current, &previous, global, log_view, None, None, false, engine, edit_route,
                 )?;
                 return Ok(());
             }
@@ -7622,7 +7934,7 @@ where
     if selected.len() != 1 {
         writeln!(
             output,
-            "[提示] {feature_id} 此步骤需要且只需要一个工作簿。5-7 接受 .xls/.xlsx。"
+            "[提示] {feature_id} 此步骤需要且只需要一个工作簿。5-7 接受 .xls/.xlsx/.xlsm。"
         )?;
         return Ok(None);
     }
@@ -7633,14 +7945,14 @@ where
         .unwrap_or_default()
         .to_ascii_lowercase();
     let supported = if feature_id == "PT-7-7" {
-        matches!(extension.as_str(), "xls" | "xlsx")
+        matches!(extension.as_str(), "xls" | "xlsx" | "xlsm")
     } else {
         extension == "xlsx"
     };
     if !supported {
         writeln!(
             output,
-            "[跳过] {}：{feature_id} 当前格式不受支持；5-7 接受 .xls/.xlsx。",
+            "[跳过] {}：{feature_id} 当前格式不受支持；5-7 接受 .xls/.xlsx/.xlsm。",
             display_path_for_user(&path)
         )?;
         return Ok(None);
@@ -8531,28 +8843,50 @@ fn conflict_commit_output(commit: &Option<serde_json::Value>) -> Option<PathBuf>
         .flatten()
 }
 
-fn run_dedup_append_direct_existing(plan: &AppendTargetPlan) -> Result<serde_json::Value> {
+fn run_dedup_append_direct_existing(
+    plan: &AppendTargetPlan,
+    pilot: Option<&mut AsposeRustAppendPilot>,
+) -> Result<serde_json::Value> {
     if is_legacy_xls_path(&plan.target) {
         return run_dedup_append_legacy_xls(plan, true);
     }
     let started = Instant::now();
-    let expected_hash = plan
-        .target_sha256
-        .as_deref()
-        .context("目标快照缺失，请重新读取配置后再追加")?;
-    let candidate_started = Instant::now();
-    let execution =
-        pytools_core::dedup_ops::write_existing_append_candidate_with_execution(plan)
-            .context("stage=direct_append_candidate")?;
-    let engine = execution.engine;
-    let candidate_elapsed_ms = candidate_started.elapsed().as_millis();
-    let commit =
-        pytools_core::file_commit::commit_edit_execution(&execution, &plan.target, expected_hash)
-            .context("stage=target_commit")?;
-    Ok(serde_json::json!({
+    let (engine, candidate, commit, candidate_elapsed_ms, worker) = if let Some(pilot) = pilot {
+        let (worker, commit, candidate_elapsed_ms) = pilot.append(plan)?;
+        (
+            serde_json::json!(ASPOSE_RUST_APPEND_ENGINE),
+            worker.path.clone(),
+            commit,
+            candidate_elapsed_ms,
+            Some(worker),
+        )
+    } else {
+        let expected_hash = plan
+            .target_sha256
+            .as_deref()
+            .context("目标快照缺失，请重新读取配置后再追加")?;
+        let execution =
+            pytools_core::dedup_ops::write_existing_append_candidate_with_execution(plan)
+                .context("stage=direct_append_candidate")?;
+        let candidate_elapsed_ms = started.elapsed().as_millis();
+        let commit = pytools_core::file_commit::commit_edit_execution(
+            &execution,
+            &plan.target,
+            expected_hash,
+        )
+        .context("stage=target_commit")?;
+        (
+            serde_json::json!(execution.engine),
+            execution.output,
+            commit,
+            candidate_elapsed_ms,
+            None,
+        )
+    };
+    let mut result = serde_json::json!({
         "engine": engine,
-        "route": "direct_append",
-        "candidate": execution.output,
+        "route": if worker.is_some() { "aspose_rust_append_pilot" } else { "direct_append" },
+        "candidate": candidate,
         "target_commit": &commit,
         "execution_summary": {
             "function": "append_target_execute",
@@ -8576,7 +8910,11 @@ fn run_dedup_append_direct_existing(plan: &AppendTargetPlan) -> Result<serde_jso
                 }
             ]
         }
-    }))
+    });
+    if let Some(worker) = worker {
+        result["worker"] = serde_json::to_value(worker)?;
+    }
+    Ok(result)
 }
 
 fn run_dedup_append_legacy_xls(
@@ -10235,7 +10573,9 @@ fn run_remove_foreign_bank_batch(arguments: Vec<String>, interactive: bool) -> R
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let run_id = format!("pytools-pt-7-3-{}-{nonce}", std::process::id());
-    pytools_core::aspose_edit::bind_run_id(&run_id);
+    let worker_log_dir = options.values.get("log-dir").map(PathBuf::from)
+        .unwrap_or_else(pytools_core::run_logging::default_log_dir);
+    pytools_core::aspose_edit::bind_run_logs(&run_id, &worker_log_dir);
     let mut unified_tracker = pytools_core::run_logging::RunTracker::with_id(
         "PT-7-3",
         "删除分机构表中的外资行",
@@ -10741,7 +11081,7 @@ fn run_remove_foreign_bank_batch(arguments: Vec<String>, interactive: bool) -> R
                         verify_planning_snapshot(&input, Some(&expected_source_hash))?;
                         create_target_from_candidate(&candidate, &output)?;
                         Ok(serde_json::json!({
-                            "engine": if edit_execution.engine == excel_editor::EngineId::AsposeWorker { "aspose_worker" } else { "openpyxl" },
+                            "engine": pytools_core::excel_core_diag::engine_label(edit_execution.engine),
                             "edit_execution": edit_execution,
                             "execution": "created_and_validated_workbook_copy",
                             "output": output,
@@ -11457,6 +11797,7 @@ fn run_rural_loan_menu(
     platform: Option<&str>,
     quarterly: bool,
     engine: Option<SpecialReportEngine>,
+    edit_route: WorkbookEditRoute,
 ) -> Result<()> {
     let (feature_id, function_name, suffix, operation_name) = if quarterly {
         (
@@ -11485,7 +11826,7 @@ fn run_rural_loan_menu(
         .to_ascii_lowercase();
     let legacy_xls_com = !quarterly && current_extension == "xls" && previous_extension == "xls";
     anyhow::ensure!(
-        !legacy_xls_com || !pytools_core::aspose_edit::xlsx_only_selection(),
+        !legacy_xls_com || edit_route == WorkbookEditRoute::Auto,
         "所选修改引擎仅支持 XLSX，未调用 COM"
     );
     anyhow::ensure!(
@@ -11503,9 +11844,9 @@ fn run_rural_loan_menu(
         );
     } else {
         anyhow::ensure!(
-            current_extension == previous_extension
-                && matches!(current_extension.as_str(), "xls" | "xlsx"),
-            "{feature_id} 本期与上期工作簿必须均为 .xls 或均为 .xlsx"
+            legacy_xls_com || (matches!(current_extension.as_str(), "xlsx" | "xlsm")
+                && matches!(previous_extension.as_str(), "xlsx" | "xlsm")),
+            "{feature_id} 本期与上期须同为 XLS，或各自为 XLSX / XLSM"
         );
         if legacy_xls_com {
             anyhow::ensure!(cfg!(windows), "5-7 的 .xls 路径需要 Windows Excel/WPS COM");
@@ -11567,6 +11908,7 @@ fn run_rural_loan_menu(
     );
 
     let mut phase = "planning";
+    let mut rea_overwrite = false;
     let mut phase_started = Instant::now();
     let mut safe_summary = None::<serde_json::Value>;
     let mut output_copy = None::<PathBuf>;
@@ -11580,7 +11922,7 @@ fn run_rural_loan_menu(
                 display_path_for_user(&global.output_dir)
             )
         })?;
-        let candidate = if legacy_xls_com {
+        let candidate = if legacy_xls_com || current_extension == "xlsm" {
             let candidate_dir = current.parent().unwrap_or(&global.output_dir);
             unique_workbook_candidate_preserving_extension(current, candidate_dir, suffix)
         } else {
@@ -11850,6 +12192,11 @@ fn run_rural_loan_menu(
                 phase = "in_place_execution";
                 phase_started = Instant::now();
                 let in_place_engine = pytools_core::inplace_edit::InPlaceEngine::Openpyxl;
+                let mut engine_label = if edit_route != WorkbookEditRoute::Openpyxl {
+                    pytools_core::rea_overwrite::ENGINE
+                } else {
+                    in_place_engine.label()
+                };
                 emit_rural_loan_menu_event(
                     log_view,
                     &mut events,
@@ -11858,22 +12205,106 @@ fn run_rural_loan_menu(
                         feature_id,
                         "in_place_execution",
                         "started",
-                        format!("正在使用 {} 就地修改本期工作簿", in_place_engine.label()),
+                        format!("正在使用 {engine_label} 就地修改本期工作簿"),
                         &progress,
                         None,
                         &["Rust", "pytools-core", "in-place"],
-                        Some(in_place_engine.label()),
+                        Some(engine_label),
                         None,
                     ),
                 );
-                let outcome = pytools_core::inplace_edit::execute_in_place(plan, in_place_engine)
+                let mut cache_notice = None;
+                let expected_hash = expected_target_hash
+                    .as_deref()
+                    .context("本期目标快照缺失")?;
+                let rea_result = if edit_route != WorkbookEditRoute::Openpyxl {
+                    let mut session = pytools_core::rea_overwrite::OverwriteSession::new(
+                        &run_id,
+                        &global.log_dir,
+                    );
+                    match session.execute(plan, expected_hash) {
+                        Err(error)
+                            if edit_route == WorkbookEditRoute::Auto
+                                && plan.format == excel_editor::WorkbookFormat::Xlsx
+                                && pytools_core::rea_overwrite::can_fallback(&error) =>
+                        {
+                            emit_rural_loan_menu_event(
+                                log_view,
+                                &mut events,
+                                new_rural_loan_menu_event(
+                                    &run_started,
+                                    feature_id,
+                                    "engine_fallback",
+                                    "warning",
+                                    format!("ASPOSE RUST 未写入，切换 Openpyxl：{error:#}"),
+                                    &progress,
+                                    None,
+                                    &["Rust", "Openpyxl"],
+                                    Some(engine_label),
+                                    Some(pytools_core::rea_overwrite::error_code(&error)),
+                                ),
+                            );
+                            None
+                        }
+                        result => Some(result),
+                    }
+                } else {
+                    None
+                };
+                let commit = if let Some(result) = rea_result {
+                    rea_overwrite = true;
+                    let (outcome, commit) = result.context("stage=in_place_execution")?;
+                    cache_notice = pytools_core::rea_overwrite::cache_notice(&outcome);
+                    execution = serde_json::json!({
+                        "mode": "in_place",
+                        "engine": engine_label,
+                        "worker": outcome,
+                        "cache_notice": cache_notice,
+                    });
+                    commit
+                } else {
+                    engine_label = in_place_engine.label();
+                    let outcome = pytools_core::inplace_edit::execute_openpyxl_at_snapshot(
+                        plan,
+                        expected_hash,
+                    )
                     .context("stage=in_place_execution")?;
-                execution = serde_json::json!({
-                    "mode": "in_place",
-                    "engine": in_place_engine.label(),
-                    "execution": outcome.execution,
-                });
-                target_commit = Some(serde_json::to_value(&outcome.commit)?);
+                    execution = serde_json::json!({
+                        "mode": "in_place",
+                        "engine": engine_label,
+                        "execution": outcome.execution,
+                    });
+                    outcome.commit
+                };
+                if let Some(notice) = commit.conflict_notice() {
+                    output_copy = Some(commit.target.clone());
+                    emit_rural_loan_menu_event(
+                        log_view,
+                        &mut events,
+                        new_rural_loan_menu_event(
+                            &run_started,
+                            feature_id,
+                            "safe_commit",
+                            "warning",
+                            notice,
+                            &progress,
+                            Some(commit.elapsed_ms),
+                            &["Rust", "file-commit"],
+                            Some(engine_label),
+                            None,
+                        ),
+                    );
+                }
+                target_commit = Some(serde_json::to_value(&commit)?);
+                if let Some(notice) = cache_notice {
+                    emit_rural_loan_menu_event(
+                        log_view, &mut events, new_rural_loan_menu_event(
+                            &run_started, feature_id, "formula_cache", "warning", notice,
+                            &progress, None, &["Rust", pytools_core::rea_overwrite::ENGINE],
+                            Some(engine_label), None,
+                        ),
+                    );
+                }
                 emit_rural_loan_menu_event(
                     log_view,
                     &mut events,
@@ -11886,7 +12317,7 @@ fn run_rural_loan_menu(
                         &progress,
                         Some(phase_started.elapsed().as_millis()),
                         &["Rust", "pytools-core", "in-place"],
-                        Some(in_place_engine.label()),
+                        Some(engine_label),
                         None,
                     ),
                 );
@@ -12103,8 +12534,9 @@ fn run_rural_loan_menu(
         }
     }
 
-    if result.is_err() && log_view != "off" {
+    if let Some(error) = result.as_ref().err().filter(|_| log_view != "off") {
         let error_type = match phase {
+            "in_place_execution" if rea_overwrite => pytools_core::rea_overwrite::error_code(error),
             "com_execution" => "excel_com_operation_error",
             "engine_execution" => "excel_modifier_error",
             "safe_commit" => "target_commit_error",
@@ -12122,7 +12554,7 @@ fn run_rural_loan_menu(
                 &progress,
                 Some(phase_started.elapsed().as_millis()),
                 &["Rust", "pytools-core"],
-                None,
+                (rea_overwrite && phase == "in_place_execution").then_some(pytools_core::rea_overwrite::ENGINE),
                 Some(error_type),
             ),
         );
@@ -12178,9 +12610,14 @@ fn run_rural_loan_menu(
             .and_then(|value| value.get("changed_cells"))
             .and_then(serde_json::Value::as_u64)
         {
+            let changed_metric = if target_commit.as_ref().is_some_and(|commit| commit["operation"] == "conflict_copy_created") {
+                "另存副本单元格数"
+            } else {
+                "已更新单元格数"
+            };
             unified
                 .tracker
-                .set_business_metric("已更新单元格数", serde_json::json!(changed));
+                .set_business_metric(changed_metric, serde_json::json!(changed));
         }
     }
     unified.set_existing_timing(started_at.clone(), run_started.elapsed().as_millis());
@@ -12647,7 +13084,7 @@ fn write_normalize_unified_log(
         let state = match file.status.as_str() {
             "failed" => FileStatus::Failed,
             "planned" => FileStatus::Skipped,
-            "applied" | "no_changes" => FileStatus::Succeeded,
+            "applied" | "no_changes" | "conflict_copy_created" => FileStatus::Succeeded,
             _ => continue,
         };
         let _ = tracker.transition(position, state);
@@ -12882,6 +13319,7 @@ fn user_friendly_normalize_status(status: &str) -> &str {
     match status {
         "planned" => "已生成计划，尚未修改",
         "applied" => "已修改",
+        "conflict_copy_created" => "另存副本",
         "no_changes" => "无需修改",
         "failed" => "失败",
         other => other,
@@ -13027,7 +13465,11 @@ fn run_fx_header_batch(arguments: Vec<String>, interactive: bool) -> Result<()> 
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let run_id = format!("pytools-pt-7-4-{}-{nonce}", std::process::id());
-    pytools_core::aspose_edit::bind_run_id(&run_id);
+    if view == "off" {
+        pytools_core::aspose_edit::bind_run_with_temporary_diagnostics(&run_id);
+    } else {
+        pytools_core::aspose_edit::bind_run_logs(&run_id, &log_dir);
+    }
     let mut unified_tracker = pytools_core::run_logging::RunTracker::with_id(
         "PT-7-4",
         "修改外汇工作表页眉",
@@ -13102,15 +13544,15 @@ fn run_fx_header_batch(arguments: Vec<String>, interactive: bool) -> Result<()> 
         );
 
         let file_started = Instant::now();
-        let candidate = unique_workbook_candidate(input, &output_dir, "fx_header");
+        let candidate = unique_workbook_candidate_preserving_extension(input, &output_dir, "fx_header");
         let mut current_stage = "input_validation";
         let item_result = (|| -> Result<serde_json::Value> {
             anyhow::ensure!(
                 !pytools_core::aspose_edit::xlsx_only_selection()
                     || input
                         .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx")),
-                "所选修改模式仅支持 XLSX；未回退 COM，原文件未修改"
+                        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm")),
+                "所选修改模式要求 XLSX 或 XLSM；未回退 COM，原文件未修改"
             );
 
             if in_place.is_none() {
@@ -13232,7 +13674,7 @@ fn run_fx_header_batch(arguments: Vec<String>, interactive: bool) -> Result<()> 
             };
             current_stage = "profile_inspection";
             let profile_started = Instant::now();
-            let profile = excel_editor::inspect_xlsx_profile(input)?;
+            let profile = excel_editor::inspect_ooxml_workbook_profile(input)?;
             emit_fx_header_event(
                 &mut events,
                 view,
@@ -13349,8 +13791,10 @@ fn run_fx_header_batch(arguments: Vec<String>, interactive: bool) -> Result<()> 
                     } else if in_place.is_some() {
                         if engine == Some("ooxml_patch") {
                             "已通过 OOXML 页眉定点补丁校验候选"
+                        } else if engine == Some("aspose_rust") {
+                            "已通过 ASPOSE RUST 页眉修改并校验候选"
                         } else {
-                            "OOXML 定点补丁不适用，已由 Openpyxl 保护回退并校验候选"
+                            "已通过 Openpyxl 页眉修改并校验候选"
                         }
                     } else {
                         "已通过 ExcelModifier 修改并验证候选工作簿"
@@ -13359,6 +13803,8 @@ fn run_fx_header_batch(arguments: Vec<String>, interactive: bool) -> Result<()> 
                     Some(execution_started),
                     if engine == Some("ooxml_patch") {
                         &["pytools-core", "ooxml-patch"][..]
+                    } else if engine == Some("aspose_rust") {
+                        &["pytools-core", "ASPOSE RUST"][..]
                     } else {
                         &["pytools-core", "excel-editor", "openpyxl_worker"][..]
                     },
@@ -13704,15 +14150,24 @@ fn create_fx_header_copy(
         .collect::<Result<Vec<_>>>()?;
     anyhow::ensure!(!updates.is_empty(), "FX header copy has no operations");
     verify_planning_snapshot(input, Some(expected_source_hash))?;
-    let preflight = ooxml_patch::preflight_header_text_patch(input, &updates)
-        .context("preflight FX header text patch")?;
-    anyhow::ensure!(
-        preflight.replacements > 0,
-        "FX header patch found no matching text"
-    );
-    if pytools_core::aspose_edit::route_override().is_some()
-        || std::env::var_os(pytools_core::excel_edit_router::ROUTE_ENV).is_some()
-    {
+    let routed = pytools_core::aspose_edit::route_override().is_some()
+        || std::env::var_os(pytools_core::excel_edit_router::ROUTE_ENV).is_some();
+    let (modified_sheets, replacements) = if plan.format == excel_editor::WorkbookFormat::Xlsm {
+        anyhow::ensure!(routed, "XLSM 页眉修改需要 ASPOSE RUST 路由");
+        let inventory = excel_reader::read_header_inventory(input)?;
+        let replacements = updates.iter().map(|update| {
+            inventory.iter().find(|sheet| sheet.sheet_name == update.sheet_name)
+                .map_or(0, |sheet| sheet.headers.iter()
+                    .map(|header| header.text.matches(update.search.as_str()).count()).sum::<usize>())
+        }).sum::<usize>();
+        (updates.len(), replacements)
+    } else {
+        let preflight = ooxml_patch::preflight_header_text_patch(input, &updates)
+            .context("preflight FX header text patch")?;
+        (preflight.modified_sheets, preflight.replacements)
+    };
+    anyhow::ensure!(replacements > 0, "FX header patch found no matching text");
+    if routed {
         anyhow::ensure!(
             !candidate.exists(),
             "拒绝覆盖已存在的 FX 页眉路由候选文件：{}",
@@ -13730,7 +14185,8 @@ fn create_fx_header_copy(
         if pytools_core::result_validation::check_content()
             && !matches!(
                 execution.engine,
-                excel_editor::EngineId::AsposeWorker | excel_editor::EngineId::OpenpyxlWorker
+                excel_editor::EngineId::AsposeWorker | excel_editor::EngineId::AsposeRust
+                    | excel_editor::EngineId::OpenpyxlWorker
             )
         {
             ooxml_patch::validate_header_text_patch(input, candidate, &updates)
@@ -13742,8 +14198,8 @@ fn create_fx_header_copy(
             return Ok(serde_json::json!({
                 "engine": pytools_core::excel_core_diag::engine_label(execution.engine),
                 "execution": "validated_excel_edit_plan_candidate",
-                "modified_sheets": preflight.modified_sheets,
-                "replacements": preflight.replacements,
+                "modified_sheets": modified_sheets,
+                "replacements": replacements,
             }));
         }
         let output = specialized_report_copy_path(input, "PyTools_专用报表处理结果")?;
@@ -13757,16 +14213,15 @@ fn create_fx_header_copy(
             "engine": pytools_core::excel_core_diag::engine_label(execution.engine),
             "execution": "created_and_validated_excel_edit_plan_copy",
             "output": output,
-            "modified_sheets": preflight.modified_sheets,
-            "replacements": preflight.replacements,
+            "modified_sheets": modified_sheets,
+            "replacements": replacements,
             "publication": publication,
         }));
     }
     let written = ooxml_patch::replace_header_text(input, candidate, &updates)
         .context("write temporary FX header copy")?;
     anyhow::ensure!(
-        written.replacements == preflight.replacements
-            && written.modified_sheets == preflight.modified_sheets,
+        written.replacements == replacements && written.modified_sheets == modified_sheets,
         "FX header copy output differs from the preflight result"
     );
     if pytools_core::result_validation::check_content() {
@@ -13810,6 +14265,37 @@ fn execute_fx_header_in_place(
     expected_source_hash: &str,
     options: &ParsedCli,
 ) -> Result<serde_json::Value> {
+    use pytools_core::aspose_edit::{ModifyExecutionScope, ModifyMode};
+    if pytools_core::aspose_edit::requested_mode() == ModifyMode::AsposeRustAuto
+        && plan.format == excel_editor::WorkbookFormat::Xlsx
+    {
+        let trial = {
+            let _engine = ModifyExecutionScope::enter(ModifyMode::AsposeRust)?;
+            execute_fx_header_in_place(input, candidate, plan, expected_source_hash, options)
+        };
+        match trial {
+            Err(error)
+                if error
+                    .downcast_ref::<excel_editor::ExcelModifierError>()
+                    .is_some_and(|error| {
+                        error.kind
+                            == excel_editor::ExcelModifierErrorKind::AllBackendsRejectedBeforeWrite
+                    }) =>
+            {
+                let _engine = ModifyExecutionScope::enter(ModifyMode::Auto)?;
+                let mut outcome = execute_fx_header_in_place(
+                    input,
+                    candidate,
+                    plan,
+                    expected_source_hash,
+                    options,
+                )?;
+                outcome["aspose_rust_fallback"] = serde_json::json!(format!("{error:#}"));
+                return Ok(outcome);
+            }
+            result => return result,
+        }
+    }
     match create_fx_header_copy(input, candidate, plan, expected_source_hash, false) {
         Ok(mut execution) => {
             let commit = replace_target_from_candidate(candidate, input, expected_source_hash)
@@ -14075,6 +14561,7 @@ fn run_rename_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
     );
     let mut unified =
         UnifiedRunSession::new(&log_dir, "PT-4-5", "按配置修改 Sheet 名", log_view, None);
+    pytools_core::aspose_edit::bind_run_logs(&unified.tracker.run_id, &log_dir);
     let result = run_batch_sheet_rename(&config, &options.positional, recursive);
     let report = match result {
         Ok(report) => report,
@@ -16744,6 +17231,7 @@ fn run_wide_summary_cli_report(
         feature_id.to_lowercase(),
         std::process::id()
     );
+    pytools_core::aspose_edit::bind_run_logs(&run_id, &log_dir);
     let mut events = Vec::<WideSummaryRunEvent>::new();
     let source_paths = if options.positional.is_empty() {
         let discovery_started = Instant::now();
@@ -18841,6 +19329,98 @@ fn emit_wide_summary_event(
 }
 
 fn run_summary_used_range_cli(arguments: Vec<String>, interactive: bool) -> Result<()> {
+    run_summary_used_range(arguments, interactive, None)
+}
+
+struct UsedRangeReplacement {
+    target: PathBuf,
+    sheet: String,
+    hash: String,
+}
+
+struct UsedRangeScratch(PathBuf);
+
+impl Drop for UsedRangeScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl UsedRangeReplacement {
+    fn publish(&self, summary: &Path, scratch: &Path, run_id: &str) -> Result<excel_editor::EngineId> {
+        use excel_editor::{EditOperation as Op, ExcelEditPlan, PreservationRequirement as P};
+        let snapshot = pytools_core::file_commit::snapshot_workbook(&self.target, &self.hash)?;
+        let names = excel_reader::verify_readable_workbook(snapshot.path())?;
+        let index = names.iter().position(|name| name.eq_ignore_ascii_case(&self.sheet))
+            .context("目标工作簿缺少指定工作表")?;
+        let sheet = &names[index];
+        let temporary = (1..)
+            .map(|number| format!("__RustTools_{number}"))
+            .find(|name| !names.iter().any(|existing| existing.eq_ignore_ascii_case(name)))
+            .context("分配临时工作表名称")?;
+        let extent = excel_reader::read_xlsx_worksheet_extents(summary)?
+            .into_iter().next().context("汇总结果没有工作表")?;
+        let last = pytools_core::rule_engine::cell_address(extent.max_row.max(1), extent.max_column.max(1));
+        let range = format!("A1:{last}");
+        let plan = ExcelEditPlan {
+            request_id: run_id.to_owned(),
+            input: snapshot.path().to_owned(),
+            output: scratch.join("replacement.xlsx"),
+            format: excel_editor::WorkbookFormat::Xlsx,
+            workbook: excel_editor::inspect_xlsx_profile(snapshot.path())?,
+            operations: vec![
+                Op::CreateSheet { name: temporary.clone() },
+                Op::DeleteSheet { name: sheet.clone() },
+                Op::CreateSheetAt { name: sheet.clone(), index },
+                Op::ImportRange {
+                    source_workbook: std::fs::canonicalize(summary)?,
+                    source_sheet: extent.name,
+                    source_range: range,
+                    target_sheet: sheet.clone(),
+                    target_start: "A1".to_owned(),
+                    copy_values: true,
+                    copy_formulas: false,
+                    style_mode: excel_editor::RangeStyleMode::Full,
+                    copy_comments: false,
+                    copy_merges: true,
+                    copy_row_heights: true,
+                    copy_column_widths: true,
+                    copy_row_hidden: true,
+                    copy_column_hidden: true,
+                    copy_outline_levels: true,
+                    copy_all_row_dimensions: true,
+                    copy_all_column_dimensions: true,
+                    materialize_blank_cells: false,
+                    hide_zero: false,
+                },
+                Op::DeleteSheet { name: temporary },
+            ],
+            preserve: [
+                P::CellValuesAndTypes, P::FormulaText, P::CommentsAndPositions,
+                P::Styles, P::MergedRanges, P::ConditionalFormatting, P::DataValidations,
+                P::DefinedNames, P::RowAndColumnDimensions, P::PageSettings,
+                P::HeaderFooterText, P::Relationships, P::SheetIdentityAndOrder,
+                P::FreezePanes, P::AutoFilter,
+            ].into_iter().collect(),
+            drop_allowed: std::collections::BTreeMap::from([(
+                sheet.clone(),
+                std::collections::BTreeSet::from([P::RowAndColumnDimensions]),
+            )]),
+        };
+        let execution = pytools_core::inplace_edit::execute_candidate(
+            &plan, pytools_core::inplace_edit::InPlaceEngine::Openpyxl,
+        ).context("生成并校验汇总替换候选")?;
+        pytools_core::file_commit::commit_edit_execution(&execution, &self.target, &self.hash)
+            .context("安全提交汇总替换候选")?;
+        Ok(execution.engine)
+    }
+}
+
+fn run_summary_used_range(
+    arguments: Vec<String>,
+    interactive: bool,
+    replacement: Option<UsedRangeReplacement>,
+) -> Result<()> {
     let options = parse_cli_arguments(arguments)?;
     let output_dir = options
         .values
@@ -18872,6 +19452,20 @@ fn run_summary_used_range_cli(arguments: Vec<String>, interactive: bool) -> Resu
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let run_id = format!("pytools-pt-6-1-{}-{nonce}", std::process::id());
+    let scratch = if let Some(replacement) = &replacement {
+        anyhow::ensure!(
+            !options.positional.iter().filter_map(|source| std::fs::canonicalize(source).ok())
+                .any(|source| source == replacement.target),
+            "目标工作簿也在汇总源文件中，拒绝替换"
+        );
+        let parent = replacement.target.parent().context("目标工作簿缺少父目录")?;
+        let path = parent.join(format!(".{run_id}"));
+        std::fs::create_dir(&path).context("创建汇总隔离目录")?;
+        Some(UsedRangeScratch(path))
+    } else {
+        None
+    };
+    let summary_dir = scratch.as_ref().map_or(output_dir.as_path(), |scratch| scratch.0.as_path());
     use pytools_core::run_logging::{EventWriter, FileStatus, Level, RunTracker, SheetStatus};
     let mut tracker = RunTracker::with_id(
         "PT-6-1",
@@ -18899,7 +19493,7 @@ fn run_summary_used_range_cli(arguments: Vec<String>, interactive: bool) -> Resu
     let mut diagnostic_failed = false;
     let mut events = Vec::<SummaryRunEvent>::new();
     let mut next_sheet_index = std::collections::HashMap::<usize, usize>::new();
-    let result = summarize_used_ranges_with_progress(&options.positional, &output_dir, |event| {
+    let result = summarize_used_ranges_with_progress(&options.positional, summary_dir, |event| {
         let input_index = event.progress.current_input_index;
         if let Some(index) = input_index {
             match (
@@ -19030,6 +19624,56 @@ fn run_summary_used_range_cli(arguments: Vec<String>, interactive: bool) -> Resu
             emit_summary_batch_event_view(log_view, &event);
         }
         events.push(event);
+    });
+    let result = result.and_then(|mut summary| {
+        if let (Some(replacement), Some(scratch), Some(generated)) =
+            (&replacement, &scratch, &summary.path)
+        {
+            let started = Instant::now();
+            let publication = replacement.publish(generated, &scratch.0, &run_id);
+            let (status, message) = match &publication {
+                Ok(engine) => {
+                    tracker.record_engine(&engine.to_string());
+                    ("succeeded", format!("已使用 {engine} 替换工作表 {}", replacement.sheet))
+                }
+                Err(error) => ("failed", format!("汇总工作表替换失败：{error:#}")),
+            };
+            let mut event = tracker.event(
+                if publication.is_ok() { Level::Info } else { Level::Error },
+                "summary_sheet_replace", "summary_sheet_replace", status, &message,
+            );
+            event.elapsed_ms = Some(started.elapsed().as_millis());
+            event.file_name = Some(pytools_core::run_logging::portable_file_name(&replacement.target));
+            event.sheet_name = Some(replacement.sheet.clone());
+            event.engine = publication.as_ref().ok().map(ToString::to_string);
+            let error_type = publication.is_err().then(|| "summary_sheet_replace_error".to_owned());
+            event.error_code = publication.is_err().then(|| "SUMMARY_SHEET_REPLACE_FAILED".to_owned());
+            events.push(SummaryRunEvent {
+                sequence: events.last().map_or(1, |previous| previous.sequence + 1),
+                timestamp: Local::now().to_rfc3339(),
+                phase: "summary_sheet_replace".to_owned(),
+                status: status.to_owned(),
+                user_message: message.clone(),
+                progress: events.last().map_or_else(Default::default, |previous| previous.progress.clone()),
+                file_name: event.file_name.clone(),
+                stage_elapsed_ms: event.elapsed_ms,
+                total_elapsed_ms: run_started.elapsed().as_millis(),
+                components: vec!["pytools-core".to_owned(), "excel-editor".to_owned()],
+                actual_engine: event.engine.clone(),
+                error_type,
+            });
+            if let Some(writer) = diagnostic.as_mut() {
+                if let Err(error) = writer.write(&event) {
+                    eprintln!("汇总替换日志写入失败：{error}");
+                }
+            }
+            if log_view != "off" {
+                eprintln!("{message}");
+            }
+            publication?;
+            summary.path = Some(replacement.target.clone());
+        }
+        Ok(summary)
     });
 
     if matches!(&result, Ok(summary) if !summary.saved) {
@@ -19844,7 +20488,8 @@ fn choose_conversion_mode<R: BufRead, W: Write>(
     operation_id: &str,
 ) -> Result<Option<&'static str>> {
     use pytools_core::conversion::{
-        XLS_INDEPENDENT_ENGINE, XLS_INDEPENDENT_LABEL, XLS_SIMPLE_FULL_ENGINE, XLS_SIMPLE_FULL_LABEL,
+        XLS_LINKED_ENGINE, XLS_LINKED_LABEL,
+        XLS_SIMPLE_FULL_ENGINE, XLS_SIMPLE_FULL_LABEL,
     };
     use pytools_core::engine_reference::{default_conversion_hint, hint, menu_timing, write_note};
     let excel = operation_id == "files.office_conversion.excel";
@@ -19862,7 +20507,7 @@ fn choose_conversion_mode<R: BufRead, W: Write>(
             if cfg!(any(windows, target_os = "linux")) {
                 writeln!(
                     output,
-                    "  2 {XLS_INDEPENDENT_LABEL}（BIFF8；自动输出 XLSX / XLSM，转换后用 BetterOffice 重算）"
+                    "  2 {XLS_LINKED_LABEL}（BIFF8；自动输出 XLSX / XLSM，转换后重算：ASPOSE RUST → BetterOffice）"
                 )?;
             }
             writeln!(output, "  3 Aspose .NET（{}；XLS → XLSX 或 XLSM）", menu_timing("4-4-xls", "aspose"))?;
@@ -19892,7 +20537,7 @@ fn choose_conversion_mode<R: BufRead, W: Write>(
             Some("1") if excel => return Ok(Some("auto")),
             Some("1") => return Ok(Some("com")),
             Some("2") if excel && cfg!(any(windows, target_os = "linux")) => {
-                return Ok(Some(XLS_INDEPENDENT_ENGINE));
+                return Ok(Some(XLS_LINKED_ENGINE));
             }
             Some("3") if excel => {
                 if let Err(error) = pytools_core::aspose_edit::ModifyMode::Aspose.preflight() {
@@ -19935,6 +20580,7 @@ fn choose_validation_calc_mode<R: BufRead, W: Write>(
             "  3 BetterOffice（{}）  不回退",
             menu_timing("1-5", "betteroffice")
         )?;
+        writeln!(output, "  4 ASPOSE RUST（XLSX 副本重算）")?;
         if cfg!(target_os = "linux") {
             writeln!(output, "模板和源支持 XLSX/XLSM；XLS 请先用 4-4 的纯 Rust 转换。")?;
         } else {
@@ -19946,6 +20592,7 @@ fn choose_validation_calc_mode<R: BufRead, W: Write>(
             Some("1") => ValidationCalcMode::Auto,
             Some("2") if cfg!(windows) => ValidationCalcMode::Com,
             Some("3") => ValidationCalcMode::BetterOffice,
+            Some("4") => ValidationCalcMode::AsposeRust,
             Some("0") | None => return Ok(None),
             _ => {
                 writeln!(output, "请选择列表中的计算模式，或输入 0 返回")?;
@@ -23149,6 +23796,7 @@ fn run_extract_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
     let mut log_dir = None::<PathBuf>;
     let mut log_view = None::<String>;
     let mut append_existing = false;
+    let mut keep_full_sheet_style = false;
     let mut source_workbooks = Vec::new();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -23179,6 +23827,7 @@ fn run_extract_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
                 let _ = arguments.next().context("--platform requires an id")?;
             }
             "--append-existing" => append_existing = true,
+            "--keep-full-sheet-style" => keep_full_sheet_style = true,
             "--help" | "-h" => {
                 print_usage();
                 return Ok(());
@@ -23238,6 +23887,7 @@ fn run_extract_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
         nonce
     );
     use pytools_core::run_logging::{EventWriter, Level, RunTracker};
+    pytools_core::aspose_edit::bind_run_logs(&run_id, &log_dir);
     let view = log_view.as_deref().unwrap_or("user");
     if view == "user" {
         eprintln!(
@@ -23317,12 +23967,13 @@ fn run_extract_sheets(arguments: Vec<String>, interactive: bool) -> Result<()> {
     let mut events = Vec::<SummaryRunEvent>::new();
     let mut sheet_stats = pytools_core::run_logging::SheetStats::default();
     let mut log_write_warning_emitted = false;
-    let result = run_extract_sheets_candidate_with_progress(
+    let result = run_extract_sheets_candidate_with_options(
         &source_workbooks,
         &tasks,
         &output_dir,
         append_existing,
         None,
+        keep_full_sheet_style,
         |event| {
             if view == "off" {
                 events.push(event.clone());
@@ -24451,7 +25102,7 @@ fn print_usage() {
          wide-summary writes a summary workbook and the configured intermediate target; use menu 2-3 to append that intermediate to historical data\n\
          summary-used-range [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <source.xlsx|xlsm|xls (Windows)>...\n\
          summary-named-ranges --template <workbook.xlsx|xlsm> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <source.xlsx|xlsm>...\n\
-         summary-named-validation --template <workbook.xlsx|xlsm> [--config <config.xlsx>] [--calc-engine auto|com|betteroffice] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <source.xls|xlsx|xlsm>...\n\
+         summary-named-validation --template <workbook.xlsx|xlsm> [--config <config.xlsx>] [--calc-engine auto|com|betteroffice|aspose-rust] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <source.xls|xlsx|xlsm>...\n\
          summary-comments --template <workbook.xlsx|xlsm> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <source.xlsx|xlsm|xls (Windows)>...\n\
          excel-open-repair [--recursive] [--log-dir <dir>] [--log-view user|developer|off] <file-or-directory>... (修复 Excel COM 无法打开的 .xlsx/.xlsm；只产出修复副本，原件不变)\n\
          dedup-comment-plan --input <workbook.xlsx> --output <candidate.xlsx> [--action check|mark|delete] [--plan-output <plan.json>] [--capabilities <json> --platform <id>]\n\
@@ -24485,15 +25136,15 @@ fn print_usage() {
          archive-date-copy --target-root <dir> [--config <config.xlsx>] [--output-dir <dir>] <file-or-directory>...\n\
          archive-type-copy --config <config.xlsx> --target-root <dir> [--output-dir <dir>] <file-or-directory>...\n\
          archive-execute-plan --plan <archive-plan.xlsx> [--output-dir <dir>]\n\
-         convert-excel --config <config.xlsx> [--to xlsx|xlsm|auto] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
+         convert-excel --config <config.xlsx> [--to xlsx|xlsm|auto] [--engine auto|xls-linked|aspose|com|pywin32|xls-simple-full] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
          convert-word --config <config.xlsx> [--to docx] [--engine auto|com|pywin32] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
-         convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-independent|aspose|com|pywin32|xls-simple-full|native]\n\
-         ASPOSE RUST（xls-independent，Windows/Linux）和 Aspose .NET（aspose）接受 XLS，默认自动选格式。ASPOSE RUST 使用报告 475 的平台对应 CLI（RUSTTOOLS_XLS_CONVERTER_EXE 可指定绝对路径）；含 VBA 时两种引擎均校验宏项目后输出 XLSM。\n\
+         convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-linked|aspose|com|pywin32|xls-simple-full|native]\n\
+         ASPOSE RUST（xls-linked，Windows/Linux crate 直连）和 Aspose .NET（aspose）接受 XLS，默认自动选格式。含 VBA 时校验宏项目后输出 XLSM。\n\
          xls-simple-full 只接受 BIFF8 XLS。默认按每个源文件选格式（含 VBA 用 XLSM，其余用 XLSX）；此路径接受 --to auto 或 --to xlsm。非 BIFF8 探针路径的 convert-file 必须指定 --to\n\
-         Windows BIFF8 XLS → XLSX 自动路由：ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全）。Linux 跳过 COM。含 VBA 的 XLSM 路由在两端均为 ASPOSE RUST → Aspose .NET → Rust 转换（全）。Word 仅支持 Windows COM\n\
+         Windows 普通 BIFF8 XLS → XLSX 自动路由：ASPOSE RUST 直连 → Aspose .NET → Excel/WPS COM → Rust 转换（全）。Linux 或含 VBA 的 XLSM 跳过 COM。Word 仅支持 Windows COM\n\
          native = 按值重建（C01，丢弃样式/公式缓存）；Excel 公式文本保留但不重算，CSV 按文本写入\n\
                    ISO 日期/时长、错误值、空文本和检测到的 1904 epoch XLS/XLSM/XLSB 会拒绝转换\n\
-         pytools extract-sheets --config <workbook.xlsx> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] [--append-existing] <source.xlsx>...\n\
+         pytools extract-sheets --config <workbook.xlsx> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] [--append-existing] [--keep-full-sheet-style] <source.xlsx>...\n\
          pytools region-sum-check [--config <workbook.xlsx>] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <source.xlsx>...\n\
          pytools file-sort-prefix --config <workbook.xlsx> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
          pytools remove-file-sort-prefix --config <workbook.xlsx> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] [<file>...]\n\

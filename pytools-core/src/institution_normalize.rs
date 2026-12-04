@@ -412,6 +412,19 @@ where
     }
 
     let mut com_runtime = crate::conversion_engine::ConversionRuntime::default();
+    let mut rea = if options.in_place
+        && matches!(
+            options.engine.as_deref(),
+            Some("aspose-rust" | "aspose-rust-auto")
+        ) {
+        let global = crate::config::load_global(config_path.as_ref())?;
+        Some(crate::rea_overwrite::OverwriteSession::new(
+            &run_id,
+            &global.log_dir,
+        ))
+    } else {
+        None
+    };
     for (index, input) in inputs.iter().enumerate() {
         let file_name = input
             .file_name()
@@ -452,6 +465,7 @@ where
             &mapping,
             &options,
             &mut com_runtime,
+            rea.as_mut(),
             &mut report,
             &mut on_event,
             progress,
@@ -584,6 +598,7 @@ fn build_and_optionally_apply_institution_plan(
     mapping: &[(String, String)],
     options: &InstitutionNormalizeRunOptions,
     com_runtime: &mut crate::conversion_engine::ConversionRuntime,
+    rea: Option<&mut crate::rea_overwrite::OverwriteSession>,
     report: &mut InstitutionNormalizeRunReport,
     on_event: &mut impl FnMut(&InstitutionNormalizeEvent),
     progress: InstitutionNormalizeProgress,
@@ -597,7 +612,13 @@ fn build_and_optionally_apply_institution_plan(
     let mut stage_components = BTreeMap::new();
     let mut actual_engine = None;
     let legacy_xls = has_extension(input, "xls");
-    if crate::aspose_edit::xlsx_only_selection() && !has_extension(input, "xlsx") {
+    let engine_option = options.engine.as_deref();
+    let auto_rea = engine_option == Some("aspose-rust-auto");
+    let menu_engine = matches!(
+        engine_option,
+        Some("aspose-rust" | "aspose-rust-auto" | "openpyxl-only")
+    );
+    if !menu_engine && crate::aspose_edit::xlsx_only_selection() && !has_extension(input, "xlsx") {
         return Err(normalize_file_failure(
             "format_check",
             "unsupported_format",
@@ -607,9 +628,10 @@ fn build_and_optionally_apply_institution_plan(
         .attach_state(&timings, &stage_components, actual_engine.as_deref()));
     }
     if !has_extension(input, "xlsx")
+        && !(options.in_place && menu_engine && has_extension(input, "xlsm"))
         && !(legacy_xls
             && options.in_place
-            && matches!(options.engine.as_deref(), Some("com" | "auto")))
+            && matches!(engine_option, Some("com" | "auto" | "aspose-rust-auto")))
     {
         return Err(normalize_file_failure(
             "format_check",
@@ -622,7 +644,11 @@ fn build_and_optionally_apply_institution_plan(
     // 就地修改的 .xlsx 走 openpyxl 引擎：先做运行时预检（与执行共用同一
     // 解析入口，含协议握手），失败时如实告知原因与修复建议，避免进入
     // 执行阶段后才给出误导性的“没有已验收的修改引擎”。
-    if options.in_place && !legacy_xls && !crate::aspose_edit::aspose_selected() {
+    if options.in_place
+        && !legacy_xls
+        && rea.is_none()
+        && (menu_engine || !crate::aspose_edit::aspose_selected())
+    {
         if let Some(reason) = crate::inplace_edit::openpyxl_unavailable_reason() {
             return Err(normalize_file_failure(
                 "engine_readiness_check",
@@ -753,7 +779,7 @@ fn build_and_optionally_apply_institution_plan(
             None,
             None,
         );
-        let profile_result = excel_editor::inspect_xlsx_profile(input);
+        let profile_result = excel_editor::inspect_ooxml_workbook_profile(input);
         timings.profile_inspection_ms = profile_started.elapsed().as_millis();
         let profile = match profile_result {
             Ok(profile) => profile,
@@ -787,6 +813,16 @@ fn build_and_optionally_apply_institution_plan(
                 return Err(failure);
             }
         };
+        if profile.format == WorkbookFormat::Xlsm
+            && profile.features_present.contains(&excel_editor::WorkbookFeature::DigitalSignatures)
+        {
+            return Err(normalize_file_failure(
+                "profile_inspection",
+                "signed_workbook",
+                "含数字签名的 XLSM 不支持修改，以免破坏签名",
+                None,
+            ).attach_state(&timings, &stage_components, actual_engine.as_deref()));
+        }
         emit_institution_stage(
             report,
             on_event,
@@ -1125,6 +1161,8 @@ fn build_and_optionally_apply_institution_plan(
             "Calamine".to_owned(),
             "pywin32 COM".to_owned(),
         ]
+    } else if rea.is_some() {
+        vec!["Rust".to_owned(), crate::rea_overwrite::ENGINE.to_owned()]
     } else if options.in_place {
         // 就地模式统一使用 openpyxl，不预挂 rust_xlsxwriter。
         vec!["Rust".to_owned(), "in-place".to_owned()]
@@ -1162,6 +1200,35 @@ fn build_and_optionally_apply_institution_plan(
         None,
         None,
     );
+    let rea_result = rea.filter(|_| !legacy_xls).and_then(|worker| {
+        let result = plan_result
+            .plan
+            .as_ref()
+            .context("ASPOSE RUST 覆盖缺少编辑计划")
+            .and_then(|plan| worker.execute(plan, &expected_source_hash));
+        match result {
+            Err(error) if auto_rea && has_extension(input, "xlsx")
+                && crate::rea_overwrite::can_fallback(&error) => {
+                emit_institution_stage(
+                    report,
+                    on_event,
+                    "engine_fallback",
+                    "warning",
+                    format!("ASPOSE RUST 未写入，切换 Openpyxl：{error:#}"),
+                    &progress,
+                    &file_name,
+                    None,
+                    selected_components.clone(),
+                    Some(crate::rea_overwrite::ENGINE.to_owned()),
+                    Some(crate::rea_overwrite::error_code(&error).to_owned()),
+                    None,
+                    None,
+                );
+                None
+            }
+            result => Some(result),
+        }
+    });
     let execution_result: Result<(
         Option<serde_json::Value>,
         String,
@@ -1193,9 +1260,26 @@ fn build_and_optionally_apply_institution_plan(
                 Some(commit),
             )
         })
+    } else if let Some(result) = rea_result {
+        actual_engine = Some(crate::rea_overwrite::ENGINE.to_owned());
+        result.map(|(outcome, commit)| {
+            let notice = crate::rea_overwrite::cache_notice(&outcome);
+            (
+                Some(serde_json::json!({
+                    "engine": crate::rea_overwrite::ENGINE,
+                    "mode": "in_place",
+                    "worker": outcome,
+                    "cache_notice": notice,
+                    "commit": commit,
+                })),
+                crate::rea_overwrite::ENGINE.to_owned(),
+                selected_components.clone(),
+                Some(commit),
+            )
+        })
     } else if options.in_place {
         let engine = match options.engine.as_deref() {
-            Some("openpyxl") | Some("umya") | Some("auto") | None => {
+            Some("openpyxl" | "openpyxl-only" | "aspose-rust-auto" | "umya" | "auto") | None => {
                 Ok(crate::inplace_edit::InPlaceEngine::Openpyxl)
             }
             Some(other) => Err(anyhow::anyhow!(
@@ -1207,7 +1291,12 @@ fn build_and_optionally_apply_institution_plan(
                 .plan
                 .as_ref()
                 .ok_or_else(|| anyhow!("Openpyxl modification requires an XLSX edit plan"))?;
-            crate::inplace_edit::execute_in_place(plan, engine).map(|outcome| {
+            let result = if menu_engine {
+                crate::inplace_edit::execute_openpyxl_at_snapshot(plan, &expected_source_hash)
+            } else {
+                crate::inplace_edit::execute_in_place(plan, engine)
+            };
+            result.map(|outcome| {
                 let engine_name =
                     crate::excel_core_diag::engine_label(outcome.execution.engine).to_owned();
                 let mut components = vec!["Rust".to_owned(), "in-place".to_owned()];
@@ -1269,7 +1358,9 @@ fn build_and_optionally_apply_institution_plan(
     let execution = execution_result.map_err(|error| {
         let modifier_error = error.downcast_ref::<excel_editor::ExcelModifierError>();
         let route_diagnostic = modifier_error.and_then(|error| serde_json::to_value(error).ok());
+        let rea_failed = actual_engine.as_deref() == Some(crate::rea_overwrite::ENGINE);
         let error_type = match modifier_error.map(|error| error.kind) {
+            _ if rea_failed => crate::rea_overwrite::error_code(&error),
             Some(
                 excel_editor::ExcelModifierErrorKind::NoEligibleBackend
                 | excel_editor::ExcelModifierErrorKind::AllBackendsRejectedBeforeWrite,
@@ -1282,6 +1373,8 @@ fn build_and_optionally_apply_institution_plan(
             error_type,
             if legacy_xls {
                 format!("Excel/WPS COM did not produce a verified replacement: {error:#}")
+            } else if rea_failed {
+                format!("{error:#}")
             } else if modifier_route {
                 format!("ExcelModifier execution failed: {error:#}")
             } else {
@@ -1313,6 +1406,13 @@ fn build_and_optionally_apply_institution_plan(
     })?;
     let (execution_value, execution_engine, execution_components, in_place_commit) = execution;
     actual_engine = Some(execution_engine.clone());
+    if let Some(notice) = execution_value.as_ref().and_then(|value| value["cache_notice"].as_str()) {
+        emit_institution_stage(
+            report, on_event, "formula_cache", "warning", notice.to_owned(),
+            &progress, &file_name, None, selected_components.clone(), actual_engine.clone(),
+            None, None, None,
+        );
+    }
     stage_components.insert("engine_execution".to_owned(), execution_components);
     emit_institution_stage(
         report,
@@ -1367,7 +1467,7 @@ fn build_and_optionally_apply_institution_plan(
     );
     let commit = if let Some(commit) = in_place_commit {
         // 就地模式：execute_in_place 已完成候选校验、快照核对与安全替换，无需再次发布。
-        timings.safe_commit_ms = commit_started.elapsed().as_millis();
+        timings.safe_commit_ms = commit.elapsed_ms;
         commit
     } else {
         let commit_result = (|| -> Result<crate::file_commit::TargetCommitReport> {
@@ -1417,7 +1517,7 @@ fn build_and_optionally_apply_institution_plan(
         report,
         on_event,
         "safe_commit",
-        "completed",
+        if commit.is_conflict_copy() { "warning" } else { "completed" },
         if let Some(notice) = commit.conflict_notice() {
             notice
         } else if options.in_place {
@@ -1441,7 +1541,7 @@ fn build_and_optionally_apply_institution_plan(
 
     Ok(InstitutionNormalizeFileResult {
         file_name: file_name.clone(),
-        status: "applied".to_owned(),
+        status: if commit.is_conflict_copy() { "conflict_copy_created" } else { "applied" }.to_owned(),
         branch_sheets: plan_result.branch_sheets,
         mapped_sheets: plan_result.mapped_sheets,
         mapped_rows: plan_result.mapped_rows,
@@ -2714,7 +2814,9 @@ fn cleanup_institution_normalize_candidate(candidate: &Path) -> Result<()> {
     ensure!(
         file_name.starts_with(".pytools-institution-normalize-")
             && candidate.extension().is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("xlsx") || extension.eq_ignore_ascii_case("xls")
+                extension.eq_ignore_ascii_case("xlsx")
+                    || extension.eq_ignore_ascii_case("xlsm")
+                    || extension.eq_ignore_ascii_case("xls")
             }),
         "refusing to clean up a path that is not a generated PT-7-2 candidate"
     );
@@ -2815,6 +2917,9 @@ fn user_message_for_normalize_failure(
         "unsupported_format" => {
             format!("跳过 {index}/{total}：{file_name}，当前候选仅支持 .xlsx；原文件未修改。")
         }
+        "signed_workbook" => format!(
+            "拒绝 {index}/{total}：{file_name}，含数字签名的 XLSM 不支持修改；原文件未修改。"
+        ),
         "openpyxl_runtime_unavailable" => {
             // 预检失败的原因自带修复建议（运行时缺失/worker 过旧等），如实透出。
             let reason = failure_diagnostic
@@ -2828,6 +2933,10 @@ fn user_message_for_normalize_failure(
         "backend_execution_failed" => {
             format!("失败 {index}/{total}：{file_name}，工作簿修改未通过验证；原文件未安全替换。")
         }
+        "aspose_rust_unavailable" => format!("失败 {index}/{total}：{file_name}，ASPOSE RUST 覆盖 Worker 不可用。"),
+        "aspose_rust_unsupported" => format!("失败 {index}/{total}：{file_name}，ASPOSE RUST 拒绝此覆盖计划。"),
+        "aspose_rust_validation_failed" => format!("失败 {index}/{total}：{file_name}，ASPOSE RUST 覆盖候选未通过校验。"),
+        "aspose_rust_commit_failed" => format!("失败 {index}/{total}：{file_name}，ASPOSE RUST 候选未能安全提交。"),
         _ => format!("失败 {index}/{total}：{file_name}，该文件未完成安全处理；请查看开发诊断。"),
     }
 }
@@ -2915,14 +3024,12 @@ pub fn build_institution_normalize_plan(
 
     let input = input.as_ref();
     let output = output.as_ref();
-    if !has_extension(input, "xlsx") || !has_extension(output, "xlsx") {
+    let format = workbook_profile.format;
+    if !matches!(format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm)
+        || !has_extension(input, format.extension()) || !has_extension(output, format.extension())
+    {
         return Err(anyhow!(
-            "institution normalization edit plans currently accept only .xlsx"
-        ));
-    }
-    if workbook_profile.format != WorkbookFormat::Xlsx {
-        return Err(anyhow!(
-            "institution normalization edit plans require an XLSX workbook profile"
+            "institution normalization requires matching XLSX or XLSM paths and workbook profile"
         ));
     }
 
@@ -3020,7 +3127,7 @@ pub fn build_institution_normalize_plan(
             request_id: request_id.into(),
             input: input.to_path_buf(),
             output: output.to_path_buf(),
-            format: WorkbookFormat::Xlsx,
+            format,
             workbook: workbook_profile,
             operations,
             preserve,

@@ -127,12 +127,12 @@ pub fn validation_auto_route_hint(config_path: &Path) -> &'static str {
         "当前配置直接使用 Excel/WPS COM"
     } else if config.fallback_available() {
         if cfg!(windows) {
-            "BetterOffice → Excel/WPS COM 回退"
+            "ASPOSE RUST → BetterOffice → Excel/WPS COM"
         } else {
-            "BetterOffice → LibreOffice Calc 回退"
+            "ASPOSE RUST → BetterOffice → LibreOffice Calc"
         }
     } else {
-        "BetterOffice；当前配置无平台回退"
+        "ASPOSE RUST → BetterOffice；当前配置无平台回退"
     }
 }
 
@@ -178,6 +178,7 @@ pub fn current_policy_hint(context: &str) -> Option<String> {
         RouteMode::BetterOfficeOnly => "betteroffice_modify",
         RouteMode::RustNativeOnly => "rustnative",
         RouteMode::AsposeOnly => "aspose",
+        RouteMode::AsposeRustOnly | RouteMode::AsposeRustAuto => "aspose_rust",
         RouteMode::Auto => "route_auto",
     };
     Some(format!(
@@ -196,6 +197,8 @@ pub fn modification_policy_description(mode: crate::excel_edit_router::RouteMode
         RouteMode::BetterOfficeOnly => "BetterOffice，不切换其他引擎",
         RouteMode::RustNativeOnly => "RustNative OOXML，不切换其他引擎",
         RouteMode::AsposeOnly => "Aspose .NET，保留评估水印，不切换其他引擎",
+        RouteMode::AsposeRustOnly => "ASPOSE RUST",
+        RouteMode::AsposeRustAuto => "ASPOSE RUST → Openpyxl",
         RouteMode::Auto => {
             "按修改计划选择 RustNative OOXML、UMYA 或 Openpyxl；满足安全条件时才回退 Openpyxl"
         }
@@ -206,7 +209,7 @@ pub fn modification_policy_description(mode: crate::excel_edit_router::RouteMode
 fn xlsx_modification_hint(context: &str) -> &'static str {
     match context {
         "1-1" => "Calamine 读取 XLS/XLSX 源；Rust 新建 XLSX；Openpyxl 修改既有 XLSX 目标",
-        "2-3" => "新建 XLSX：Rust；追加既有 XLSX：Openpyxl；Windows 既有 XLS：Excel/WPS COM",
+        "2-3" => "既有 XLSX：自动 ASPOSE RUST → Openpyxl，或手动选择；新建 XLSX：Rust；Windows 既有 XLS：Excel/WPS COM",
         "5-4" => "XLSX：OOXML 定点页眉修改；就地修改允许安全回退 Openpyxl",
         "5-6" => "新建 XLSX：Rust；追加既有目标：Openpyxl",
         _ => "XLSX 修改：Openpyxl",
@@ -245,10 +248,10 @@ pub fn default_conversion_hint(operation: &str) -> &'static str {
         }
         ("files.excel_open_repair", _, _) => "XLSX：OOXML 修复；XLS 转换不可用",
         ("files.office_conversion.excel", true, _) => {
-            "BIFF8 XLS：ASPOSE RUST → Aspose .NET → Excel/WPS COM → Rust 转换（全）；含 VBA 输出 XLSM，跳过 COM"
+            "普通 XLS：ASPOSE RUST 直连 → Aspose .NET → Excel/WPS COM → Rust 转换（全）；含 VBA 输出 XLSM，跳过 COM"
         }
         ("files.office_conversion.excel", _, true) => {
-            "BIFF8 XLS：ASPOSE RUST → Aspose .NET → Rust 转换（全）；含 VBA 输出 XLSM"
+            "BIFF8 XLS：ASPOSE RUST 直连 → Aspose .NET → Rust 转换（全）；含 VBA 输出 XLSM"
         }
         ("files.office_conversion.word", true, _) => "Word/WPS COM（仅 Windows；DOC/WPS/WPT → DOCX）",
         (_, true, _) => "Excel/WPS COM（优先 Excel，按原规则使用 WPS）",

@@ -135,7 +135,7 @@ SDK 归档追溯补充：支持归档的新 Cells Worker 在 SDK Save 结束、�
 
 ## 11. 日志目录和文件命名
 
-显式 `--log-dir` 优先；全局配置中显式填写的“日志目录”按配置文件基准目录解析。新建配置的“日志目录”留空，让程序使用默认路径；既有非空配置保持原值。未配置时，使用与当前工作目录无关的每用户可写目录：Windows 为 `%LOCALAPPDATA%\rust-tools\logs`（不可用时采用用户目录回退）；Linux 为 `$XDG_STATE_HOME/rust-tools/logs`，否则为 `$HOME/.local/state/rust-tools/logs`；系统目录不可用时回退到系统临时目录。
+显式 `--log-dir` 优先，其次使用全局配置中非空的“日志目录”，沿用原配置路径解析规则。留空时写入运行根目录下的 `logs`。根目录配置 `config.xlsx` 使用其所在目录，随包的 `config/config.xlsx` 和旧布局 `PyCode/config.xlsx` 使用配置子目录的上一级。没有配置的命令使用可执行文件所在目录。根目录的 `logs` 不可写时，Windows 回退到 `%LOCALAPPDATA%\rust-tools\logs`，Linux 回退到 `$XDG_STATE_HOME/rust-tools/logs` 或 `$HOME/.local/state/rust-tools/logs`。没有可用的用户状态环境路径时使用系统临时目录。
 
 新结构化事件存入 `<log_dir>/run-events/<feature_id>_<run_id>.jsonl`。`UnifiedRunSession` 的统一汇总写入 `<log_dir>/run-unified/<feature_id>_<run_id>.json`。PT-6-1 等已有入口还保留旧命名/字段的运行 JSON，例如 `PT-6-1_<run_id>.json`；其他遗留业务日志也按旧接口继续保存。日志路径由配置或 CLI 参数决定，不允许默认写到 `C:\Users\AZI\Desktop\VibeCode` 根目录。
 

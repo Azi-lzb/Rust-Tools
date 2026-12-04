@@ -1,4 +1,4 @@
-//! Explicit, scoped modification selection. Aspose is never an automatic route.
+//! Scoped workbook modification routes and diagnostics.
 use anyhow::{Context, Result, bail, ensure};
 use excel_aspose::{
     AsposeWorkerBackend, CellStyle, ModifyEngine, ModifyRequest, WorkbookOperation,
@@ -24,16 +24,27 @@ pub enum ModifyMode {
     Auto,
     Openpyxl,
     Aspose,
+    AsposeRust,
+    AsposeRustAuto,
+    AsposeRustStaticPrint,
     Umya,
     BetterOffice,
     RustNative,
 }
+
+pub fn rust_editing_available() -> bool {
+    cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux")))
+}
+
 impl ModifyMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Openpyxl => "openpyxl",
             Self::Aspose => "aspose",
+            Self::AsposeRust => "aspose-rust",
+            Self::AsposeRustAuto => "aspose-rust-auto",
+            Self::AsposeRustStaticPrint => "aspose-rust-static-print",
             Self::Umya => "umya",
             Self::BetterOffice => "betteroffice",
             Self::RustNative => "rustnative",
@@ -43,6 +54,8 @@ impl ModifyMode {
         match value {
             "auto" => Ok(Self::Auto),
             "openpyxl" => Ok(Self::Openpyxl),
+            "aspose-rust" => Ok(Self::AsposeRust),
+            "aspose-rust-auto" => Ok(Self::AsposeRustAuto),
             "aspose" => {
                 bail!("Aspose 仅保留用于 XLS→XLSX 转换，请选择 auto、openpyxl、umya 或 rustnative")
             }
@@ -73,6 +86,9 @@ impl ModifyMode {
 struct ContextState {
     mode: ModifyMode,
     run_id: String,
+    log_dir: Option<PathBuf>,
+    temporary_diagnostics: bool,
+    menu_route: bool,
     engine: Option<AsposeWorkerBackend>,
 }
 thread_local! { static STATE: RefCell<ContextState> = RefCell::new(ContextState::default()); }
@@ -85,12 +101,23 @@ impl ModifyExecutionScope {
     pub fn enter(mode: ModifyMode) -> Result<Self> {
         mode.preflight()?;
         let previous = STATE.with(|s| {
-            let run_id = s.borrow().run_id.clone();
+            let (run_id, log_dir, temporary_diagnostics, menu_route) = {
+                let state = s.borrow();
+                (
+                    state.run_id.clone(),
+                    state.log_dir.clone(),
+                    state.temporary_diagnostics,
+                    state.menu_route,
+                )
+            };
             std::mem::replace(
                 &mut *s.borrow_mut(),
                 ContextState {
                     mode,
                     run_id,
+                    log_dir,
+                    temporary_diagnostics,
+                    menu_route,
                     ..Default::default()
                 },
             )
@@ -99,6 +126,12 @@ impl ModifyExecutionScope {
             previous: Some(previous),
             _thread: PhantomData,
         })
+    }
+
+    pub fn enter_menu(mode: ModifyMode) -> Result<Self> {
+        let scope = Self::enter(mode)?;
+        STATE.with(|state| state.borrow_mut().menu_route = true);
+        Ok(scope)
     }
 }
 impl Drop for ModifyExecutionScope {
@@ -111,12 +144,50 @@ impl Drop for ModifyExecutionScope {
 pub fn bind_run_id(run_id: &str) {
     STATE.with(|s| s.borrow_mut().run_id = run_id.to_owned());
 }
+pub(crate) fn current_run_id() -> Option<String> {
+    STATE.with(|state| {
+        let state = state.borrow();
+        (!state.run_id.is_empty()).then(|| state.run_id.clone())
+    })
+}
+pub fn bind_run_logs(run_id: &str, log_dir: &Path) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.run_id = run_id.to_owned();
+        state.log_dir = Some(log_dir.to_owned());
+        state.temporary_diagnostics = false;
+    });
+}
+
+pub fn bind_run_with_temporary_diagnostics(run_id: &str) {
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.run_id = run_id.to_owned();
+        state.log_dir = None;
+        state.temporary_diagnostics = true;
+    });
+}
+
+pub(crate) fn temporary_diagnostics() -> bool {
+    STATE.with(|state| state.borrow().temporary_diagnostics)
+}
+
+pub(crate) fn current_log_dir() -> Option<PathBuf> {
+    STATE.with(|state| state.borrow().log_dir.clone())
+}
+pub(crate) fn menu_route_selected() -> bool {
+    STATE.with(|state| state.borrow().menu_route)
+}
 pub fn route_override() -> Option<crate::excel_edit_router::RouteConfig> {
     use crate::excel_edit_router::{RouteConfig, RouteMode};
     STATE.with(|s| match s.borrow().mode {
         ModifyMode::Auto => None,
         ModifyMode::Openpyxl => Some(RouteConfig::new(RouteMode::OpenpyxlOnly)),
         ModifyMode::Aspose => Some(RouteConfig::new(RouteMode::AsposeOnly)),
+        ModifyMode::AsposeRust | ModifyMode::AsposeRustStaticPrint => {
+            Some(RouteConfig::new(RouteMode::AsposeRustOnly))
+        }
+        ModifyMode::AsposeRustAuto => Some(RouteConfig::new(RouteMode::AsposeRustAuto)),
         ModifyMode::Umya => Some(RouteConfig::new(RouteMode::UmyaOnly)),
         ModifyMode::BetterOffice => Some(RouteConfig::new(RouteMode::BetterOfficeOnly)),
         ModifyMode::RustNative => Some(RouteConfig::new(RouteMode::RustNativeOnly)),
@@ -128,7 +199,9 @@ pub fn requested_mode() -> ModifyMode {
 /// Explicit modifiers in these menus have an XLSX-only contract. Auto retains
 /// legacy per-feature COM handling; selecting Openpyxl never implies COM.
 pub fn xlsx_only_selection() -> bool {
-    aspose_selected() || route_override().is_some()
+    aspose_selected()
+        || route_override()
+            .is_some_and(|route| route.mode != crate::excel_edit_router::RouteMode::AsposeRustAuto)
 }
 pub fn aspose_selected() -> bool {
     route_override()
@@ -157,6 +230,7 @@ fn operations(plan: &ExcelEditPlan) -> Result<Vec<WorkbookOperation>> {
                             "Aspose 拒绝无法往返保留的数字或超过 15 位有效数字的整数；长标识请使用文本"
                         );
                         return Ok(WorkbookOperation::EditPlanOperation {
+                            write_mode: None,
                             operation: serde_json::to_value(op)?,
                         });
                     }
@@ -166,6 +240,7 @@ fn operations(plan: &ExcelEditPlan) -> Result<Vec<WorkbookOperation>> {
                             "Aspose 日期序列无效"
                         );
                         return Ok(WorkbookOperation::EditPlanOperation {
+                            write_mode: None,
                             operation: serde_json::to_value(op)?,
                         });
                     }
@@ -176,6 +251,7 @@ fn operations(plan: &ExcelEditPlan) -> Result<Vec<WorkbookOperation>> {
                             "Aspose 未验证此 Excel 错误类型"
                         );
                         return Ok(WorkbookOperation::EditPlanOperation {
+                            write_mode: None,
                             operation: serde_json::to_value(op)?,
                         });
                     }
@@ -237,6 +313,7 @@ fn operations(plan: &ExcelEditPlan) -> Result<Vec<WorkbookOperation>> {
                     replacement: replacement.clone(),
                 },
                 _ => WorkbookOperation::EditPlanOperation {
+                    write_mode: None,
                     operation: serde_json::to_value(op)?,
                 },
             })
@@ -322,7 +399,7 @@ impl AsposeEditBackend {
             let import_sources: Vec<PathBuf> = ops
                 .iter()
                 .filter_map(|op| {
-                    if let WorkbookOperation::EditPlanOperation { operation } = op {
+                    if let WorkbookOperation::EditPlanOperation { operation, .. } = op {
                         if operation["operation"].as_str() == Some("import_range") {
                             return operation["source_workbook"]
                                 .as_str()

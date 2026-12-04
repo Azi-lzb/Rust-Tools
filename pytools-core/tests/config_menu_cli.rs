@@ -90,9 +90,58 @@ fn missing_configuration_bootstraps_through_menu_and_can_be_viewed() -> Result<(
     assert_eq!(workbook.sheets[0].name, "全局配置");
     assert_eq!(
         load_global(&config)?.log_dir,
-        pytools_core::run_logging::default_log_dir()
+        root.path().join("app/logs")
     );
     assert!(stdout.contains("源文件扩展名"));
+    Ok(())
+}
+
+#[test]
+fn flat_configuration_keeps_default_logs_in_its_own_root() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let app = root.path().join("app");
+    fs::create_dir(&app)?;
+    let config = app.join("config.xlsx");
+    pytools_core::config_admin::initialize_new_config(&config)?;
+    let logs = app.join("logs");
+    assert_eq!(load_global(&config)?.log_dir, logs);
+    let mut menu = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["menu", "--config"])
+        .arg(&config)
+        .args(["--log-view", "developer"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    send_menu_input(&mut menu, "7\n2\n0\n0\n")?;
+    let output = menu.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read_dir(&logs)?.any(|file| {
+        file.is_ok_and(|file| {
+            file.file_name()
+                .to_string_lossy()
+                .starts_with("pytools-config-view-")
+        })
+    }));
+    assert!(!root.path().join("logs").exists());
+    Ok(())
+}
+
+#[test]
+fn unavailable_root_logs_fall_back_to_user_state() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = root.path().join("config.xlsx");
+    pytools_core::config_admin::initialize_new_config(&config)?;
+    let unavailable_logs = root.path().join("logs");
+    fs::write(&unavailable_logs, b"existing file")?;
+    let fallback = load_global(&config)?.log_dir;
+    assert!(fallback.is_absolute());
+    assert!(fallback.ends_with(Path::new("rust-tools").join("logs")));
+    assert_eq!(fs::read(unavailable_logs)?, b"existing file");
     Ok(())
 }
 
@@ -244,6 +293,13 @@ fn reloading_configuration_updates_output_directory_for_the_running_menu() -> Re
         &mut stdout,
         &mut transcript,
         &mut transcript_cursor,
+        "输出方式> ",
+    )?;
+    send_menu_input(&mut child, "1\n")?;
+    read_menu_until(
+        &mut stdout,
+        &mut transcript,
+        &mut transcript_cursor,
         "文件路径> ",
     )?;
     send_menu_input(&mut child, &format!("{}\n", source.display()))?;
@@ -369,7 +425,7 @@ fn existing_configuration_repair_menu_uses_openpyxl_without_external_capability(
     write_incomplete_config(&config)?;
     let source_before = fs::read(&config)?;
 
-    let output = run_menu(&config, "7\n1\n1\n0\n0\n", "developer")?;
+    let output = run_menu(&config, "7\n1\n1\n3\n0\n0\n", "developer")?;
     anyhow::ensure!(
         output.status.success(),
         "configuration repair menu failed: {}",
@@ -428,6 +484,23 @@ fn existing_configuration_repair_menu_uses_openpyxl_without_external_capability(
         engines.iter().any(|engine| engine == "calamine")
             && engines.iter().any(|engine| engine == "openpyxl")
     }));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the verified Windows Worker from REA report 597"]
+fn unified_worker_prepares_and_commits_config_repair_via_menu() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = root.path().join("app/config/config.xlsx");
+    write_incomplete_config(&config)?;
+    let before = fs::read(&config)?;
+    let output = run_menu(&config, "7\n1\n1\n2\ny\n0\n0\n", "developer")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("[候选已验证]") && stdout.contains("aspose_rust"), "{stdout}");
+    assert_ne!(fs::read(&config)?, before, "{stdout}");
+    assert!(read_workbook(&config)?.sheets.len() > 1);
     Ok(())
 }
 

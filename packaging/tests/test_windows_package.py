@@ -29,7 +29,7 @@ class PackageTests(unittest.TestCase):
             "-ArchiveDirectory", str(self.root / "archives"), *args,
         ], capture_output=True, text=True, encoding="utf-8", errors="replace")
 
-    def test_includes_cells_but_excludes_words_and_old_manifest(self):
+    def test_includes_cells_but_excludes_external_xls_converter_and_words(self):
         for folder, names in (("aspose", ("AsposeWorker.exe", "AsposeWorker.dll", "AsposeWorker.runtimeconfig.json", "Aspose.Cells.dll", "coreclr.dll", "AsposeWorker.pdb")), ("aspose-words", ("Aspose.Words.dll",))):
             worker = self.root / "dist/workers" / folder
             worker.mkdir(parents=True)
@@ -50,7 +50,7 @@ class PackageTests(unittest.TestCase):
             names = {name.replace("\\", "/") for name in archive.namelist()}
             self.assertEqual(archive.read("RustTools.exe"), release.read_bytes())
             self.assertIn("workers/aspose/Aspose.Cells.dll", names)
-            self.assertIn("workers/xls-converter/xlsx-research.exe", names)
+            self.assertFalse(any(name.startswith("workers/xls-converter/") for name in names))
             self.assertFalse(any(name.startswith("workers/aspose-words/") or name.endswith(".pdb") for name in names))
             self.assertNotIn("workers/MANIFEST.json", names)
             self.assertIn("config/config.xlsx", names)

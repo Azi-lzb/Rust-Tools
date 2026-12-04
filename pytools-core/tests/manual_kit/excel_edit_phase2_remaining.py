@@ -102,7 +102,7 @@ for index,(menu,mode) in enumerate(cases):
               '--view','developer',str(source)]
         proc=invoke(args)
     else:
-        transcript='7\n1\n1\n0\n0\n' if menu=='7-1' else '2\n3\n0\n0\n'
+        transcript='7\n1\n1\n3\n0\n0\n' if menu=='7-1' else '2\n3\n3\n0\n0\n'
         args=['menu','--config',str(config_path),'--log-view','developer']
         proc=invoke(args,transcript)
     after={str(p):digest(p) for p in folder.rglob('*.xlsx')}
