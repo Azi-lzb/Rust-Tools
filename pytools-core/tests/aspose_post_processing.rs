@@ -259,7 +259,12 @@ fn archive_preserves_raw_copy_hash_and_avoids_collisions() {
     assert_eq!(sha(&archive_one.path), archive_one.sha256, "earlier archive intact");
     assert_eq!(archive_two.sha256, sha(&second));
     let macro_candidate = dir.join("candidate.xlsm");
-    fs::write(&macro_candidate, b"synthetic raw XLSM archive bytes").unwrap();
+    let vba = dir.join("project.bin");
+    fs::write(&vba, b"inert VBA part for archive verification").unwrap();
+    let mut macro_workbook = rust_xlsxwriter::Workbook::new();
+    macro_workbook.add_vba_project(&vba).unwrap();
+    macro_workbook.add_worksheet().write_string(0, 0, "value").unwrap();
+    macro_workbook.save(&macro_candidate).unwrap();
     let archive_macro = archive_raw_candidate(&macro_candidate, &diagnostics).unwrap();
     assert_eq!(archive_macro.sha256, sha(&macro_candidate));
     // Trace record written beside the archive with input sheet list or unknown.
