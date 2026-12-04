@@ -12,7 +12,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub use aspose_rea_xlsx::independent_calc::recalculate_copy as recalculate_rust_xlsx_copy;
+pub use aspose_rea_xlsx::independent_calc::{
+    TextCollationUnavailable, recalculate_copy as recalculate_rust_xlsx_copy,
+};
 
 #[derive(Debug)]
 pub enum EngineError {

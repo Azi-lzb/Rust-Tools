@@ -198,7 +198,9 @@ pub fn write_trace_record(
     inputs: &[InputWorkbookTrace],
     outcome: &EvaluationPostOutcome,
 ) -> Result<PathBuf> {
-    let record_path = archive.path.with_extension("json");
+    let mut record_name = archive.path.as_os_str().to_owned();
+    record_name.push(".json");
+    let record_path = PathBuf::from(record_name);
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -38,6 +38,14 @@ fn config(root: &Path, engine: &str) -> Result<PathBuf> {
     Ok(path)
 }
 fn fixtures(root: &Path, count: usize) -> Result<(PathBuf, Vec<PathBuf>)> {
+    fixtures_with_formula(
+        root,
+        count,
+        "=IF(SUM('数据'!B2:B3)='参数'!A1,\"通过\",\"校验失败：金额不平\")",
+    )
+}
+
+fn fixtures_with_formula(root: &Path, count: usize, formula: &str) -> Result<(PathBuf, Vec<PathBuf>)> {
     let template = root.join("template.xlsx");
     let mut book = rust_xlsxwriter::Workbook::new();
     let sheet = book.add_worksheet();
@@ -47,10 +55,7 @@ fn fixtures(root: &Path, count: usize) -> Result<(PathBuf, Vec<PathBuf>)> {
     sheet.write_formula(
         1,
         3,
-        rust_xlsxwriter::Formula::new(
-            "=IF(SUM('数据'!B2:B3)='参数'!A1,\"通过\",\"校验失败：金额不平\")",
-        )
-        .set_result("STALE"),
+        rust_xlsxwriter::Formula::new(formula).set_result("STALE"),
     )?;
     book.add_worksheet()
         .set_name("参数")?
@@ -200,9 +205,44 @@ fn calculation_menu_previews_com_when_configuration_selects_it() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_auto_text_collation_falls_back_to_betteroffice() -> Result<()> {
+    let r = root("linux-text-collation")?;
+    let config = config(&r, "betteroffice")?;
+    let formula = "=IF(\"a\"=\"A\",\"错|相同\",\"错|不同\")";
+    let (template, sources) = fixtures_with_formula(&r, 1, formula)?;
+    let before = fs::read(&sources[0])?;
+    let template_before = fs::read(&template)?;
+
+    let output = run(&r, &config, "auto", &template, &sources, true)?;
+    assert_ok(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("转用 BetterOffice：text collation"), "{stderr}");
+    assert!(stderr.contains("计算引擎：betteroffice (pure Rust)"), "{stderr}");
+    assert_eq!(history(&r)?["input_stats"]["succeeded"], 1);
+    let copy = read_workbook(r.join("output/副本/source-000.xlsx"))?;
+    assert_eq!(copy.sheets[0].formulas["D2"], &formula[1..]);
+    assert_eq!(copy.sheets[0].values["D2"]["value"], "错|相同");
+
+    let explicit = r.join("explicit-rust");
+    fs::create_dir(&explicit)?;
+    let output = run(&explicit, &config, "aspose-rust", &template, &sources, true)?;
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("text collation"), "{stderr}");
+    assert!(!stderr.contains("转用 BetterOffice"), "{stderr}");
+    assert_eq!(history(&explicit)?["input_stats"]["succeeded"], 0);
+    assert_eq!(fs::read(&sources[0])?, before);
+    assert_eq!(fs::read(&template)?, template_before);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn auto_calculation_requires_explicit_libreoffice_fallback_in_selected_config() -> Result<()> {
     let r = root("linux-opt-in")?;
-    let (template, sources) = fixtures(&r, 1)?;
+    // ASPOSE RUST refuses RANK and the long range exhausts BetterOffice's budget of one.
+    let (template, sources) =
+        fixtures_with_formula(&r, 1, "=RANK(B2,B2:B32768,0)+SUM(B2:B32768)")?;
     let before = fs::read(&sources[0])?;
     for fallback in ["auto", "libreoffice"] {
         let work = r.join(fallback);

@@ -112,7 +112,9 @@ fi
 
 echo "== staging openpyxl runtime (required; failure aborts the deb) =="
 # 复用统一暂存脚本：先落位到旧 libexec 布局，再重组为 /opt 自包含布局。
-"$WORKSPACE/packaging/openpyxl/stage-runtime.sh" pytools     "${OPENPYXL_RUNTIME_SOURCE:?set OPENPYXL_RUNTIME_SOURCE to the relocatable python runtime root}"     "$STAGING"
+bash "$WORKSPACE/packaging/openpyxl/stage-runtime.sh" pytools \
+    "${OPENPYXL_RUNTIME_SOURCE:?set OPENPYXL_RUNTIME_SOURCE to the relocatable python runtime root}" \
+    "$STAGING"
 
 echo "== assembling /opt/rusttools application root =="
 APP_ROOT="$STAGING/opt/rusttools"

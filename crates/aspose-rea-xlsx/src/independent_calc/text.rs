@@ -290,7 +290,7 @@ pub(super) fn compare_units(left: &[u16], right: &[u16]) -> Result<Ordering> {
 
 #[cfg(not(windows))]
 pub(super) fn compare_units(_left: &[u16], _right: &[u16]) -> Result<Ordering> {
-    anyhow::bail!("text collation is currently qualified only on Windows")
+    Err(super::TextCollationUnavailable.into())
 }
 
 pub(super) fn utf16_cache_markup(prefix: &str, units: &[u16]) -> String {

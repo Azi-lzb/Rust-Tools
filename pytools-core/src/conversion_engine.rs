@@ -1926,7 +1926,9 @@ pub(crate) fn recalculate_named_validation_with_rust(
         ];
         for cause in error.chain() {
             let message = cause.to_string();
-            if UNSUPPORTED.iter().any(|prefix| message.starts_with(prefix)) {
+            if cause.is::<excel_aspose::TextCollationUnavailable>()
+                || UNSUPPORTED.iter().any(|prefix| message.starts_with(prefix))
+            {
                 bail!(AsposeRustRecalcRefusal(message));
             }
         }

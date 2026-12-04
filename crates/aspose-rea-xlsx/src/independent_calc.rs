@@ -45,6 +45,18 @@ const MAX_VISITS: usize = 250_000;
 type Position = (u32, u32);
 type Address = (usize, Position);
 
+/// The platform lacks an Excel-compatible text comparer.
+#[derive(Debug)]
+pub struct TextCollationUnavailable;
+
+impl std::fmt::Display for TextCollationUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("text collation is currently qualified only on Windows")
+    }
+}
+
+impl std::error::Error for TextCollationUnavailable {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CalculationError {
     Div0,
@@ -2331,19 +2343,22 @@ mod tests {
             excluded: Vec::new(),
         }]);
         let values = calc
-            .preview("Data", &["C1".into(), "C2".into(), "C3".into()])
+            .preview("Data", &["C1".into(), "C3".into()])
             .unwrap()
             .into_iter()
             .map(|item| item.calculated)
             .collect::<Vec<_>>();
         assert_eq!(
             values,
-            [
-                Value::Number(95.0),
-                Value::Number(3.0),
-                Value::Error(CalculationError::NA),
-            ]
+            [Value::Number(95.0), Value::Error(CalculationError::NA)]
         );
+
+        let text_result = calc.preview("Data", &["C2".into()]);
+        if cfg!(windows) {
+            assert_eq!(text_result.unwrap()[0].calculated, Value::Number(3.0));
+        } else {
+            assert!(text_result.unwrap_err().is::<TextCollationUnavailable>());
+        }
     }
 
     #[test]

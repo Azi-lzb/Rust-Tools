@@ -258,26 +258,38 @@ fn archive_preserves_raw_copy_hash_and_avoids_collisions() {
     assert_ne!(archive_one.path, archive_two.path);
     assert_eq!(sha(&archive_one.path), archive_one.sha256, "earlier archive intact");
     assert_eq!(archive_two.sha256, sha(&second));
+    let macro_candidate = dir.join("candidate.xlsm");
+    fs::write(&macro_candidate, b"synthetic raw XLSM archive bytes").unwrap();
+    let archive_macro = archive_raw_candidate(&macro_candidate, &diagnostics).unwrap();
+    assert_eq!(archive_macro.sha256, sha(&macro_candidate));
     // Trace record written beside the archive with input sheet list or unknown.
     let input = book(&dir.join("input.xlsx"), &[("Data", "")]);
     let traced = trace_input_workbook(&input);
     assert_eq!(traced.sheets.as_deref(), Some(&["Data".to_owned()][..]));
     let unknown = trace(&dir.join("missing.xlsx"), None);
-    let record = write_trace_record(
-        &archive_two,
-        "run-1",
-        "request-1",
-        "aspose_worker (test)",
-        true,
-        &[traced, unknown],
-        &EvaluationPostOutcome::Processed,
-    )
-    .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-    assert_eq!(value["evaluation_sheet_post_processing"], "processed");
-    assert_eq!(value["inputs"][0]["sheets"][0], "Data");
-    assert!(value["inputs"][1]["sheets"].is_null(), "unknown stays null");
+    let inputs = [traced, unknown];
+    for (archive, name) in [
+        (&archive_one, "candidate.xlsx.json"),
+        (&archive_two, "candidate-1.xlsx.json"),
+        (&archive_macro, "candidate.xlsm.json"),
+    ] {
+        let record = write_trace_record(
+            archive,
+            "run-1",
+            "request-1",
+            "aspose_worker (test)",
+            true,
+            &inputs,
+            &EvaluationPostOutcome::Processed,
+        )
+        .unwrap();
+        assert_eq!(record.file_name().unwrap(), name);
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        assert_eq!(value["archive_sha256"], archive.sha256);
+        assert_eq!(value["evaluation_sheet_post_processing"], "processed");
+        assert_eq!(value["inputs"][0]["sheets"][0], "Data");
+        assert!(value["inputs"][1]["sheets"].is_null(), "unknown stays null");
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 
