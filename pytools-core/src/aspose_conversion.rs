@@ -135,7 +135,16 @@ impl AsposeConversionSession {
             crate::review_output::ReviewDestinationScope::enter_if_unset(output);
         (|| -> Result<()> {
             let mut saved = excel_reader::read_workbook(&candidate)?;
-            if has_vba {
+            let completed_shared_formulas =
+                !has_vba && complete_shared_formula_inventory(&input, &candidate, &mut source)?;
+            if completed_shared_formulas {
+                for sheet in &mut source.sheets {
+                    for formula in sheet.formulas.values_mut() {
+                        *formula = legacy_formula_spacing(formula);
+                    }
+                }
+            }
+            if has_vba || completed_shared_formulas {
                 for sheet in &mut saved.sheets {
                     for formula in sheet.formulas.values_mut() {
                         *formula = legacy_formula_spacing(formula);
@@ -212,6 +221,42 @@ impl AsposeConversionSession {
         writeln!(log, "{report}")?;
         Ok(serde_json::to_string(&report)?)
     }
+}
+
+fn complete_shared_formula_inventory(
+    input: &Path,
+    candidate: &Path,
+    source: &mut excel_reader::WorkbookDump,
+) -> Result<bool> {
+    use aspose_rea_biff::biff_records::{list_worksheet_root_records, read_workbook_stream};
+
+    let stream = read_workbook_stream(input)?;
+    if stream.get(4..6) != Some(&0x0600_u16.to_le_bytes()) {
+        return Ok(false);
+    }
+    let records = list_worksheet_root_records(&stream)?;
+    let has_missing_shared_formulas = records.iter().skip(1).any(|(name, records)| {
+        records.iter().any(|(id, _, _)| *id == 0x04bc)
+            && source.sheets.iter().any(|sheet| {
+                sheet.name == *name
+                    && records.iter().filter(|(id, _, _)| *id == 0x0006).count()
+                        > sheet.formulas.len()
+            })
+    });
+    if !has_missing_shared_formulas {
+        return Ok(false);
+    }
+
+    let mut decoded = excel_xls_simple::read_biff8_formulas(input, candidate)
+        .context("无法补全源 XLS 共享公式")?;
+    for sheet in &mut source.sheets {
+        if let Some(formulas) = decoded.remove(&sheet.name) {
+            for (address, formula) in formulas {
+                sheet.formulas.entry(address).or_insert(formula);
+            }
+        }
+    }
+    Ok(true)
 }
 
 // Aspose drops layout whitespace around operators and argument separators.

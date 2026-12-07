@@ -1057,8 +1057,8 @@ impl ConversionBatch<'_> {
             ));
         }
         let auto_xls = excel_auto && ext == "xls";
-        let safe_name = extended_probe || auto_xls;
-        let file_target = if (safe_name || independent || engine == "aspose") && target == "auto" {
+        let safe_name = extended_probe || independent || auto_xls;
+        let file_target = if (safe_name || engine == "aspose") && target == "auto" {
             excel_xls_simple::extended_output_extension(input)
         } else if target == "auto" {
             Ok("xlsx")
@@ -1077,11 +1077,11 @@ impl ConversionBatch<'_> {
                 .unwrap_or_else(|| Path::new("."));
             parent.join(target)
         };
-        if !safe_name && !independent {
+        if !safe_name {
             fs::create_dir_all(&file_output_dir)?;
         }
         let output_ready = file_target.and_then(|_| {
-            if safe_name || independent {
+            if safe_name {
                 fs::create_dir_all(&file_output_dir)
                     .with_context(|| format!("无法创建输出目录：{}", file_output_dir.display()))?;
             }
@@ -1089,7 +1089,7 @@ impl ConversionBatch<'_> {
         });
         let mut output = file_output_dir.join(format!("{stem}.{target}"));
         let mut i = 1;
-        while !safe_name && !independent && output.exists() {
+        while !safe_name && output.exists() {
             output = file_output_dir.join(format!("{stem}_{i}.{target}"));
             i += 1;
         }

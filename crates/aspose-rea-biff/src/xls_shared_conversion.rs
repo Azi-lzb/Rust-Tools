@@ -314,7 +314,13 @@ impl SharedFormulas {
                     );
                     ensure!(members.insert(cell), "duplicate shared formula cell");
                 }
-                ensure!(members.len() == usize::from(raw[7]), "shared cUse mismatch");
+                // Some BIFF8 producers leave cUse at zero even when FORMULA
+                // records explicitly bind to this anchor. Use those records
+                // for membership, with the range and uniqueness checks above.
+                ensure!(
+                    raw[7] == 0 || members.len() == usize::from(raw[7]),
+                    "shared cUse mismatch"
+                );
                 expand(&raw[10..], anchor)?;
                 groups.push(Group {
                     sheet: sheet.clone(),

@@ -115,6 +115,31 @@ pub struct VbaConversionSheet {
     pub comments: BTreeMap<String, String>,
 }
 
+/// Decode formulas from the source BIFF8 inventory, including shared members
+/// expanded in a private reader copy.
+pub fn read_biff8_formulas(
+    source: &Path,
+    workbook: &Path,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let bytes = fs::read(source)?;
+    let prepared = biff::prepare(&bytes, true, |link| {
+        ooxml_links::resolved_target(link, source, workbook, true)
+    })?;
+    let mut reader = Xls::new(Cursor::new(
+        prepared.decoding_copy.as_deref().unwrap_or(&bytes),
+    ))?;
+    prepared
+        .sheets
+        .iter()
+        .map(|sheet| {
+            Ok((
+                sheet.name.clone(),
+                read_prepared_formulas(&mut reader, sheet)?,
+            ))
+        })
+        .collect()
+}
+
 /// Restore all source VBA streams in a native XLSM candidate after checking
 /// the package bindings. Return BIFF formulas and comments for host validation.
 pub fn restore_saved_vba_project(
@@ -145,21 +170,9 @@ pub fn restore_saved_vba_project(
     ))?;
     let mut sheets = Vec::with_capacity(prepared.sheets.len());
     for sheet in &prepared.sheets {
-        let decoded = reader.worksheet_formula(&sheet.name)?;
-        let mut formulas = BTreeMap::new();
-        for &(row, col) in &sheet.formulas.all {
-            let address = row_col_to_cell(row, col as u16);
-            let formula = decoded
-                .get_value((row, col))
-                .filter(|formula| {
-                    !formula.trim().is_empty() && !sheet.formulas.omitted.contains(&(row, col))
-                })
-                .with_context(|| format!("无法核验源 XLS 公式：{}!{address}", sheet.name))?;
-            formulas.insert(address, formula.clone());
-        }
         sheets.push(VbaConversionSheet {
             name: sheet.name.clone(),
-            formulas,
+            formulas: read_prepared_formulas(&mut reader, sheet)?,
             comments: fallback_comments
                 .remove(&sheet.name)
                 .unwrap_or_else(|| sheet.layout.notes.cell_texts()),
@@ -169,6 +182,30 @@ pub fn restore_saved_vba_project(
         sheets,
         notices: vba_notices(prepared),
     })
+}
+
+fn read_prepared_formulas(
+    reader: &mut Xls<Cursor<&[u8]>>,
+    sheet: &biff::Sheet,
+) -> Result<BTreeMap<String, String>> {
+    // Only actual BIFF Formula records count. The private reader also
+    // contains placeholders for formulas it could not faithfully decode.
+    let decoded = reader.worksheet_formula(&sheet.name)?;
+    sheet
+        .formulas
+        .all
+        .iter()
+        .map(|&(row, col)| {
+            let address = row_col_to_cell(row, col as u16);
+            let formula = decoded
+                .get_value((row, col))
+                .filter(|formula| {
+                    !formula.trim().is_empty() && !sheet.formulas.omitted.contains(&(row, col))
+                })
+                .with_context(|| format!("无法核验源 XLS 公式：{}!{address}", sheet.name))?;
+            Ok((address, formula.clone()))
+        })
+        .collect()
 }
 
 fn preserve_source_vba(
