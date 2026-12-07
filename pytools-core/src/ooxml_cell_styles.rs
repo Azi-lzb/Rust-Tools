@@ -596,7 +596,7 @@ fn builtin_num_fmt(id: u32) -> Option<String> {
     Some(code.to_owned())
 }
 
-fn parse_cell_style_indices(xml: &str) -> Result<BTreeMap<String, u32>> {
+pub(crate) fn parse_cell_style_indices(xml: &str) -> Result<BTreeMap<String, u32>> {
     let doc = roxmltree::Document::parse(xml).context("parse worksheet for cell styles")?;
     let mut out = BTreeMap::new();
     for cell in doc
@@ -620,7 +620,7 @@ fn parse_cell_style_indices(xml: &str) -> Result<BTreeMap<String, u32>> {
 
 /// 解析 worksheet 部件里显式设置的列宽（customWidth=1 的 `<col>`，
 /// 展开 min..max 区间）与行高（customHeight=1 的 `<row>`）。
-fn parse_sheet_layout(xml: &str) -> SheetLayout {
+pub(crate) fn parse_sheet_layout(xml: &str) -> SheetLayout {
     let mut layout = SheetLayout::default();
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return layout;

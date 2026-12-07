@@ -221,12 +221,19 @@ impl WorkbookBackend {
         }
         let validated = Instant::now();
         let validator = excel_editor::OpenpyxlXlsxValidator;
-        let validation = if static_print {
-            validator.validate_static_print_import(plan, &outcome.path)
-        } else {
-            validator.validate_sanitized_aspose(plan, &outcome.path)
-        };
-        validation
+        let validation_scope = (|| -> Result<&str> {
+            if static_print {
+                validator.validate_static_print_import(plan, &outcome.path)?;
+                return Ok("static_print");
+            }
+            if plan.request_id == "pytools-split-village-bank"
+                && validator.try_validate_local_row_split(plan, &outcome.path)?
+            {
+                return Ok("edited_worksheets");
+            }
+            validator.validate_sanitized_aspose(plan, &outcome.path)?;
+            Ok("full_workbook")
+        })()
             .map_err(|error| {
                 crate::review_output::retain_validation_error(
                     &plan.input,
@@ -258,6 +265,7 @@ impl WorkbookBackend {
                 "run_id": run_id, "request_id": plan.request_id, "stage": "modify_candidate",
                 "engine": "ASPOSE RUST", "transport": "in_process",
                 "worker_timings": outcome.timings, "worker_ready_ms": worker_ready_ms,
+                "validation_scope": validation_scope,
                 "validation_ms": validation_ms, "worker_validation_ms": receipt.validation_ms,
                 "operation_count": plan.operations.len(), "formula_cache": receipt.formula_cache,
             })

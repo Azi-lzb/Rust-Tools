@@ -448,6 +448,9 @@ fn is_workbook_edit(operation: &Operation) -> bool {
 }
 
 fn workbook_edit(operation: Operation) -> Result<WorkbookEdit> {
+    if plan_row_edit(&operation).is_some() {
+        return Ok(WorkbookEdit::Rows(structural_operation(operation)?));
+    }
     if !is_workbook_edit(&operation) {
         return match operation {
             Operation::EditPlanOperation {
@@ -618,6 +621,19 @@ fn operations(
     };
     ensure!(!raw.is_empty(), "nonempty operations required");
     if raw.iter().any(is_workbook_edit) {
+        if raw.iter().any(|op| plan_row_edit(op).is_some()) {
+            ensure!(
+                raw.iter().filter(|op| is_workbook_edit(op)).all(|op| match op {
+                    Operation::EditPlanOperation { operation, .. } => match operation {
+                        PlanOperation::ImportRange(import) => import.covers_styles_only(),
+                        PlanOperation::SetRowHeight { .. } => true,
+                        _ => false,
+                    },
+                    _ => false,
+                }),
+                Unsupported("row edits only combine with style-only imports and explicit row heights")
+            );
+        }
         return Ok(Batch {
             workbook: raw.into_iter().map(workbook_edit).collect::<Result<_>>()?,
             ..Batch::default()

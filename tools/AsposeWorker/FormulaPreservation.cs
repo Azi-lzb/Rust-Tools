@@ -98,11 +98,18 @@ internal static class FormulaPreservation
             var staleArrayRanges = new HashSet<string>(StringComparer.Ordinal);
             if (grouped.Length > 0)
             {
-                // Only untouched, stationary groups are enabled. Appending values
-                // elsewhere is safe; moving a grid or writing into a group is not.
-                if (ops.Any(o => T(o, "op") == "edit_plan_operation" && T(o.GetProperty("operation"), "operation") is
-                    "rename_sheet" or "insert_rows" or "delete_rows" or "insert_columns" or "delete_columns"))
-                    throw new NotSupportedException("Moving/renaming shared or array formulas is not validated");
+                // Renaming can rewrite references in groups on any sheet.
+                if (ops.Any(o => T(o, "op") == "edit_plan_operation" &&
+                    T(o.GetProperty("operation"), "operation") == "rename_sheet"))
+                    throw new NotSupportedException("Renaming shared or array formulas is not validated");
+                var shifts = ops.Where(o => T(o, "op") == "edit_plan_operation")
+                    .Select(o => o.GetProperty("operation"))
+                    .Where(p => T(p, "operation") is "insert_rows" or "delete_rows" or "insert_columns" or "delete_columns")
+                    .Where(p => T(p, "sheet") == sourceSheet)
+                    .Select(p => T(p, "operation").EndsWith("rows", StringComparison.Ordinal)
+                        ? (Rows: true, Start: p.GetProperty("first_row").GetInt32() - 1)
+                        : (Rows: false, Start: p.GetProperty("first_column").GetInt32() - 1))
+                    .ToArray();
                 var mastersById = grouped.Where(c => (string?)c.Formula.Attribute("t") == "shared" && c.Formula.Attribute("ref") is not null)
                     .GroupBy(c => (string?)c.Formula.Attribute("si") ?? "")
                     .ToDictionary(g => g.Key, g => g.ToArray());
@@ -120,10 +127,15 @@ internal static class FormulaPreservation
                     var bounds = Bounds(range); var address = Bounds(cell.Address);
                     if (address.R1 < bounds.R1 || address.R1 > bounds.R2 || address.C1 < bounds.C1 || address.C1 > bounds.C2)
                         throw new InvalidDataException("Formula member outside its group");
-                    if (checkedRanges.Add(range) && (writes.StationaryScalarPlan
-                        ? writes.Intersects(sourceSheet, bounds.R1, bounds.C1, bounds.R2, bounds.C2)
-                        : ops.Any(o => WritesInto(sourceSheet, range, o))))
-                        throw new NotSupportedException("Writing into a shared/array formula range is not validated: " + sourceSheet + "!" + range);
+                    if (checkedRanges.Add(range))
+                    {
+                        if (shifts.Any(s => s.Start <= (s.Rows ? bounds.R2 : bounds.C2)))
+                            throw new NotSupportedException("Moving shared or array formulas is not validated: " + sourceSheet + "!" + range);
+                        if (writes.StationaryScalarPlan
+                            ? writes.Intersects(sourceSheet, bounds.R1, bounds.C1, bounds.R2, bounds.C2)
+                            : ops.Any(o => WritesInto(sourceSheet, range, o)))
+                            throw new NotSupportedException("Writing into a shared/array formula range is not validated: " + sourceSheet + "!" + range);
+                    }
                     if (preserveCaches && (string?)cell.Formula.Attribute("t") == "array" && invalidated is not null &&
                         invalidated.Any(c => {
                             if (c.Sheet != sourceSheet) return false;

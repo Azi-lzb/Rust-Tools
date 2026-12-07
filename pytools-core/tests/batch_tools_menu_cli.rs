@@ -1602,7 +1602,13 @@ fn make_village_target(path: &Path) -> Result<()> {
     for (row, name) in [(0_u32, "机构"), (1, "其他"), (2, "村镇银行"), (3, "尾行")] {
         branch.write_string(row, 0, name)?;
     }
-    branch.write_number(2, 1, 9.0)?;
+    let village_style = rust_xlsxwriter::Format::new()
+        .set_font_name("Arial")
+        .set_align(rust_xlsxwriter::FormatAlign::Center)
+        .set_border(rust_xlsxwriter::FormatBorder::Thin)
+        .set_num_format("0.000");
+    branch.write_number_with_format(2, 1, 9.0, &village_style)?;
+    branch.write_blank(2, 10, &village_style)?;
     workbook.save(path)?;
     Ok(())
 }
@@ -1658,6 +1664,7 @@ fn interactive_village_split_updates_target_with_openpyxl_and_preserves_period_i
     let current_before = fs::read(&current)?;
     let previous_before = fs::read(&previous)?;
     let target_before = fs::read(&target)?;
+    let original = excel_editor::open_xlsx(&target)?;
     let output = run_menu(&config, &village_menu_input(&current, &previous, &target))?;
     assert!(
         output.status.success(),
@@ -1684,6 +1691,37 @@ fn interactive_village_split_updates_target_with_openpyxl_and_preserves_period_i
     assert_eq!(branch.values["A3"]["value"], "博罗长江村镇银行");
     assert_eq!(branch.values["A4"]["value"], "惠东惠民村镇银行");
     assert_eq!(branch.values["A5"]["value"], "尾行");
+    let updated = excel_editor::open_xlsx(&target)?;
+    let source_sheet = original
+        .sheet_by_name("广东分机构本外币")
+        .context("source village sheet missing")?;
+    let updated_sheet = updated
+        .sheet_by_name("广东分机构本外币")
+        .context("updated village sheet missing")?;
+    for (source, extra) in [("B3", "B4"), ("K3", "K4")] {
+        let expected = source_sheet
+            .cell(source)
+            .context("source style missing")?
+            .style();
+        for address in [source, extra] {
+            let inherited = updated_sheet
+                .cell(address)
+                .context("inherited style missing")?
+                .style();
+            assert_eq!(inherited.font(), expected.font(), "{address} font");
+            assert_eq!(inherited.borders(), expected.borders(), "{address} borders");
+            assert_eq!(
+                inherited.alignment().map(|style| style.horizontal()),
+                expected.alignment().map(|style| style.horizontal()),
+                "{address} horizontal alignment"
+            );
+            assert_eq!(
+                inherited.number_format().map(|style| style.format_code()),
+                expected.number_format().map(|style| style.format_code()),
+                "{address} number format"
+            );
+        }
+    }
     assert_ne!(fs::read(&target)?, target_before);
     assert_eq!(fs::read(&current)?, current_before);
     assert_eq!(fs::read(&previous)?, previous_before);

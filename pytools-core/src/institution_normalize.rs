@@ -237,6 +237,11 @@ where
         options.apply || options.plan_dir.is_some(),
         "plan-only mode requires --plan-dir so the generated plans can be reviewed"
     );
+    let _aspose_net_scope = (options.in_place && options.engine.as_deref() == Some("aspose-net"))
+        .then(|| {
+            crate::aspose_edit::ModifyExecutionScope::enter(crate::aspose_edit::ModifyMode::Aspose)
+        })
+        .transpose()?;
 
     let started_at = chrono::Utc::now().to_rfc3339();
     let run_nonce = SystemTime::now()
@@ -1163,8 +1168,9 @@ fn build_and_optionally_apply_institution_plan(
         ]
     } else if rea.is_some() {
         vec!["Rust".to_owned(), crate::rea_overwrite::ENGINE.to_owned()]
+    } else if engine_option == Some("aspose-net") {
+        vec!["Rust".to_owned(), "Aspose .NET".to_owned()]
     } else if options.in_place {
-        // 就地模式统一使用 openpyxl，不预挂 rust_xlsxwriter。
         vec!["Rust".to_owned(), "in-place".to_owned()]
     } else if modifier_route {
         vec!["Rust".to_owned(), "ExcelModifier".to_owned()]
@@ -1279,19 +1285,34 @@ fn build_and_optionally_apply_institution_plan(
         })
     } else if options.in_place {
         let engine = match options.engine.as_deref() {
+            Some("aspose-net") => Ok(crate::inplace_edit::InPlaceEngine::Aspose),
             Some("openpyxl" | "openpyxl-only" | "aspose-rust-auto" | "umya" | "auto") | None => {
                 Ok(crate::inplace_edit::InPlaceEngine::Openpyxl)
             }
             Some(other) => Err(anyhow::anyhow!(
-                "就地工作簿修改仅支持 openpyxl，收到 {other:?}"
+                "不支持的就地工作簿修改引擎 {other:?}"
             )),
         };
         engine.and_then(|engine| {
             let plan = plan_result
                 .plan
                 .as_ref()
-                .ok_or_else(|| anyhow!("Openpyxl modification requires an XLSX edit plan"))?;
-            let result = if menu_engine {
+                .ok_or_else(|| anyhow!("工作簿就地修改缺少编辑计划"))?;
+            let result = if engine == crate::inplace_edit::InPlaceEngine::Aspose {
+                actual_engine = Some("aspose_worker".to_owned());
+                let capability = crate::inplace_edit::capability_for(plan, engine);
+                crate::edit_plan::apply_plan_in_place_at_snapshot(
+                    plan,
+                    &[capability],
+                    &crate::inplace_edit::platform_id(),
+                    &expected_source_hash,
+                )
+                .map(|(execution, commit)| crate::inplace_edit::InPlaceOutcome {
+                    target: commit.target.clone(),
+                    execution,
+                    commit,
+                })
+            } else if menu_engine {
                 crate::inplace_edit::execute_openpyxl_at_snapshot(plan, &expected_source_hash)
             } else {
                 crate::inplace_edit::execute_in_place(plan, engine)

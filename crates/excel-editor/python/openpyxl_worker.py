@@ -1958,14 +1958,25 @@ def _preflight(request: Dict[str, Any]) -> Tuple[Path, Path, List[Dict[str, Any]
         operation["operation"] in ("delete_rows", "insert_rows")
         for operation in operations
     )
-    has_range_copy = any(
-        operation["operation"] in ("copy_range", "import_range")
+    if has_row_shift and any(
+        operation["operation"] == "copy_range"
+        or (
+            operation["operation"] == "import_range"
+            and (
+                operation.get("style_mode") not in ("basic", "full")
+                or any(operation.get(key, False) for key in (
+                    "copy_values", "copy_formulas", "copy_comments", "copy_merges",
+                    "copy_row_heights", "copy_column_widths", "copy_row_hidden",
+                    "copy_column_hidden", "copy_outline_levels", "copy_all_row_dimensions",
+                    "copy_all_column_dimensions", "hide_zero",
+                ))
+            )
+        )
         for operation in operations
-    )
-    if has_row_shift and has_range_copy:
+    ):
         raise WorkerError(
             "unsupported_operation",
-            "openpyxl worker cannot combine row insertion/deletion with range copy in one plan",
+            "openpyxl worker can only combine row insertion/deletion with style-only imports",
             unsupported=True,
         )
     workbook = plan.get("workbook") or {}

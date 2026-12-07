@@ -77,6 +77,25 @@ pub(crate) struct WorkerImportRange {
     pub(crate) hide_zero: bool,
 }
 
+impl WorkerImportRange {
+    pub(crate) fn covers_styles_only(&self) -> bool {
+        self.style_mode != RangeStyle::None
+            && self.transfer_profile == TransferProfile::Standard
+            && !self.copy_values
+            && !self.copy_formulas
+            && !self.copy_comments
+            && !self.copy_merges
+            && !self.copy_row_heights
+            && !self.copy_column_widths
+            && !self.copy_row_hidden
+            && !self.copy_column_hidden
+            && !self.copy_outline_levels
+            && !self.copy_all_row_dimensions
+            && !self.copy_all_column_dimensions
+            && !self.hide_zero
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkerCopyRange {

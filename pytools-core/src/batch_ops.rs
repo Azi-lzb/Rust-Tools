@@ -2,13 +2,15 @@
 
 use anyhow::{Context, Result, bail};
 use excel_editor::{
-    CellValue, EditOperation, ExcelEditPlan, PreservationRequirement, WorkbookFormat,
+    CellValue, EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode, WorkbookFormat,
     inspect_xlsx_profile,
 };
 use excel_reader::{read_matching_workbook_cells, SheetDump};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -61,6 +63,10 @@ pub fn build_village_split_plan(
     let mut operations = Vec::new();
     let mut matched_sheets = 0;
     let mut warnings = Vec::new();
+    let sheet_parts = ooxml_patch::strict_sheet_parts(target)?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    let mut source_package = zip::ZipArchive::new(File::open(target)?)?;
     for sheet in &target_dump.sheets {
         let kind = if sheet.name.contains("本外币") {
             0
@@ -78,6 +84,19 @@ pub fn build_village_split_plan(
             warnings.push(format!("village bank row not found: {}", sheet.name));
             continue;
         };
+        let part = sheet_parts
+            .get(&sheet.name)
+            .with_context(|| format!("worksheet part missing for {}", sheet.name))?;
+        let mut sheet_xml = String::new();
+        source_package.by_name(part)?.read_to_string(&mut sheet_xml)?;
+        let styles = crate::ooxml_cell_styles::parse_cell_style_indices(&sheet_xml)?;
+        let original_columns = styles
+            .keys()
+            .chain(sheet.values.keys())
+            .chain(sheet.formulas.keys())
+            .filter_map(|address| parse_a1(address))
+            .filter_map(|(cell_row, col)| (cell_row == row).then_some(col));
+        let styled_runs = descending_runs((1..=9).chain(original_columns).collect());
         operations.push(EditOperation::DeleteRows {
             sheet: sheet.name.clone(),
             first_row: row as u32,
@@ -88,6 +107,43 @@ pub fn build_village_split_plan(
             first_row: row as u32,
             count: 2,
         });
+        let layout = crate::ooxml_cell_styles::parse_sheet_layout(&sheet_xml);
+        if let Some(&height) = layout.row_heights.get(&(row as u32)) {
+            for new_row in [row, row + 1] {
+                operations.push(EditOperation::SetRowHeight {
+                    sheet: sheet.name.clone(),
+                    row_index: new_row as u32,
+                    height,
+                });
+            }
+        }
+        for (first_col, last_col) in styled_runs {
+            let source_range =
+                format!("{}:{}", cell_address(row, first_col), cell_address(row, last_col));
+            for new_row in [row, row + 1] {
+                operations.push(EditOperation::ImportRange {
+                    source_workbook: target.to_path_buf(),
+                    source_sheet: sheet.name.clone(),
+                    source_range: source_range.clone(),
+                    target_sheet: sheet.name.clone(),
+                    target_start: cell_address(new_row, first_col),
+                    copy_values: false,
+                    copy_formulas: false,
+                    style_mode: RangeStyleMode::Full,
+                    copy_comments: false,
+                    copy_merges: false,
+                    copy_row_heights: false,
+                    copy_column_widths: false,
+                    copy_row_hidden: false,
+                    copy_column_hidden: false,
+                    copy_outline_levels: false,
+                    copy_all_row_dimensions: false,
+                    copy_all_column_dimensions: false,
+                    materialize_blank_cells: false,
+                    hide_zero: false,
+                });
+            }
+        }
         operations.push(EditOperation::SetCellValue {
             sheet: sheet.name.clone(),
             cell: format!("A{row}"),

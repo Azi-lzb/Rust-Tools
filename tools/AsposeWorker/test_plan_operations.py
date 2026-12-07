@@ -10,8 +10,9 @@ import traceback
 
 import openpyxl
 from openpyxl.comments import Comment
-from openpyxl.styles import Font, PatternFill
+from openpyxl.styles import Border, Color, Font, PatternFill, Side
 from openpyxl.workbook.defined_name import DefinedName
+from openpyxl.worksheet.formula import ArrayFormula
 
 
 def fixture(path):
@@ -29,6 +30,7 @@ def fixture(path):
     s["F2"] = "=SUM(A3,A4)"  # Deliberately uncached: copying values must yield blank.
     s["AA12"].font = Font(bold=True, color="FF112233")
     s["AA12"].fill = PatternFill("solid", fgColor="FFABCDEF")
+    s["AA12"].border = Border(bottom=Side(style="thin", color=Color(indexed=64)))
     s["AA12"].comment = Comment("合成批注", "test")
     s.row_dimensions[12].height = 28
     s.column_dimensions["AA"].width = 24
@@ -48,7 +50,12 @@ def main():
     source, imported = root / "source.xlsx", root / "import-source.xlsx"
     fixture(source)
     fixture(imported)
-    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, imported)}
+    grouped_source = root / "grouped-source.xlsx"
+    with_groups = openpyxl.load_workbook(source)
+    with_groups["其他"]["C2"] = ArrayFormula("C2:C3", "=ROW(C2:C3)")
+    with_groups.save(grouped_source)
+    with_groups.close()
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, imported, grouped_source)}
     err = (root / "worker.stderr.jsonl").open("w", encoding="utf-8")
     start = time.perf_counter()
     proc = subprocess.Popen([args.dotnet, args.dll, "--stdio"], stdin=subprocess.PIPE,
@@ -59,11 +66,11 @@ def main():
     assert ready["ready"]
     results = []
 
-    def run(label, ops, check, expected_error=False):
+    def run(label, ops, check, expected_error=False, *, source_path=source):
         candidate = root / (label + ".xlsx")
         request = dict(protocol_version=1, request_id=label, run_id="plan-primitives", method="Modify",
-                       input=str(source), candidate=str(candidate),
-                       operations=[dict(op="edit_plan_operation", operation=p) for p in ops])
+                       input=str(source_path), candidate=str(candidate),
+                       operations=[p if "op" in p else dict(op="edit_plan_operation", operation=p) for p in ops])
         proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
         proc.stdin.flush()
         response = json.loads(proc.stdout.readline())
@@ -91,12 +98,21 @@ def main():
     run("row-delete", [dict(operation="delete_rows", sheet="数据", first_row=10, count=2)],
         lambda w: (assert_equal(w["数据"]["A1"].value, "表头"), assert_equal(w["数据"]["AA10"].value, 1227),
                    assert_equal(w["其他"]["A1"].value, "=SUM('数据'!A2:A3)")))
+    run("row-delete-with-stationary-array", [dict(operation="delete_rows", sheet="数据", first_row=10, count=2)],
+        lambda w: (assert_equal(w["数据"]["AA10"].value, 1227),
+                   assert_equal(w["其他"]["C2"].value.ref, "C2:C3"),
+                   assert_equal(w["其他"]["C2"].value.text, "=ROW(C2:C3)")), source_path=grouped_source)
+    run("row-delete-moving-array", [dict(operation="delete_rows", sheet="其他", first_row=1, count=1)],
+        lambda _: None, True, source_path=grouped_source)
+    run("value-only-border", [dict(op="set_value", sheet="数据", cell="AA12", value=dict(type="text", value="新机构"))],
+        lambda w: (assert_equal(w["数据"]["AA12"].value, "新机构"),
+                   assert_equal(w["数据"]["AA12"].border.bottom.color.indexed, 64)))
     run("sheet-structure", [dict(operation="create_sheet_at", name="新表", index=0),
                             dict(operation="rename_sheet", old_name="数据", new_name="新名称"),
                             dict(operation="move_sheet", sheet="其他", new_index=1),
                             dict(operation="delete_sheet", name="新表")],
         lambda w: (assert_equal(w.sheetnames, ["其他", "新名称"]),
-                   assert_equal(w["其他"]["A1"].value, "=SUM('新名称'!A2:A3)")))
+                   assert_equal(w["其他"]["A1"].value, "=SUM(新名称!A2:A3)")))
     run("layout", [dict(operation="set_column_width", sheet="数据", column_index=27, width=22),
                    dict(operation="set_row_height", sheet="数据", row_index=12, height=31),
                    dict(operation="set_freeze_panes", sheet="数据", cell="AA10"),

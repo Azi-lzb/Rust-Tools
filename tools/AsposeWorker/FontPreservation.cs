@@ -64,9 +64,14 @@ internal static class FontPreservation
     public static void Preserve(string input, string candidate, JsonElement operations)
     {
         PreserveComponent(input, candidate, operations, "font");
-        // Aspose can materialize a neighbouring border after copying a range.
-        // Keep exact planned full-copy borders; basic copies keep target borders.
-        if (operations.EnumerateArray().Any(p => T(p, "op") == "edit_plan_operation" && T(p.GetProperty("operation"), "operation") is "copy_range" or "import_range"))
+        // Preserve source borders and fills for value-only edits and range copies.
+        // Basic copies keep target borders.
+        var request = operations.EnumerateArray().ToArray();
+        bool rangeCopy = request.Any(p => T(p, "op") == "edit_plan_operation" &&
+            T(p.GetProperty("operation"), "operation") is "copy_range" or "import_range");
+        bool valuesOnly = request.Length > 0 && request.All(p => T(p, "op") == "set_value" ||
+            (T(p, "op") == "edit_plan_operation" && T(p.GetProperty("operation"), "operation") == "set_cell_value"));
+        if (rangeCopy || valuesOnly)
         {
             PreserveComponent(input, candidate, operations, "border");
             PreserveComponent(input, candidate, operations, "fill");

@@ -3,6 +3,7 @@ use crate::{
     xlsx_append_batch::{XlsxBatchCell, XlsxWriteMode},
     xlsx_append_worker::{sha256_file, update_overwrite_caches},
     xlsx_rename_batch::XlsxRenameSheet,
+    xlsx_structural_batch::StructuralOperation,
     xlsx_worker_import::{closed_import_caches, WorkerCopyRange, WorkerImportRange},
     xlsx_worker_layout::PageSettings,
     XlsxEditor,
@@ -16,6 +17,7 @@ use std::{
 
 pub(crate) enum WorkbookEdit {
     Write(XlsxBatchCell),
+    Rows(StructuralOperation),
     Rename(XlsxRenameSheet),
     Create {
         name: String,
@@ -223,6 +225,19 @@ impl XlsxEditor {
         let mut operations = operations.into_iter().peekable();
         while let Some(operation) = operations.next() {
             match operation {
+                WorkbookEdit::Rows(row_edit) => {
+                    let mut rows = vec![row_edit];
+                    while matches!(operations.peek(), Some(WorkbookEdit::Rows(_))) {
+                        let Some(WorkbookEdit::Rows(row_edit)) = operations.next() else {
+                            unreachable!()
+                        };
+                        rows.push(row_edit);
+                    }
+                    let shifted = self.apply_structural_batch(rows)?;
+                    summary.invalidated_caches += shifted.cleared_caches as u64;
+                    summary.marked_for_recalculation |=
+                        shifted.requires_recalc && shifted.cleared_caches == 0;
+                }
                 WorkbookEdit::Write(cell) => {
                     let mut cells = vec![cell];
                     while matches!(operations.peek(), Some(WorkbookEdit::Write(_))) {

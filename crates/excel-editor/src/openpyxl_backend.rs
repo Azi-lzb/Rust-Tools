@@ -1153,7 +1153,7 @@ impl OutputValidator for OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
-        self.validate_internal(plan, candidate_output, false, false, false)
+        self.validate_internal(plan, candidate_output, false, false, false, None)
     }
 }
 
@@ -1173,6 +1173,7 @@ impl OpenpyxlXlsxValidator {
             adjust_print_areas_for_row_deletions,
             false,
             false,
+            None,
         )
         .map(|_| ())
     }
@@ -1211,7 +1212,7 @@ impl OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
-        self.validate_internal(plan, candidate_output, false, true, false)
+        self.validate_internal(plan, candidate_output, false, true, false, None)
     }
 
     pub fn validate_static_print_import(
@@ -1219,8 +1220,52 @@ impl OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<()> {
-        self.validate_internal(plan, candidate_output, false, true, true)
+        self.validate_internal(plan, candidate_output, false, true, true, None)
             .map(|_| ())
+    }
+
+    /// Reuse the semantic checks on edited worksheets after proving that the
+    /// other package content is unchanged. Return false if a full check is needed.
+    pub fn try_validate_local_row_split(
+        &self,
+        plan: &ExcelEditPlan,
+        candidate: &Path,
+    ) -> Result<bool> {
+        let mut sheets = BTreeSet::new();
+        for operation in &plan.operations {
+            let sheet = match operation {
+                EditOperation::DeleteRows { sheet, .. }
+                | EditOperation::InsertRows { sheet, .. }
+                | EditOperation::SetRowHeight { sheet, .. }
+                | EditOperation::SetCellValue { sheet, .. } => sheet,
+                EditOperation::ImportRange {
+                    target_sheet,
+                    style_mode: RangeStyleMode::Full,
+                    copy_values: false,
+                    copy_formulas: false,
+                    copy_comments: false,
+                    copy_merges: false,
+                    ..
+                } => target_sheet,
+                _ => return Ok(false),
+            };
+            sheets.insert(sheet.as_str());
+        }
+        if sheets.is_empty() || !row_split_package_is_local(&plan.input, candidate, &sheets)? {
+            return Ok(false);
+        }
+        let expected = excel_reader::read_sheet_names(&plan.input)?;
+        let actual = excel_reader::verify_readable_workbook(candidate)?;
+        anyhow::ensure!(actual == expected, "拆分候选改变了工作表清单或顺序");
+        self.validate_internal(
+            plan,
+            candidate,
+            false,
+            true,
+            false,
+            Some((&sheets, &actual)),
+        )?;
+        Ok(true)
     }
 
     fn validate_internal(
@@ -1230,10 +1275,14 @@ impl OpenpyxlXlsxValidator {
         adjust_print_areas_for_row_deletions: bool,
         aspose_defaults: bool,
         static_print: bool,
+        scope: Option<(&BTreeSet<&str>, &[String])>,
     ) -> Result<Vec<String>> {
-        let source =
-            read_workbook(&plan.input).context("read source workbook for openpyxl validation")?;
-        let output = read_workbook(candidate_output)
+        let read = |path: &Path| match scope {
+            Some((sheets, _)) => read_workbook_sheets(path, sheets),
+            None => read_workbook(path),
+        };
+        let source = read(&plan.input).context("read source workbook for openpyxl validation")?;
+        let output = read(candidate_output)
             .context("reopen openpyxl candidate with Calamine/OOXML reader")?;
         let profile = crate::inspect_ooxml_workbook_profile(candidate_output)?;
         anyhow::ensure!(
@@ -1288,6 +1337,7 @@ impl OpenpyxlXlsxValidator {
                 candidate_output,
                 is_append_only(plan, &source.sheets)?,
                 static_print,
+                scope.map(|(sheets, _)| sheets),
             )?;
         }
         let array_results = ArrayFormulaResults::read(&plan.input)?;
@@ -1333,7 +1383,16 @@ impl OpenpyxlXlsxValidator {
             plan,
             &array_results,
         )?;
-        validate_preserved_formulas(&source.sheets, &output.sheets, plan)?;
+        let formula_sheets = match scope {
+            Some((_, names)) => names.iter().map(String::as_str).collect::<Vec<_>>(),
+            None => output.sheets.iter().map(|sheet| sheet.name.as_str()).collect(),
+        };
+        validate_preserved_formulas_with_roster(
+            &source.sheets,
+            &output.sheets,
+            plan,
+            &formula_sheets,
+        )?;
         validate_preserved_comments(&source.sheets, &output.sheets, plan)?;
         validate_preserved_merges(&source.sheets, &output.sheets, plan, &imports)?;
         validate_preserved_ooxml_metadata_internal(
@@ -1346,6 +1405,57 @@ impl OpenpyxlXlsxValidator {
         validate_requested_sheet_layout(plan, candidate_output)?;
         Ok(notes)
     }
+}
+
+fn row_split_package_is_local(
+    input: &Path,
+    candidate: &Path,
+    edited_sheets: &BTreeSet<&str>,
+) -> Result<bool> {
+    let parts = worksheet_parts_by_name(input)?;
+    if parts != worksheet_parts_by_name(candidate)? {
+        return Ok(false);
+    }
+    let editable = |name: &str| {
+        matches!(
+            name,
+            "xl/workbook.xml" | "xl/_rels/workbook.xml.rels" | "[Content_Types].xml" | "xl/calcChain.xml"
+        ) || edited_sheets
+            .iter()
+            .any(|sheet| parts.get(*sheet).is_some_and(|part| part == name))
+    };
+    let mut before = zip::ZipArchive::new(File::open(input)?)?;
+    let mut after = zip::ZipArchive::new(File::open(candidate)?)?;
+    let names = |zip: &zip::ZipArchive<File>| {
+        zip.file_names().map(str::to_owned).collect::<BTreeSet<_>>()
+    };
+    let before_names = names(&before);
+    let after_names = names(&after);
+    if before_names.len() != before.len()
+        || after_names.len() != after.len()
+        || before_names
+            .symmetric_difference(&after_names)
+            .any(|name| name != "xl/calcChain.xml")
+    {
+        return Ok(false);
+    }
+    let mut source = Vec::new();
+    let mut output = Vec::new();
+    for name in before_names.iter().filter(|name| !editable(name)) {
+        let mut a = before.by_name(name)?;
+        let mut b = after.by_name(name)?;
+        if a.size() != b.size() || a.crc32() != b.crc32() {
+            return Ok(false);
+        }
+        source.clear();
+        output.clear();
+        a.read_to_end(&mut source)?;
+        b.read_to_end(&mut output)?;
+        if source != output {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Prove the scope from the actual operations and original data, not a menu
@@ -3420,22 +3530,39 @@ fn needs_umya_readback(operation: &EditOperation) -> bool {
     )
 }
 
+fn read_style_workbook(path: &Path, selected: Option<&BTreeSet<&str>>) -> Result<crate::Workbook> {
+    let Some(selected) = selected else {
+        return crate::open_xlsx(path);
+    };
+    let mut workbook = umya_spreadsheet::reader::xlsx::lazy_read(path)?;
+    for name in selected {
+        workbook.sheet_by_name_mut(name)?;
+    }
+    Ok(workbook)
+}
+
 fn validate_umya_readback(
     plan: &ExcelEditPlan,
     candidate_output: &Path,
     append_only: bool,
     static_print: bool,
+    selected: Option<&BTreeSet<&str>>,
 ) -> Result<Vec<String>> {
     let source = if plan.preserve.contains(&PreservationRequirement::Styles) {
-        Some(crate::open_xlsx(&plan.input).context("open source workbook for style readback")?)
+        Some(
+            read_style_workbook(&plan.input, selected)
+                .context("open source workbook for style readback")?,
+        )
     } else {
         None
     };
-    let output = crate::open_xlsx(candidate_output)
+    let output = read_style_workbook(candidate_output, selected)
         .context("open openpyxl output with umya for independent Rust readback")?;
 
     let notes = match &source {
-        Some(source) => validate_unmodified_styles_with_notes(plan, source, &output, append_only)?,
+        Some(source) => {
+            validate_unmodified_styles_for_sheets(plan, source, &output, append_only, selected)?
+        }
         None => Vec::new(),
     };
 
@@ -3626,15 +3753,29 @@ fn validate_unmodified_styles(
     validate_unmodified_styles_with_notes(plan, source, output, false).map(|_| ())
 }
 
+#[cfg(test)]
 fn validate_unmodified_styles_with_notes(
     plan: &ExcelEditPlan,
     source: &umya_spreadsheet::Workbook,
     output: &umya_spreadsheet::Workbook,
     append_only: bool,
 ) -> Result<Vec<String>> {
+    validate_unmodified_styles_for_sheets(plan, source, output, append_only, None)
+}
+
+fn validate_unmodified_styles_for_sheets(
+    plan: &ExcelEditPlan,
+    source: &umya_spreadsheet::Workbook,
+    output: &umya_spreadsheet::Workbook,
+    append_only: bool,
+    selected: Option<&BTreeSet<&str>>,
+) -> Result<Vec<String>> {
     let mut notes = Vec::new();
-    for source_sheet in source.sheet_collection() {
+    for source_sheet in source.sheet_collection_no_check() {
         let source_name = source_sheet.name();
+        if selected.is_some_and(|names| !names.contains(source_name)) {
+            continue;
+        }
         let mut output_name = source_name.to_owned();
         let mut deleted = false;
         // Deletion targets the sheet's name at that point in the plan, which
@@ -4168,7 +4309,7 @@ fn expected_import_styles(
             let names = &import_sheets[import_path.as_path()];
             let probe_cells =
                 materialize_implicit_style_zero(import_path, normalized.path(), Some(names))?;
-            let workbook = crate::open_xlsx(normalized.path()).with_context(|| {
+            let workbook = read_style_workbook(normalized.path(), Some(names)).with_context(|| {
                 format!("open ImportRange styles from {}", import_path.display())
             })?;
             normalized_import_sources.insert(
@@ -5403,10 +5544,24 @@ fn validate_preserved_values_with_array_results(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_preserved_formulas(
     source: &[SheetDump],
     output: &[SheetDump],
     plan: &ExcelEditPlan,
+) -> Result<()> {
+    let names = output
+        .iter()
+        .map(|sheet| sheet.name.as_str())
+        .collect::<Vec<_>>();
+    validate_preserved_formulas_with_roster(source, output, plan, &names)
+}
+
+fn validate_preserved_formulas_with_roster(
+    source: &[SheetDump],
+    output: &[SheetDump],
+    plan: &ExcelEditPlan,
+    names: &[&str],
 ) -> Result<()> {
     if !plan
         .preserve
@@ -5416,7 +5571,6 @@ fn validate_preserved_formulas(
     }
     let append_only = is_append_only(plan, source)?;
     let (renamed, deleted) = sheet_name_changes(&plan.operations);
-    let names: Vec<_> = output.iter().map(|sheet| sheet.name.as_str()).collect();
     for old_sheet in source {
         if deleted.contains(&old_sheet.name) {
             continue;
@@ -5469,10 +5623,10 @@ fn validate_preserved_formulas(
                     .formulas
                     .get(&output_address)
                     .is_some_and(|actual| {
-                        excel_reader::canonicalize_formula_for_same_format(actual, &names)
+                        excel_reader::canonicalize_formula_for_same_format(actual, names)
                             == excel_reader::canonicalize_formula_for_same_format(
                                 &expected_formula,
-                                &names,
+                                names,
                             )
                     }),
                 "unmodified formula changed at {}!{}",
@@ -6247,6 +6401,54 @@ fn worker_failure_with_diagnostics(message: String, diagnostics: &serde_json::Va
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_row_split_checks_edits_and_requires_unchanged_package_parts() -> Result<()> {
+        let directory = exemption_test_directory("local-row-split");
+        let source = directory.join("source.xlsx");
+        let candidate = directory.join("candidate.xlsx");
+        let write = |path: &Path, split_value, other_value, height| -> Result<()> {
+            let mut workbook = rust_xlsxwriter::Workbook::new();
+            let sheet = workbook.add_worksheet().set_name("Split")?;
+            sheet.write_number(0, 0, split_value)?;
+            sheet.set_row_height(0, height)?;
+            workbook.add_worksheet().set_name("Other")?.write_number(0, 0, other_value)?;
+            workbook.save(path)?;
+            Ok(())
+        };
+        write(&source, 1.0, 8.0, 15.0)?;
+        let mut plan = dimension_plan(
+            vec![
+                EditOperation::SetCellValue {
+                    sheet: "Split".to_owned(),
+                    cell: "A1".to_owned(),
+                    value: crate::CellValue::Decimal("2".to_owned()),
+                },
+                EditOperation::SetRowHeight {
+                    sheet: "Split".to_owned(),
+                    row_index: 1,
+                    height: 18.0,
+                },
+            ],
+            BTreeMap::new(),
+        );
+        plan.input = source.clone();
+        plan.preserve.insert(PreservationRequirement::CellValuesAndTypes);
+        let validator = OpenpyxlXlsxValidator;
+        write(&candidate, 2.0, 8.0, 18.0)?;
+        assert!(validator.try_validate_local_row_split(&plan, &candidate)?);
+        write(&candidate, 3.0, 8.0, 18.0)?;
+        assert!(validator.try_validate_local_row_split(&plan, &candidate).is_err());
+        write(&candidate, 2.0, 8.0, 19.0)?;
+        assert!(validator.try_validate_local_row_split(&plan, &candidate).is_err());
+        write(&candidate, 2.0, 9.0, 18.0)?;
+        assert!(!validator.try_validate_local_row_split(&plan, &candidate)?);
+        assert!(validator.validate_sanitized_aspose(&plan, &candidate).is_err());
+        fs::remove_file(source)?;
+        fs::remove_file(candidate)?;
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+
     #[test]
     fn formula_caches_are_not_literal_values_even_without_cell_writes() -> Result<()> {
         let mut original = sheet_dump("Sheet1", &[]);

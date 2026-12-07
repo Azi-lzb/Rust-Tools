@@ -3178,6 +3178,7 @@ enum WorkbookEditRoute {
     Auto,
     AsposeRust,
     Openpyxl,
+    AsposeNet,
 }
 
 impl WorkbookEditRoute {
@@ -3187,6 +3188,7 @@ impl WorkbookEditRoute {
             Self::Auto => ModifyMode::AsposeRustAuto,
             Self::AsposeRust => ModifyMode::AsposeRust,
             Self::Openpyxl => ModifyMode::Openpyxl,
+            Self::AsposeNet => ModifyMode::Aspose,
         })
     }
 
@@ -3195,6 +3197,7 @@ impl WorkbookEditRoute {
             Self::Auto => "自动路由（ASPOSE RUST → Openpyxl）",
             Self::AsposeRust => "ASPOSE RUST",
             Self::Openpyxl => "Openpyxl",
+            Self::AsposeNet => "Aspose .NET（XLSX）",
         }
     }
 }
@@ -3205,6 +3208,16 @@ fn choose_workbook_edit_route<R: BufRead, W: Write>(
     title: &str,
     prompt: &str,
 ) -> Result<Option<WorkbookEditRoute>> {
+    choose_workbook_edit_route_with_net(input, output, title, prompt, false)
+}
+
+fn choose_workbook_edit_route_with_net<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    title: &str,
+    prompt: &str,
+    offer_aspose_net: bool,
+) -> Result<Option<WorkbookEditRoute>> {
     writeln!(output, "------ {title} ------")?;
     writeln!(output, "  1  {}", WorkbookEditRoute::Auto.label())?;
     if pytools_core::aspose_edit::rust_editing_available() {
@@ -3213,6 +3226,9 @@ fn choose_workbook_edit_route<R: BufRead, W: Write>(
         writeln!(output, "  2  ASPOSE RUST（工作簿编辑需要 Windows 或 Linux x86_64）")?;
     }
     writeln!(output, "  3  Openpyxl")?;
+    if offer_aspose_net {
+        writeln!(output, "  4  {}", WorkbookEditRoute::AsposeNet.label())?;
+    }
     writeln!(output, "  0  返回")?;
     loop {
         match read_menu_choice(input, output, prompt)?.as_deref() {
@@ -3222,7 +3238,14 @@ fn choose_workbook_edit_route<R: BufRead, W: Write>(
             }
             Some("2") => writeln!(output, "当前平台请选择自动路由或 Openpyxl")?,
             Some("3") => return Ok(Some(WorkbookEditRoute::Openpyxl)),
+            Some("4") if offer_aspose_net => {
+                match pytools_core::aspose_edit::ModifyMode::Aspose.preflight() {
+                    Ok(()) => return Ok(Some(WorkbookEditRoute::AsposeNet)),
+                    Err(error) => writeln!(output, "Aspose .NET 不可用：{error:#}")?,
+                }
+            }
             Some("0") | None => return Ok(None),
+            _ if offer_aspose_net => writeln!(output, "请选择 1、2、3、4 或 0")?,
             _ => writeln!(output, "请选择 1、2、3 或 0")?,
         }
     }
@@ -3252,7 +3275,7 @@ fn run_interactive_dedup_append_menu<W: Write>(
         let label = match route {
             WorkbookEditRoute::Auto => "自动路由（ASPOSE RUST → Openpyxl）",
             WorkbookEditRoute::AsposeRust => "ASPOSE RUST（XLSX 或 XLSM 已有表，XLSX 可新建表）",
-            WorkbookEditRoute::Openpyxl => "Openpyxl",
+            other => other.label(),
         };
         writeln!(output, "2-3 追加引擎：{label}")?;
     }
@@ -7193,8 +7216,13 @@ where
             _ => None,
         };
         let edit_route = if let Some(title) = edit_title {
-            let Some(route) = choose_workbook_edit_route(input, output, title, "修改引擎> ")?
-            else {
+            let Some(route) = choose_workbook_edit_route_with_net(
+                input,
+                output,
+                title,
+                "修改引擎> ",
+                matches!(feature_id, "PT-7-1" | "PT-7-2"),
+            )? else {
                 continue;
             };
             write_menu_route(output, log_view, route.label())?;
@@ -7253,6 +7281,18 @@ where
                 };
                 let mut targets = Vec::new();
                 for path in selected {
+                    if edit_route == WorkbookEditRoute::AsposeNet
+                        && !path
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
+                    {
+                        writeln!(
+                            output,
+                            "[跳过] {}：Aspose .NET 修改选项只处理 XLSX。",
+                            display_path_for_user(&path)
+                        )?;
+                        continue;
+                    }
                     if path.components().any(|component| {
                         component.as_os_str().to_string_lossy() == "PyTools_专用报表处理结果"
                     }) {
@@ -7392,6 +7432,18 @@ where
                         )?;
                         continue;
                     }
+                    if edit_route == WorkbookEditRoute::AsposeNet
+                        && !path
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("xlsx"))
+                    {
+                        writeln!(
+                            output,
+                            "[跳过] {}：Aspose .NET 修改选项只处理 XLSX。",
+                            display_path_for_user(&path)
+                        )?;
+                        continue;
+                    }
                     let accepted = if path
                         .extension()
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("xls"))
@@ -7445,6 +7497,7 @@ where
                         WorkbookEditRoute::Auto => "aspose-rust-auto",
                         WorkbookEditRoute::AsposeRust => "aspose-rust",
                         WorkbookEditRoute::Openpyxl => "openpyxl-only",
+                        WorkbookEditRoute::AsposeNet => "aspose-net",
                     }
                     .to_owned(),
                 ];
@@ -10105,7 +10158,7 @@ fn run_village_split_batch(arguments: Vec<String>, interactive: bool) -> Result<
                 let execution_started = Instant::now();
                 let execution = if create_copy {
                     current_stage = "engine_execution";
-                    create_rust_report_copy(
+                    create_village_report_copy(
                         input,
                         &candidate,
                         plan,
@@ -10129,7 +10182,7 @@ fn run_village_split_batch(arguments: Vec<String>, interactive: bool) -> Result<
                     if plan_only {
                         "已生成计划；当前没有已验收的执行 capability，原工作簿未修改"
                     } else if create_copy {
-                        "已使用 Rust 新建并校验专用报表副本；源工作簿保持不变"
+                        "已生成并校验专用报表副本；源工作簿保持不变"
                     } else {
                         "已完成工作簿候选修改与引擎验证"
                     },
@@ -14513,7 +14566,7 @@ fn execute_optional_plan(
         let outcome = pytools_core::inplace_edit::execute_in_place(plan, engine)?;
         return Ok(serde_json::json!({
             "mode": "in_place",
-            "engine": engine.label(),
+            "engine": pytools_core::excel_core_diag::engine_label(outcome.execution.engine),
             "target": outcome.target,
             "execution": outcome.execution,
             "commit": outcome.commit,
@@ -22109,26 +22162,28 @@ fn unique_workbook_candidate_preserving_extension(
     candidate
 }
 
-fn create_rust_report_copy(
+fn create_village_report_copy(
     input: &Path,
     candidate: &Path,
     plan: &excel_editor::ExcelEditPlan,
     expected_source_hash: Option<&str>,
 ) -> Result<serde_json::Value> {
-    pytools_core::institution_normalize::create_rust_new_workbook_from_cell_plan(
-        input, candidate, plan,
-    )?;
+    use pytools_core::excel_edit_router::{RouteConfig, RouteMode, execute_candidate_with_route_config};
+
+    verify_planning_snapshot(input, expected_source_hash)?;
+    let execution =
+        execute_candidate_with_route_config(plan, &RouteConfig::new(RouteMode::AsposeRustAuto))?;
     verify_planning_snapshot(input, expected_source_hash)?;
     let output = specialized_report_copy_path(input, "PyTools_专用报表处理结果")?;
     create_target_from_candidate(candidate, &output).with_context(|| {
         format!(
-            "publish Rust report copy to {}",
+            "publish village report copy to {}",
             display_path_for_user(&output)
         )
     })?;
     Ok(serde_json::json!({
-        "engine": "rust_xlsxwriter",
-        "execution": "created_and_validated_workbook_copy",
+        "engine": pytools_core::excel_core_diag::engine_label(execution.engine),
+        "execution": execution,
         "output": output,
         "operation_count": plan.operations.len()
     }))

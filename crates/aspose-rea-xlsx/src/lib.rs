@@ -4111,11 +4111,13 @@ fn replace_or_create_cell(
 
 fn insert_ordered_row(xml: &str, data: Node<'_, '_>, row: u32, markup: &str) -> Result<String> {
     let data_range = data.range();
-    let data_xml = &xml[data_range.clone()];
-    let data_doc = Document::parse(data_xml).context("parse sheetData")?;
-    let root = data_doc.root_element();
-    let mut insertion = closing_tag_start(data_xml, root)?;
-    for existing in root
+    let closing = data_range.start + closing_tag_start(xml, data)?;
+    if closing == data_range.end {
+        return replace_node(xml, data, markup, &BTreeMap::new(), &BTreeSet::new());
+    }
+    // Use nodes from the complete worksheet so inherited prefixes stay in scope.
+    let mut insertion = closing;
+    for existing in data
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "row")
     {
@@ -4128,8 +4130,7 @@ fn insert_ordered_row(xml: &str, data: Node<'_, '_>, row: u32, markup: &str) -> 
             break;
         }
     }
-    let changed = replace_range(data_xml, insertion..insertion, markup);
-    Ok(replace_range(xml, data_range, &changed))
+    Ok(replace_range(xml, insertion..insertion, markup))
 }
 
 fn set_row_height_xml(xml: &str, coord: CellCoord, height: f64) -> Result<String> {
@@ -4900,6 +4901,26 @@ fn validate_column_range(range: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_height_inserts_row_with_worksheet_namespace_context() -> Result<()> {
+        let xml = r#"<worksheet xmlns:x14ac="urn:excel:extended"><sheetData><row r="3" x14ac:dyDescent="0.25"/></sheetData></worksheet>"#;
+        let coord = CellCoord { row: 2, col: 1 };
+        let result = set_row_height_xml(xml, coord, 18.0)?;
+        let document = Document::parse(&result)?;
+        let data = document.root_element().first_element_child().unwrap();
+        let inserted = data.first_element_child().unwrap();
+        assert_eq!(inserted.attribute("r"), Some("2"));
+        assert_eq!(inserted.attribute("ht"), Some("18"));
+        let next = inserted.next_sibling_element().unwrap();
+        assert_eq!(next.attribute("r"), Some("3"));
+        assert_eq!(next.attribute(("urn:excel:extended", "dyDescent")), Some("0.25"));
+
+        let empty = r#"<worksheet><sheetData/></worksheet>"#;
+        let result = set_row_height_xml(empty, coord, 18.0)?;
+        assert!(result.contains(r#"<sheetData><row r="2" ht="18" customHeight="1"/></sheetData>"#));
+        Ok(())
+    }
 
     #[test]
     fn typed_reader_interprets_cached_dates_using_current_workbook_epoch() -> Result<()> {
