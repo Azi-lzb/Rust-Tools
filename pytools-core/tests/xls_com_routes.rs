@@ -410,6 +410,25 @@ fn remove_foreign_bank_xls_com_creates_financial_bureau_copy() -> Result<()> {
             source_rows.contains(&"外资甲银行".to_owned()),
             "source must keep foreign rows untouched"
         );
+        let copy_before = fs::read(&copy)?;
+        let direct = [
+            "remove-foreign-bank".to_owned(),
+            "--config".to_owned(),
+            config.to_string_lossy().into_owned(),
+            "--in-place".to_owned(),
+            "openpyxl".to_owned(),
+            "--output-dir".to_owned(),
+            root.join("output").to_string_lossy().into_owned(),
+            "--view".to_owned(),
+            "off".to_owned(),
+            source.to_string_lossy().into_owned(),
+        ];
+        run_cli(&direct)?;
+        ensure!(
+            column_values(&read_workbook(&source)?, sheet_name, 1) == copy_rows,
+            "in-place XLS result does not match the copy result"
+        );
+        ensure!(fs::read(&copy)? == copy_before, "in-place mode changed the existing copy");
         Ok(())
     })();
     let _ = fs::remove_dir_all(&root);

@@ -134,8 +134,11 @@ pub fn precheck_print_tasks(tasks: &[PrintTask]) -> PrintPrecheck {
             ));
         }
         let xls_source = is_xls_print_source(source);
-        if !is_xlsx(source) && !xls_source {
-            errors.push("print source must be .xls or .xlsx".into());
+        if !is_ooxml_print_source(source) && !xls_source {
+            errors.push("源工作簿须为 XLS、XLSX 或 XLSM".into());
+        }
+        if !matches!(task.mode, 1 | 2 | 3) {
+            errors.push("打印模式须为 1、2 或 3，留空按 1".into());
         }
         if task.source_ws.trim().is_empty() {
             errors.push("source worksheet is empty".into());
@@ -675,19 +678,19 @@ pub(crate) fn write_xls_static_print_group(
     target: &Path,
     tasks: &[&PrintTask],
 ) -> Result<StaticPrintExecution> {
-    write_xls_static_print_group_with_layouts(target, tasks, HashMap::new())
+    write_static_print_group_with_layouts(target, tasks, HashMap::new())
 }
 
 /// Layout copies are used only for metadata. Imports still read values,
 /// formulas, date system and merge coordinates from the original workbook.
-pub(crate) fn write_xls_static_print_group_with_layouts(
+pub(crate) fn write_static_print_group_with_layouts(
     target: &Path,
     tasks: &[&PrintTask],
     xls_layouts: HashMap<PathBuf, PathBuf>,
 ) -> Result<StaticPrintExecution> {
     anyhow::ensure!(
         is_xlsx(target),
-        "含 XLS 源的打印目标必须为 .xlsx：{}",
+        "静态打印目标必须为新建 XLSX：{}",
         target.display()
     );
     let mut operations = Vec::new();
@@ -735,10 +738,9 @@ fn append_config_print_imports(
         let xls_source = allow_xls && is_xls_print_source(source);
         let layout_available = !xls_source || sources.xls_layouts.contains_key(source);
         anyhow::ensure!(
-            source.is_file() && (is_xlsx(source) || xls_source),
-            "print source must be an existing {} workbook: {}",
-            if allow_xls { ".xls or .xlsx" } else { ".xlsx" },
-            source.display()
+            source.is_file() && (is_ooxml_print_source(source) || xls_source),
+            "打印配置第 {} 行：源工作簿不存在或格式不支持：{}",
+            task.row_no, source.display()
         );
         let source_dump = read_workbook(source)
             .with_context(|| format!("read print source {}", source.display()))?;
@@ -1211,29 +1213,31 @@ fn write_static_print_operations(
                 >::new();
                 let mut covered_by_string_merge = BTreeSet::new();
                 let mut target_merges = Vec::new();
-                let format_of = |address: &str,
-                                 cache: &mut HashMap<
-                    crate::ooxml_cell_styles::CellStyleInfo,
-                    rust_xlsxwriter::Format,
-                >| {
-                    let map_started = std::time::Instant::now();
-                    let result = cell_style_indices
+                let descriptor_at = |address: &str| {
+                    cell_style_indices
                         .get(address)
                         .map(|index| source_style_map.descriptor(*index))
                         .filter(|descriptor| {
                             *descriptor != crate::ooxml_cell_styles::CellStyleInfo::default()
                         })
-                        .map(|descriptor| {
-                            cache
-                                .entry(descriptor.clone())
-                                .or_insert_with(|| {
-                                    build_writer_format(
-                                        &descriptor,
-                                        matches!(style_mode, RangeStyleMode::Full),
-                                    )
-                                })
-                                .clone()
-                        });
+                };
+                let format_of = |style: Option<crate::ooxml_cell_styles::CellStyleInfo>,
+                                 cache: &mut HashMap<
+                    crate::ooxml_cell_styles::CellStyleInfo,
+                    rust_xlsxwriter::Format,
+                >| {
+                    let map_started = std::time::Instant::now();
+                    let result = style.map(|descriptor| {
+                        cache
+                            .entry(descriptor.clone())
+                            .or_insert_with(|| {
+                                build_writer_format(
+                                    &descriptor,
+                                    matches!(style_mode, RangeStyleMode::Full),
+                                )
+                            })
+                            .clone()
+                    });
                     style_map_ms.set(style_map_ms.get() + map_started.elapsed().as_millis());
                     result
                 };
@@ -1253,11 +1257,25 @@ fn write_static_print_operations(
                         continue;
                     }
                     let source_top_left = a1_address(merge_first_row, merge_first_column);
+                    let mut merge_style = descriptor_at(&source_top_left);
+                    if matches!(style_mode, RangeStyleMode::Full) {
+                        let bottom_right = a1_address(merge_last_row, merge_last_column);
+                        if let Some(perimeter) = descriptor_at(&bottom_right).and_then(|style| style.border) {
+                            let border = merge_style.get_or_insert_with(Default::default)
+                                .border.get_or_insert_with(Default::default);
+                            if border.right.as_ref().and_then(|(style, _)| style.as_deref()).is_none() {
+                                border.right = perimeter.right;
+                            }
+                            if border.bottom.as_ref().and_then(|(style, _)| style.as_deref()).is_none() {
+                                border.bottom = perimeter.bottom;
+                            }
+                        }
+                    }
                     // 合并区必须整块保留（原 Python 复制所有完全落在区域内的合并）。
                     // 锚点值类型与 openpyxl 引擎一致：数值/日期序列/布尔写原始
                     // 类型（openpyxl 先写值后 merge，数值锚点保持数值），
                     // 文本/错误值写显示文本。
-                    let anchor_value = source.values.get(&source_top_left);
+                    let anchor_value = static_print_value(source, &source_top_left);
                     if xls_source {
                         validate_biff_print_date(
                             anchor_value,
@@ -1341,7 +1359,7 @@ fn write_static_print_operations(
                             .filter(|v| v["type"] == "error")
                             .and_then(|v| v["value"].as_str())
                             .map(str::to_owned),
-                        format: format_of(&source_top_left, &mut format_cache).or_else(|| {
+                        format: format_of(merge_style, &mut format_cache).or_else(|| {
                             anchor_value
                                 .filter(|v| v["type"] == "datetime_serial")
                                 .and(anchor_number)
@@ -1395,12 +1413,12 @@ fn write_static_print_operations(
                             continue;
                         }
                         let address = a1_address(row, column);
-                        let Some(value) = source.values.get(&address) else {
+                        let Some(value) = static_print_value(source, &address) else {
                             // 源表无值但有样式（边框/填充/数字格式等）的空单元格：
                             // openpyxl 引擎按 has_style 复制（实测真实模板 C1 的
                             // mm-dd-yy 日期格式格），这里同样输出空白格保留样式；
                             // 无样式（descriptor 为默认）则跳过，与 openpyxl 一致。
-                            if let Some(format) = format_of(&address, &mut format_cache) {
+                            if let Some(format) = format_of(descriptor_at(&address), &mut format_cache) {
                                 cells_by_sheet
                                     .entry(target_sheet.clone())
                                     .or_default()
@@ -1420,11 +1438,7 @@ fn write_static_print_operations(
                         // 零值隐藏：对齐 Openpyxl 行为——值清空但保留单元格
                         // 样式（数字格式等），避免输出出现格式断档。
                         let hidden_zero = *hide_zero && static_print_is_numeric_zero(value);
-                        let cell_format = if hidden_zero {
-                            None
-                        } else {
-                            format_of(&address, &mut format_cache)
-                        };
+                        let cell_format = format_of(descriptor_at(&address), &mut format_cache);
                         let source_uses_1904 = source_uses_1904_epoch
                             .get(source_workbook)
                             .copied()
@@ -1478,11 +1492,7 @@ fn write_static_print_operations(
                                 } else {
                                     output_value
                                 },
-                                format: if hidden_zero {
-                                    format_of(&address, &mut format_cache)
-                                } else {
-                                    cell_format
-                                },
+                                format: cell_format,
                             });
                     }
                 }
@@ -2183,6 +2193,13 @@ fn display_text_of_value(value: &serde_json::Value) -> String {
     String::new()
 }
 
+fn static_print_value<'a>(sheet: &'a SheetDump, address: &str) -> Option<&'a serde_json::Value> {
+    sheet.values.get(address).filter(|value| {
+        !(sheet.formulas.contains_key(address)
+            && value.get("value").and_then(serde_json::Value::as_str) == Some(""))
+    })
+}
+
 fn static_print_is_numeric_zero(value: &serde_json::Value) -> bool {
     matches!(
         value.get("type").and_then(serde_json::Value::as_str),
@@ -2789,6 +2806,11 @@ fn is_xlsx(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
+}
+
+pub(crate) fn is_ooxml_print_source(path: &Path) -> bool {
+    is_xlsx(path)
+        || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xlsm"))
 }
 
 #[cfg(test)]

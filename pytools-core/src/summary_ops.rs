@@ -1,17 +1,17 @@
 //! Worksheet used-range and comment-template summary workflows.
 
 use crate::conversion_engine::{
-    AsposeRustRecalcRefusal, ConversionRuntime, NamedValidationRegionRequest,
     named_validation_calculation_engine, recalculate_named_validation_with_rust,
+    AsposeRustRecalcRefusal, ConversionRuntime, NamedValidationRegionRequest,
 };
 use anyhow::{Context, Result};
 use chrono::Local;
 use excel_reader::{
-    CellNumberFormatRequest, CellNumberFormatSource, CellValue, DefinedNameParseStatus,
-    DefinedNameRecord, EffectiveCellNumberFormatInfo, SheetDump, WorkbookDump, WorksheetExtent,
     read_defined_names, read_value_columns_with_iso_dates, read_workbook,
     read_workbook_with_unknown_error_tokens_as_text, read_xls_worksheet_extents,
-    read_xlsx_effective_cell_number_formats, read_xlsx_worksheet_extents,
+    read_xlsx_effective_cell_number_formats, read_xlsx_worksheet_extents, CellNumberFormatRequest,
+    CellNumberFormatSource, CellValue, DefinedNameParseStatus, DefinedNameRecord,
+    EffectiveCellNumberFormatInfo, SheetDump, WorkbookDump, WorksheetExtent,
 };
 use excel_writer::{Format, Workbook, Worksheet};
 use serde::Serialize;
@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 const SPREADSHEET_MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const OFFICE_REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -190,7 +190,12 @@ fn run_pending_validation_calculations(
             .collect();
         let copies: Vec<_> = remaining
             .iter()
-            .map(|&index| (pending[index].source_copy.clone(), pending[index].regions.clone()))
+            .map(|&index| {
+                (
+                    pending[index].source_copy.clone(),
+                    pending[index].regions.clone(),
+                )
+            })
             .collect();
         let started = Instant::now();
         progress.current_input_index = None;
@@ -505,7 +510,10 @@ fn summarize_used_ranges_inner(
         emitter.emit(
             "prepare_output",
             "failed",
-            "无法准备汇总输出目录",
+            format!(
+                "无法创建汇总输出目录「{}」：{error}",
+                crate::run_logging::portable_file_name(output_dir)
+            ),
             &progress,
             None,
             None,
@@ -1463,7 +1471,10 @@ fn summarize_by_comments_inner(
         emitter.emit(
             "prepare_output",
             "failed",
-            "无法准备汇总输出目录",
+            format!(
+                "无法创建汇总输出目录「{}」：{error}",
+                crate::run_logging::portable_file_name(output_dir)
+            ),
             &progress,
             None,
             Some(output_started.elapsed()),
@@ -1545,10 +1556,11 @@ fn summarize_by_comments_inner(
         }) {
             Ok(template) => template,
             Err(error) => {
+                let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
                 emitter.emit(
                     "template_read",
                     "failed",
-                    "批注汇总模板读取失败",
+                    format!("批注汇总模板读取失败：{reason}"),
                     &progress,
                     Some(template_path),
                     Some(template_read_started.elapsed()),
@@ -1587,14 +1599,40 @@ fn summarize_by_comments_inner(
     );
     let mut specs = BTreeMap::new();
     let mut spec_order = Vec::new();
+    let mut unusable_sheets = BTreeMap::new();
     for sheet in &template.sheets {
         let comments = &sheet.comments;
-        if comments.is_empty() {
-            continue;
+        let mut issues = Vec::new();
+        let row_ranges = parse_comment_ranges(comments, "行区域", &mut issues);
+        let col_ranges = parse_comment_ranges(comments, "列区域", &mut issues);
+        let usable = !row_ranges.is_empty() && !col_ranges.is_empty();
+        if !usable {
+            let reason = match (row_ranges.is_empty(), col_ranges.is_empty()) {
+                (true, true) => "没有成对的行区域和列区域批注",
+                (true, false) => "没有成对的行区域批注",
+                _ => "没有成对的列区域批注",
+            };
+            unusable_sheets.insert(sheet.name.as_str(), reason);
+            if !row_ranges.is_empty() || !col_ranges.is_empty() || !issues.is_empty() {
+                issues.insert(0, reason.to_owned());
+            }
         }
-        let row_ranges = parse_comment_ranges(comments, "行区域");
-        let col_ranges = parse_comment_ranges(comments, "列区域");
-        if row_ranges.is_empty() || col_ranges.is_empty() {
+        if !issues.is_empty() {
+            progress.current_sheet = Some(sheet.name.clone());
+            emitter.emit(
+                "template_rules",
+                "warning",
+                issues.join("；"),
+                &progress,
+                Some(template_path),
+                Some(rules_started.elapsed()),
+                &["pytools-core"],
+                None,
+                Some("incomplete_comment_region"),
+            );
+            progress.current_sheet = None;
+        }
+        if !usable {
             continue;
         }
         let mut spec = TemplateSpec {
@@ -1617,7 +1655,7 @@ fn summarize_by_comments_inner(
         emitter.emit(
             "template_rules",
             "failed",
-            "模板中没有可用的批注区域",
+            "模板中没有可用工作表；同一张表须同时包含成对的行区域N/#N和列区域N/#N批注",
             &progress,
             Some(template_path),
             Some(rules_started.elapsed()),
@@ -1708,13 +1746,13 @@ fn summarize_by_comments_inner(
             Ok(read_result) => read_result,
             Err(error) => {
                 progress.failed_files += 1;
+                let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
                 emitter.emit(
                     "source_read",
                     "failed",
                     format!(
-                        "源工作簿读取失败 [{current_file}/{}]：{}",
-                        progress.total_files,
-                        source.file_name().unwrap_or_default().to_string_lossy()
+                        "源工作簿读取失败 [{current_file}/{}]：{reason}",
+                        progress.total_files
                     ),
                     &progress,
                     Some(source),
@@ -1787,25 +1825,69 @@ fn summarize_by_comments_inner(
             None,
             None,
         );
-        let applicable_sheets = dump
-            .sheets
-            .iter()
-            .filter_map(|sheet| {
-                let spec_key = if specs.contains_key(&sheet.name) {
-                    Some(sheet.name.as_str())
-                } else if specs.contains_key("模板") {
-                    Some("模板")
+        let mut applicable_sheets = Vec::new();
+        let mut unmatched_sheets = Vec::new();
+        for sheet in &dump.sheets {
+            if specs.contains_key(&sheet.name) {
+                applicable_sheets.push((sheet, sheet.name.as_str()));
+            } else if specs.contains_key("模板") {
+                applicable_sheets.push((sheet, "模板"));
+            } else {
+                let reason = unusable_sheets
+                    .get(sheet.name.as_str())
+                    .copied()
+                    .unwrap_or("模板工作簿没有同名工作表");
+                unmatched_sheets.push((sheet.name.as_str(), reason));
+            }
+        }
+        progress.sheets_discovered += dump.sheets.len();
+        progress.sheets_skipped += unmatched_sheets.len();
+        if applicable_sheets.is_empty() || !unmatched_sheets.is_empty() {
+            let fallback_reason = match unusable_sheets.get("模板") {
+                Some(reason) => format!("兜底工作表「模板」{reason}"),
+                None => "模板工作簿没有名为「模板」的兜底工作表".to_owned(),
+            };
+            let message = if unmatched_sheets.is_empty() {
+                "源工作簿没有可用于批注汇总的工作表".to_owned()
+            } else {
+                let sheets = unmatched_sheets
+                    .iter()
+                    .map(|(name, reason)| format!("「{name}」{reason}"))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                format!(
+                    "跳过 {} 张未匹配的工作表：{sheets}；{fallback_reason}",
+                    unmatched_sheets.len()
+                )
+            };
+            if let [(name, _)] = unmatched_sheets.as_slice() {
+                progress.current_sheet = Some((*name).to_owned());
+            }
+            emitter.emit(
+                "row_extract",
+                if applicable_sheets.is_empty() {
+                    "skipped"
                 } else {
-                    None
-                }?;
-                Some((sheet, spec_key.to_owned()))
-            })
-            .collect::<Vec<_>>();
-        progress.sheets_discovered += applicable_sheets.len();
+                    "warning"
+                },
+                message,
+                &progress,
+                Some(source),
+                Some(row_stage_started.elapsed()),
+                &["pytools-core"],
+                None,
+                Some("no_matching_comment_sheet"),
+            );
+            progress.current_sheet = None;
+            if applicable_sheets.is_empty() {
+                continue;
+            }
+        }
+        let matched_sheet_count = applicable_sheets.len();
         let source_row_count = applicable_sheets
             .iter()
             .map(|(_, spec_key)| {
-                specs[spec_key]
+                specs[*spec_key]
                     .row_ranges
                     .iter()
                     .map(|(start, end, _, _)| end.saturating_sub(*start) + 1)
@@ -1820,9 +1902,9 @@ fn summarize_by_comments_inner(
         for (sheet, spec_key) in applicable_sheets {
             progress.current_sheet = Some(sheet.name.clone());
             progress.sheets_attempted += 1;
-            let spec = &specs[&spec_key];
+            let spec = &specs[spec_key];
             let values = data
-                .get_mut(&spec_key)
+                .get_mut(spec_key)
                 .expect("spec output table initialized");
             for (start, end, _, _) in &spec.row_ranges {
                 for row in *start..=*end {
@@ -1871,8 +1953,8 @@ fn summarize_by_comments_inner(
             "row_extract",
             "succeeded",
             format!(
-                "源工作簿区域提取完成 [{current_file}/{}]：{} 行",
-                progress.total_files, source_row_count
+                "源工作簿区域提取完成 [{current_file}/{}]：{matched_sheet_count} 张工作表，{source_row_count} 行",
+                progress.total_files
             ),
             &progress,
             Some(source),
@@ -2086,9 +2168,12 @@ fn summarize_by_comments_inner(
         emitter.emit(
             "output_save",
             "failed",
-            "批注汇总工作簿保存失败",
+            format!(
+                "批注汇总工作簿保存失败：{}",
+                crate::run_logging::summarize_error_message(&error.to_string())
+            ),
             &progress,
-            None,
+            Some(&path),
             Some(save_started.elapsed()),
             &["rust_xlsxwriter"],
             Some("rust_xlsxwriter"),
@@ -2435,8 +2520,7 @@ fn extract_named_validation_regions_inner(
             let reason = if named_validation_source_supported(source) {
                 "输入文件不存在".to_owned()
             } else if cfg!(target_os = "linux") && is_legacy_xls(source) {
-                "Linux 1-5 校验需要 XLSX/XLSM；请先用 4-4 的纯 Rust 转换"
-                    .to_owned()
+                "Linux 1-5 校验需要 XLSX/XLSM；请先用 4-4 的自动路由或 ASPOSE RUST 转换".to_owned()
             } else {
                 let ext = source
                     .extension()
@@ -2563,11 +2647,23 @@ fn extract_named_validation_regions_inner(
                 routes.push((spec, true));
             }
             if routes.is_empty() {
+                let reason = "未找到同名模板工作表，也未配置可用兜底模板";
                 skipped_sheet_reasons
                     .entry(source_sheet.name.clone())
                     .or_default()
-                    .insert("未找到同名模板工作表，也未配置可用兜底模板".to_owned());
+                    .insert(reason.to_owned());
                 progress.sheets_skipped += 1;
+                emitter.emit(
+                    "validation_route",
+                    "skipped",
+                    format!("未提取：{reason}"),
+                    &progress,
+                    Some(source),
+                    Some(route_started.elapsed()),
+                    &["pytools-core"],
+                    None,
+                    Some("validation_route_skipped"),
+                );
                 continue;
             }
 
@@ -4228,10 +4324,11 @@ fn summarize_by_named_ranges_inner(
             )
         });
     }
-    let candidate = if !error_cells.is_empty() {
+    let (candidate, patch_started) = if !error_cells.is_empty() {
         let patch_started = Instant::now();
         let patched_candidate = unique_output(output_dir, ".named-summary-patched")?;
-        if let Err(error) = patch_error_cells(&raw_candidate, &patched_candidate, &error_cells) {
+        if let Err(error) = write_error_cell_patch(&raw_candidate, &patched_candidate, &error_cells)
+        {
             let _ = fs::remove_file(&raw_candidate);
             emitter.emit(
                 "ooxml_error_patch",
@@ -4252,29 +4349,35 @@ fn summarize_by_named_ranges_inner(
             });
         }
         let _ = fs::remove_file(&raw_candidate);
-        if let Err(error) = validate_error_cells(&patched_candidate, &error_cells) {
-            let _ = fs::remove_file(&patched_candidate);
-            return Err(error).context("校验汇总候选文件中的 Excel 错误值失败");
-        }
-        emitter.emit(
-            "ooxml_error_patch",
-            "succeeded",
-            format!("已保留 {} 个 Excel 错误值", error_cells.len()),
-            &progress,
-            Some(&path),
-            Some(patch_started.elapsed()),
-            &["ooxml-patch"],
-            Some("OOXML Patch"),
-            None,
-        );
-        patched_candidate
+        (patched_candidate, Some(patch_started))
     } else {
-        raw_candidate
+        (raw_candidate, None)
     };
     let publication = (|| -> Result<()> {
-        validate_named_summary_output(&candidate, &sheet_specs, &output_names)?;
-        crate::file_commit::create_target_from_candidate(&candidate, &path)
-            .context("发布命名区域汇总工作簿失败")?;
+        let candidate_hash = crate::file_commit::sha256_file(&candidate)?;
+        let saved = read_workbook(&candidate).context("重新读取汇总候选工作簿失败")?;
+        if let Some(patch_started) = patch_started {
+            validate_error_cells(&saved, &error_cells)
+                .context("校验汇总候选文件中的 Excel 错误值失败")?;
+            emitter.emit(
+                "ooxml_error_patch",
+                "succeeded",
+                format!("已保留 {} 个 Excel 错误值", error_cells.len()),
+                &progress,
+                Some(&path),
+                Some(patch_started.elapsed()),
+                &["ooxml-patch"],
+                Some("OOXML Patch"),
+                None,
+            );
+        }
+        validate_named_summary_output(&saved, &sheet_specs, &output_names)?;
+        crate::file_commit::create_target_from_validated_candidate(
+            &candidate,
+            &path,
+            &candidate_hash,
+        )
+        .context("发布命名区域汇总工作簿失败")?;
         Ok(())
     })();
     if let Err(error) = publication {
@@ -4962,11 +5065,10 @@ fn align_single_named_region_pair_within_sheet(
 }
 
 fn validate_named_summary_output(
-    candidate: &Path,
+    saved: &WorkbookDump,
     specs: &[NamedSheetSpec],
     output_names: &[String],
 ) -> Result<()> {
-    let saved = read_workbook(candidate).context("重新读取汇总候选工作簿失败")?;
     let mut expected_names = if specs.is_empty() {
         vec!["汇总".to_owned()]
     } else {
@@ -5184,7 +5286,24 @@ fn named_summary_structure_preflight(
             _ => false,
         };
         if !equal {
-            differences.push(address);
+            let reason = match (template_formula, source_formula) {
+                (Some(_), Some(_)) => "公式不同",
+                (Some(_), None) => "模板为公式，源表不是公式",
+                (None, Some(_)) => "源表为公式，模板不是公式",
+                (None, None) => {
+                    match (template.values.get(&address), source.values.get(&address)) {
+                        (None, Some(_)) => "模板为空，源表有值",
+                        (Some(_), None) => "源表为空，模板有值",
+                        (Some(left), Some(right))
+                            if left["type"] == "string" && right["type"] == "string" =>
+                        {
+                            "文字不同"
+                        }
+                        _ => "单元格值不同",
+                    }
+                }
+            };
+            differences.push(format!("{address} {reason}"));
         }
     }
 
@@ -5210,11 +5329,7 @@ fn named_summary_structure_preflight(
         return Ok(None);
     }
 
-    let mut examples = differences
-        .iter()
-        .take(20)
-        .map(|address| format!("{address} 单元格值/公式不同"))
-        .collect::<Vec<_>>();
+    let mut examples = differences.iter().take(20).cloned().collect::<Vec<_>>();
     let remaining_example_slots = 20usize.saturating_sub(examples.len());
     examples.extend(merge_differences.iter().take(remaining_example_slots).map(
         |(top, left, bottom, right)| {
@@ -5227,15 +5342,11 @@ fn named_summary_structure_preflight(
     ));
     let total_differences = differences.len() + merge_differences.len();
     let remaining = total_differences.saturating_sub(examples.len());
+    let area = named_region_address(bounds);
     Ok(Some(format!(
-        "表结构区域 {}!{}:{} 不匹配，共 {total_differences} 处差异：{}{}",
+        "表结构区域不匹配（源表「{}」!{area}，模板表「{}」!{area}），共 {total_differences} 处差异：{}{}。请核对这些位置的表结构",
         source.name,
-        format!(
-            "{}{}",
-            column_letters(bounds.start_column),
-            bounds.start_row
-        ),
-        format!("{}{}", column_letters(bounds.end_column), bounds.end_row),
+        template.name,
         examples.join("、"),
         if remaining > 0 {
             format!("；另有 {remaining} 处未展开")
@@ -5647,6 +5758,17 @@ pub(crate) fn patch_error_cells(
     output: &Path,
     errors: &[PendingErrorCell],
 ) -> Result<()> {
+    write_error_cell_patch(source, output, errors)?;
+    let result = read_workbook(output)
+        .with_context(|| format!("reopen patched summary workbook {}", output.display()))
+        .and_then(|dump| validate_error_cells(&dump, errors));
+    if result.is_err() {
+        let _ = fs::remove_file(output);
+    }
+    result
+}
+
+fn write_error_cell_patch(source: &Path, output: &Path, errors: &[PendingErrorCell]) -> Result<()> {
     anyhow::ensure!(
         !errors.is_empty(),
         "no error cells requested for OOXML patch"
@@ -5711,7 +5833,6 @@ pub(crate) fn patch_error_cells(
             patched_parts.len()
         );
         writer.finish()?;
-        validate_error_cells(output, errors)?;
         Ok(())
     })();
     if result.is_err() && output_created {
@@ -5732,6 +5853,14 @@ fn resolve_summary_worksheet_part(
     let workbook_doc = roxmltree::Document::parse(workbook_text).context("parse workbook.xml")?;
     let relationships_doc =
         roxmltree::Document::parse(relationships_text).context("parse workbook relationships")?;
+    resolve_summary_worksheet_part_in(&workbook_doc, &relationships_doc, sheet_name)
+}
+
+fn resolve_summary_worksheet_part_in(
+    workbook_doc: &roxmltree::Document<'_>,
+    relationships_doc: &roxmltree::Document<'_>,
+    sheet_name: &str,
+) -> Result<String> {
     let sheet = workbook_doc
         .root()
         .descendants()
@@ -5908,9 +6037,7 @@ fn patch_worksheet_error_cells(xml: &[u8], errors: &[PendingErrorCell]) -> Resul
     Ok(patched.into_bytes())
 }
 
-fn validate_error_cells(workbook: &Path, errors: &[PendingErrorCell]) -> Result<()> {
-    let dump = read_workbook(workbook)
-        .with_context(|| format!("reopen patched summary workbook {}", workbook.display()))?;
+fn validate_error_cells(dump: &WorkbookDump, errors: &[PendingErrorCell]) -> Result<()> {
     for error in errors {
         let sheet = dump
             .sheets
@@ -6187,15 +6314,18 @@ fn unique_output(dir: &Path, stem: &str) -> Result<PathBuf> {
 fn parse_comment_ranges(
     comments: &BTreeMap<String, String>,
     keyword: &str,
+    issues: &mut Vec<String>,
 ) -> Vec<(usize, usize, usize, usize)> {
     let ordered = ordered_comments(comments);
     // PyCode scans comments in row-major order and overwrites each boundary,
     // so the last matching cell wins when a marker is duplicated.
     let mut ids = BTreeSet::new();
-    for (_, text) in &ordered {
+    for (address, text) in &ordered {
         if text.contains(keyword) {
             if let Some(id) = first_number(text) {
                 ids.insert(id);
+            } else {
+                issues.push(format!("{address} 的{keyword}批注缺少区域编号"));
             }
         }
     }
@@ -6214,10 +6344,19 @@ fn parse_comment_ranges(
             .rev()
             .find(|(_, text)| text.replace(' ', "").contains(&format!("{keyword}#{id}")))
             .map(|(a, _)| *a);
-        if let (Some(a), Some(b)) = (start, end) {
-            if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1(a), parse_a1(b)) {
-                out.push((r1.min(r2), r1.max(r2), c1.min(c2), c1.max(c2)));
+        match (start, end) {
+            (Some(a), Some(b)) => {
+                if let (Some((r1, c1)), Some((r2, c2))) = (parse_a1(a), parse_a1(b)) {
+                    out.push((r1.min(r2), r1.max(r2), c1.min(c2), c1.max(c2)));
+                } else {
+                    issues.push(format!("{keyword}{id} 的批注坐标无效（{a}、{b}）"));
+                }
             }
+            (Some(a), None) => issues.push(format!(
+                "{keyword}{id} 缺少结束批注 {keyword}#{id}（起点 {a}）"
+            )),
+            (None, Some(b)) => issues.push(format!("{keyword}{id} 缺少起始批注（终点 {b}）")),
+            (None, None) => issues.push(format!("{keyword}{id} 缺少有效的起止批注")),
         }
     }
     out
@@ -6361,38 +6500,67 @@ pub(crate) fn read_zero_number_format_cells(
     read_cells_with_matching_styles(&mut archive, sheets, &zero_styles, "zero number-format")
 }
 
-/// 读取写成日期格式的单元格坐标，不限工作表。
-///
-/// Calamine 把日期单元格统一返回 `DateTimeSerial`，但对**手工填成序列号的
-/// 单元格**（用户把单元格设成日期格式、值敲 46334）它同样给 `Float`/`Int`。
-/// 表头里这两种情形都要按日期显示，所以需要 number-format 元数据来判断：
-/// 只要该单元格的格式是内置日期/时间格式（14-22、27-36、45-47、50-58）或
-/// 自定义格式里含年/月/日标记，就视为日期。
-///
-/// 注意 `[h]:mm:ss` 这类**累计时长**格式不算日期，它们由
-/// [`read_elapsed_time_cells`] 单独识别。
-pub(crate) fn read_date_formatted_cells(
+/// Read duration and date-format coordinates in one pass over the selected sheets.
+/// The date coordinates also cover Excel serials that Calamine reads as numbers.
+pub(crate) fn read_wide_temporal_cells(
     path: &Path,
     sheets: &[SheetDump],
-) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let file = fs::File::open(path)
-        .with_context(|| format!("open workbook for date-format metadata: {}", path.display()))?;
+) -> Result<(TemporalCells, TemporalCells)> {
+    if sheets.is_empty() {
+        return Ok(Default::default());
+    }
+    let file = fs::File::open(path).with_context(|| {
+        format!(
+            "open workbook for date and duration formats: {}",
+            path.display()
+        )
+    })?;
     let mut archive = ZipArchive::new(file).context("open workbook OOXML package")?;
     let Some(styles_part) = resolve_summary_styles_part(&mut archive)? else {
-        return Ok(BTreeMap::new());
+        return Ok(Default::default());
     };
     let styles_xml = read_zip_part(&mut archive, &styles_part)?;
     let styles_text =
         std::str::from_utf8(&styles_xml).context("workbook styles.xml must be UTF-8")?;
-    let date_styles = parse_date_formatted_cell_styles(styles_text)?;
-    if !date_styles.iter().any(|is_date| *is_date) {
-        return Ok(BTreeMap::new());
+    let styles = parse_cell_number_format_styles(styles_text, |id, code| {
+        let elapsed = is_elapsed_number_format(id, code);
+        let date =
+            !elapsed && code.map_or_else(|| is_builtin_date_format_id(id), is_openpyxl_date_format);
+        (elapsed, date)
+    })?;
+    let mut elapsed = TemporalCells::new();
+    let mut dates = TemporalCells::new();
+    if styles.iter().any(|(elapsed, date)| *elapsed || *date) {
+        visit_cell_styles(
+            &mut archive,
+            sheets,
+            &styles,
+            "date and duration",
+            |sheet, address, &(duration, date)| {
+                if duration {
+                    elapsed
+                        .entry(sheet.to_owned())
+                        .or_default()
+                        .insert(address.to_owned());
+                }
+                if date {
+                    dates
+                        .entry(sheet.to_owned())
+                        .or_default()
+                        .insert(address.to_owned());
+                }
+            },
+        )?;
     }
-    read_cells_with_matching_styles(&mut archive, sheets, &date_styles, "date-format")
+    Ok((elapsed, dates))
 }
 
-/// 每个 cellXfs 索引是否为日期/时间格式。
-fn parse_date_formatted_cell_styles(styles_xml: &str) -> Result<Vec<bool>> {
+type TemporalCells = BTreeMap<String, BTreeSet<String>>;
+
+fn parse_cell_number_format_styles<T>(
+    styles_xml: &str,
+    classify: impl Fn(u32, Option<&str>) -> T,
+) -> Result<Vec<T>> {
     let document = roxmltree::Document::parse(styles_xml).context("parse styles.xml")?;
     let mut custom_formats = BTreeMap::new();
     if let Some(number_formats) = document
@@ -6431,10 +6599,7 @@ fn parse_date_formatted_cell_styles(styles_xml: &str) -> Result<Vec<bool>> {
             .unwrap_or("0")
             .parse::<u32>()
             .context("invalid cell format number format id")?;
-        result.push(match custom_formats.get(&id) {
-            Some(code) => is_openpyxl_date_format(code),
-            None => is_builtin_date_format_id(id),
-        });
+        result.push(classify(id, custom_formats.get(&id).map(String::as_str)));
     }
     anyhow::ensure!(!result.is_empty(), "styles.xml cellXfs is empty");
     Ok(result)
@@ -6484,8 +6649,36 @@ fn read_cells_with_matching_styles(
 ) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut result = BTreeMap::new();
 
+    visit_cell_styles(
+        archive,
+        sheets,
+        matching_styles,
+        format_description,
+        |sheet, address, matches| {
+            if *matches {
+                result
+                    .entry(sheet.to_owned())
+                    .or_insert_with(BTreeSet::new)
+                    .insert(address.to_owned());
+            }
+        },
+    )?;
+    Ok(result)
+}
+
+fn visit_cell_styles<T>(
+    archive: &mut ZipArchive<fs::File>,
+    sheets: &[SheetDump],
+    styles: &[T],
+    format_description: &str,
+    mut visit: impl FnMut(&str, &str, &T),
+) -> Result<()> {
+    let workbook = read_zip_part(archive, "xl/workbook.xml")?;
+    let relationships = read_zip_part(archive, "xl/_rels/workbook.xml.rels")?;
+    let workbook = roxmltree::Document::parse(std::str::from_utf8(&workbook)?)?;
+    let relationships = roxmltree::Document::parse(std::str::from_utf8(&relationships)?)?;
     for sheet in sheets {
-        let sheet_part = resolve_summary_worksheet_part(archive, &sheet.name)?;
+        let sheet_part = resolve_summary_worksheet_part_in(&workbook, &relationships, &sheet.name)?;
         let worksheet_xml = read_zip_part(archive, &sheet_part)?;
         let worksheet_text = std::str::from_utf8(&worksheet_xml)
             .with_context(|| format!("worksheet {} must be UTF-8", sheet.name))?;
@@ -6508,21 +6701,16 @@ fn read_cells_with_matching_styles(
                 .unwrap_or("0")
                 .parse::<usize>()
                 .with_context(|| format!("invalid style index on {}!{address}", sheet.name))?;
-            let matches_format = matching_styles.get(style_index).with_context(|| {
+            let style = styles.get(style_index).with_context(|| {
                 format!(
                     "style index {style_index} on {}!{address} is missing from styles.xml",
                     sheet.name
                 )
             })?;
-            if *matches_format {
-                result
-                    .entry(sheet.name.clone())
-                    .or_insert_with(BTreeSet::new)
-                    .insert(address.to_owned());
-            }
+            visit(&sheet.name, address, style);
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn resolve_summary_styles_part(archive: &mut ZipArchive<fs::File>) -> Result<Option<String>> {
@@ -6554,53 +6742,12 @@ fn resolve_summary_styles_part(archive: &mut ZipArchive<fs::File>) -> Result<Opt
     Ok(Some(normalize_package_target(target)?))
 }
 
+fn is_elapsed_number_format(id: u32, code: Option<&str>) -> bool {
+    code.map_or(id == 46, is_openpyxl_timedelta_format)
+}
+
 fn parse_elapsed_time_cell_styles(styles_xml: &str) -> Result<Vec<bool>> {
-    let document = roxmltree::Document::parse(styles_xml).context("parse styles.xml")?;
-    let mut custom_formats = BTreeMap::new();
-    if let Some(number_formats) = document
-        .root()
-        .descendants()
-        .find(|node| is_xml_element(*node, SPREADSHEET_MAIN_NS, "numFmts"))
-    {
-        for number_format in number_formats
-            .children()
-            .filter(|node| is_xml_element(*node, SPREADSHEET_MAIN_NS, "numFmt"))
-        {
-            let Some(id) = number_format.attribute("numFmtId") else {
-                continue;
-            };
-            let id = id
-                .parse::<u32>()
-                .context("invalid custom number format id")?;
-            let code = number_format
-                .attribute("formatCode")
-                .context("custom number format has no formatCode")?;
-            custom_formats.insert(id, code.to_owned());
-        }
-    }
-    let cell_formats = document
-        .root()
-        .descendants()
-        .find(|node| is_xml_element(*node, SPREADSHEET_MAIN_NS, "cellXfs"))
-        .context("styles.xml has no cellXfs collection")?;
-    let mut result = Vec::new();
-    for format in cell_formats
-        .children()
-        .filter(|node| is_xml_element(*node, SPREADSHEET_MAIN_NS, "xf"))
-    {
-        let id = format
-            .attribute("numFmtId")
-            .unwrap_or("0")
-            .parse::<u32>()
-            .context("invalid cell format number format id")?;
-        let is_elapsed = custom_formats
-            .get(&id)
-            .map(|code| is_openpyxl_timedelta_format(code))
-            .unwrap_or(id == 46); // Built-in [h]:mm:ss.
-        result.push(is_elapsed);
-    }
-    anyhow::ensure!(!result.is_empty(), "styles.xml cellXfs is empty");
-    Ok(result)
+    parse_cell_number_format_styles(styles_xml, is_elapsed_number_format)
 }
 
 fn parse_zero_number_format_cell_styles(styles_xml: &str) -> Result<Vec<bool>> {
@@ -7428,7 +7575,7 @@ mod comment_region_tests {
         ]);
 
         assert_eq!(
-            parse_comment_ranges(&comments, "行区域"),
+            parse_comment_ranges(&comments, "行区域", &mut Vec::new()),
             vec![(3, 5, 1, 1)]
         );
     }

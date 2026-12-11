@@ -285,6 +285,9 @@ fn user_named_summary_skip_keeps_business_reason_and_source_unchanged() -> Resul
     );
     let terminal = String::from_utf8_lossy(&output.stderr);
     assert!(terminal.contains("structure-mismatch.xlsx"), "{terminal}");
+    for detail in ["源表「数据」!A1:B1", "模板表「数据」!A1:B1", "A1 文字不同"] {
+        assert!(terminal.contains(detail), "{terminal}");
+    }
     assert!(!terminal.contains("valid-source.xlsx"), "{terminal}");
     assert!(terminal.contains("技术路径 Calamine"), "{terminal}");
     let (_, history, _) = read_single_history(&root.path().join("app/logs"), "PT-6-2_")?;
@@ -292,7 +295,61 @@ fn user_named_summary_skip_keeps_business_reason_and_source_unchanged() -> Resul
     assert_eq!(history["input_stats"]["skipped"], 1);
     assert_eq!(history["input_stats"]["failed"], 0);
     assert_eq!(history["overall_status"], "SUCCESS");
+    assert!(terminal.contains(history["run_id"].as_str().context("missing run id")?));
+    assert!(
+        history["inputs"][1]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("A1 文字不同"))
+    );
+    let log_dir = root.path().join("app/logs");
+    let diagnostic = fs::read_to_string(log_dir.join(
+        history["diagnostic_log_path"]
+            .as_str()
+            .context("missing diagnostic log")?,
+    ))?;
+    assert!(diagnostic.contains("RANGE_STRUCTURE_MISMATCH"));
+    assert!(diagnostic.contains("A1 文字不同"));
+    assert!(!diagnostic.contains("结构版本B"));
     assert_eq!(before, fs::read(&skipped)?);
+    Ok(())
+}
+
+#[test]
+fn named_validation_records_structure_mismatch_before_calculation() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let template = root.path().join("template.xlsx");
+    let source = root.path().join("mismatched.xlsx");
+    let log_dir = root.path().join("logs");
+    create_named_range_template(&template)?;
+    create_named_range_source(&source, "结构B", true)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .arg("summary-named-validation")
+        .arg("--template")
+        .arg(&template)
+        .args(["--calc-engine", "betteroffice", "--log-dir"])
+        .arg(&log_dir)
+        .arg("--output-dir")
+        .arg(root.path().join("output"))
+        .arg(&source)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("源表「数据」!A1:B1"), "{stderr}");
+    assert!(stderr.contains("A1 文字不同"), "{stderr}");
+    let (_, history, _) = read_single_history(&log_dir, "PT-6-3_")?;
+    assert_eq!(history["input_stats"]["skipped"], 1);
+    assert_eq!(history["input_stats"]["failed"], 0);
+    assert!(
+        history["inputs"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("A1 文字不同"))
+    );
+    assert!(
+        !history["events"]
+            .as_array()
+            .context("missing events")?
+            .iter()
+            .any(|event| event["phase"] == "validation_calculation")
+    );
     Ok(())
 }
 
@@ -1278,7 +1335,7 @@ fn named_summary_uses_header_region_as_labels_without_structure_validation() -> 
 }
 
 #[test]
-fn named_summary_uses_saved_formula_results_without_changing_source() -> Result<()> {
+fn named_summary_preserves_saved_formula_results_and_excel_errors() -> Result<()> {
     let root = TestDirectory::new()?;
     let template = root.path().join("template.xlsx");
     let source = root.path().join("source.xlsx");
@@ -1294,6 +1351,11 @@ fn named_summary_uses_saved_formula_results_without_changing_source() -> Result<
     sheet.set_name("数据")?;
     sheet.write_string(0, 0, "金额")?;
     sheet.write_formula(1, 0, rust_xlsxwriter::Formula::new("=1+1").set_result("2"))?;
+    sheet.write_formula(
+        2,
+        0,
+        rust_xlsxwriter::Formula::new("=1/0").set_result("#DIV/0!"),
+    )?;
     book.save(&source)?;
     let before = fs::read(&source)?;
     let result = pytools_core::summary_ops::summarize_by_named_ranges(
@@ -1308,7 +1370,10 @@ fn named_summary_uses_saved_formula_results_without_changing_source() -> Result<
         .find(|sheet| sheet.name == "数据")
         .context("summary sheet missing")?;
     assert_eq!(sheet.values["C2"]["value"], 2.0);
+    assert_eq!(sheet.values["C3"]["type"], "error");
+    assert_eq!(sheet.values["C3"]["value"], "#DIV/0!");
     assert!(!sheet.formulas.contains_key("C2"));
+    assert!(!sheet.formulas.contains_key("C3"));
     assert_eq!(fs::read(&source)?, before);
     Ok(())
 }

@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "pytools-core"
-version = "1.5.1"
+version = "1.5.11"
 dependencies = [
  "anyhow",
  "aspose-rea-biff",

@@ -142,6 +142,7 @@ struct Links {
     books: Vec<bool>,
     xtis: Vec<(usize, i16, i16)>,
     names: Vec<Option<String>>,
+    filter_selectors: BTreeSet<u32>,
 }
 impl Links {
     fn read(stream: &[u8], globals: &Records, sheets: Vec<String>) -> Result<Self> {
@@ -150,6 +151,7 @@ impl Links {
             books: Vec::new(),
             xtis: Vec::new(),
             names: Vec::new(),
+            filter_selectors: BTreeSet::new(),
         };
         for &(id, off, n) in globals {
             let raw = &stream[off + 4..off + 4 + n];
@@ -173,6 +175,14 @@ impl Links {
                 }
                 0x18 => {
                     ensure!(n >= 15, "truncated Lbl");
+                    if word(raw, 0) == 0x000b
+                        && raw[14] == 0
+                        && crate::xls_shared_conversion::future_function_name(raw).as_deref()
+                            == Some("_xlfn._xlws.FILTER")
+                    {
+                        out.filter_selectors
+                            .insert(u32::try_from(out.names.len())? + 1);
+                    }
                     let name = if word(raw, 0) & 0x20 != 0 {
                         None
                     } else {
@@ -224,10 +234,25 @@ fn operand(text: String) -> Expr {
     }
 }
 fn expression(rgce: &[u8], rgcb: &[u8], links: &Links) -> Result<String> {
-    let mut code = Bytes { raw: rgce, at: 0 };
+    // FILTER uses a global PtgName selector and a terminal User call with
+    // three arguments. Evaluate the argument RPN without the selector so it
+    // cannot be consumed by arithmetic or confused with a plain named range.
+    let filter = rgce.len() >= 9
+        && matches!(rgce[0], 0x23 | 0x43 | 0x63)
+        && links
+            .filter_selectors
+            .contains(&u32::from_le_bytes(rgce[1..5].try_into()?))
+        && matches!(rgce[rgce.len() - 4], 0x22 | 0x42 | 0x62)
+        && rgce.ends_with(&[4, 0xff, 0]);
+    let body = if filter {
+        &rgce[5..rgce.len() - 4]
+    } else {
+        rgce
+    };
+    let mut code = Bytes { raw: body, at: 0 };
     let mut extra = Bytes { raw: rgcb, at: 0 };
     let mut stack: Vec<Expr> = Vec::new();
-    while code.at < rgce.len() {
+    while code.at < body.len() {
         let token = code.byte()?;
         let kind = if (0x20..=0x7f).contains(&token) {
             (token & 31) | 0x20
@@ -336,6 +361,10 @@ fn expression(rgce: &[u8], rgcb: &[u8], links: &Links) -> Result<String> {
             }
             0x23 => {
                 let index = u32::from_le_bytes(code.take(4)?.try_into()?);
+                ensure!(
+                    !links.filter_selectors.contains(&index),
+                    "UNKNOWN: FILTER selector outside a qualified array call"
+                );
                 let index =
                     usize::try_from(index.checked_sub(1).context("invalid PtgName index")?)?;
                 Some(
@@ -373,6 +402,14 @@ fn expression(rgce: &[u8], rgcb: &[u8], links: &Links) -> Result<String> {
         extra.at == rgcb.len(),
         "UNKNOWN: unconsumed ARRAY ancillary data"
     );
+    if filter {
+        ensure!(
+            stack.len() == 3,
+            "UNKNOWN: unqualified ARRAY FILTER argument stack"
+        );
+        let arguments = stack.into_iter().map(|arg| arg.text).collect::<Vec<_>>();
+        return Ok(format!("_xlfn._xlws.FILTER({})", arguments.join(",")));
+    }
     ensure!(stack.len() == 1, "array expression stack is not singular");
     Ok(stack.pop().context("array expression absent")?.text)
 }

@@ -646,6 +646,14 @@ impl OpenpyxlXlsxBackend {
         self
     }
 
+    pub fn with_apply_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.config = self
+            .config
+            .map(|config| config.with_timeout(timeout))
+            .transpose()?;
+        Ok(self)
+    }
+
     pub fn new(capability: BackendCapability, config: OpenpyxlWorkerConfig) -> Result<Self> {
         Self::build(capability, Some(config))
     }
@@ -805,7 +813,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
             Err(error) => {
                 return Err(BackendFailure::failed(format!(
                     "inspect merged-cell payloads before openpyxl: {error:#}"
-                )))
+                )));
             }
         }
         if !plan
@@ -851,7 +859,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
                     Err(error) => {
                         return Err(BackendFailure::failed(format!(
                             "inspect ImportRange merged-cell payloads before openpyxl: {error:#}"
-                        )))
+                        )));
                     }
                 }
             }
@@ -860,7 +868,9 @@ impl EditBackend for OpenpyxlXlsxBackend {
         // 版本握手（按运行时身份缓存成功结果）：worker 协议版本不匹配或运行
         // 环境不完整时，在派发前直接判为能力不可用，而不是等到解析响应才发现。
         let resident_supported = verify_handshake_cached(config).map_err(|message| {
-            BackendFailure::unsupported_before_write(format!("openpyxl worker 版本握手失败：{message}"))
+            BackendFailure::unsupported_before_write(format!(
+                "openpyxl worker 版本握手失败：{message}"
+            ))
         })?;
 
         let parent = plan
@@ -873,7 +883,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
             Err(error) => {
                 return Err(BackendFailure::failed(format!(
                     "create worker request file: {error:#}"
-                )))
+                )));
             }
         };
         let response_file = match ScratchFile::create(parent, "openpyxl-response") {
@@ -881,7 +891,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
             Err(error) => {
                 return Err(BackendFailure::failed(format!(
                     "create worker response file: {error:#}"
-                )))
+                )));
             }
         };
         let stdout_file = match ScratchFile::create(parent, "openpyxl-stdout") {
@@ -889,7 +899,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
             Err(error) => {
                 return Err(BackendFailure::failed(format!(
                     "create worker stdout file: {error:#}"
-                )))
+                )));
             }
         };
         let stderr_file = match ScratchFile::create(parent, "openpyxl-stderr") {
@@ -897,18 +907,24 @@ impl EditBackend for OpenpyxlXlsxBackend {
             Err(error) => {
                 return Err(BackendFailure::failed(format!(
                     "create worker stderr file: {error:#}"
-                )))
+                )));
             }
         };
         // Only filesystem fields cross the Windows extended-path boundary.
         // Keep the original plan for validation, logging and safe publication.
         let mut worker_plan = plan.clone();
-        let io_path = |path: &Path| crate::path_for_external_io(path)
-            .map_err(|error| BackendFailure::failed(format!("prepare openpyxl file path: {error}")));
+        let io_path = |path: &Path| {
+            crate::path_for_external_io(path).map_err(|error| {
+                BackendFailure::failed(format!("prepare openpyxl file path: {error}"))
+            })
+        };
         worker_plan.input = io_path(&plan.input)?;
         worker_plan.output = io_path(&plan.output)?;
         for operation in &mut worker_plan.operations {
-            if let EditOperation::ImportRange { source_workbook, .. } = operation {
+            if let EditOperation::ImportRange {
+                source_workbook, ..
+            } = operation
+            {
                 *source_workbook = io_path(source_workbook)?;
             }
         }
@@ -1051,13 +1067,7 @@ impl EditBackend for OpenpyxlXlsxBackend {
                      响应 {response_size} 字节，JSON 解析错误：{error}；\
                      输出不会发布；stderr 摘要：{diagnostic}。{}",
                     exit_code,
-                    worker_run_diagnostics(
-                        config,
-                        &plan.request_id,
-                        exit_code,
-                        false,
-                        elapsed,
-                    )
+                    worker_run_diagnostics(config, &plan.request_id, exit_code, false, elapsed,)
                 ))
             })?;
         if response.schema_version != 1
@@ -1153,7 +1163,7 @@ impl OutputValidator for OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
-        self.validate_internal(plan, candidate_output, false, false, false, None)
+        self.validate_internal(plan, candidate_output, false, false, false, None, None)
     }
 }
 
@@ -1173,6 +1183,7 @@ impl OpenpyxlXlsxValidator {
             adjust_print_areas_for_row_deletions,
             false,
             false,
+            None,
             None,
         )
         .map(|_| ())
@@ -1212,7 +1223,65 @@ impl OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<Vec<String>> {
-        self.validate_internal(plan, candidate_output, false, true, false, None)
+        self.validate_internal(plan, candidate_output, false, true, false, None, None)
+    }
+
+    /// The fill worker changes styles only. Check the original values and
+    /// formula caches from the same readback used for the other validations.
+    pub fn validate_fill_with_cached_values(
+        &self,
+        plan: &ExcelEditPlan,
+        candidate_output: &Path,
+        expected_sheet_count: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            plan.operations
+                .iter()
+                .all(|op| matches!(op, EditOperation::SetCellFillColor { .. })),
+            "exact fill readback requires a fill-only plan"
+        );
+        let sheets: BTreeSet<_> = plan
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                EditOperation::SetCellFillColor { sheet, .. } => Some(sheet.as_str()),
+                _ => None,
+            })
+            .collect();
+        let roster = if !sheets.is_empty()
+            && package_preserves_unedited_parts(
+                &plan.input,
+                candidate_output,
+                &sheets,
+                &["xl/styles.xml"],
+                None,
+            )? {
+            let styles = |path: &Path| -> Result<_> {
+                let mut archive = zip::ZipArchive::new(File::open(path)?)?;
+                read_zip_part(&mut archive, "xl/styles.xml")
+            };
+            if style_tables_have_original_prefix(
+                &styles(&plan.input)?,
+                &styles(candidate_output)?,
+                &["fills", "cellXfs"],
+            )? {
+                Some(excel_reader::read_sheet_names(candidate_output)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.validate_internal(
+            plan,
+            candidate_output,
+            false,
+            false,
+            false,
+            roster.as_deref().map(|names| (&sheets, names)),
+            Some(expected_sheet_count),
+        )
+        .map(|_| ())
     }
 
     pub fn validate_static_print_import(
@@ -1220,7 +1289,7 @@ impl OpenpyxlXlsxValidator {
         plan: &ExcelEditPlan,
         candidate_output: &Path,
     ) -> Result<()> {
-        self.validate_internal(plan, candidate_output, false, true, true, None)
+        self.validate_internal(plan, candidate_output, false, true, true, None, None)
             .map(|_| ())
     }
 
@@ -1251,7 +1320,13 @@ impl OpenpyxlXlsxValidator {
             };
             sheets.insert(sheet.as_str());
         }
-        if sheets.is_empty() || !row_split_package_is_local(&plan.input, candidate, &sheets)? {
+        if sheets.is_empty() || !package_preserves_unedited_parts(
+            &plan.input,
+            candidate,
+            &sheets,
+            &["xl/workbook.xml", "xl/_rels/workbook.xml.rels", "[Content_Types].xml", "xl/calcChain.xml"],
+            Some("xl/calcChain.xml"),
+        )? {
             return Ok(false);
         }
         let expected = excel_reader::read_sheet_names(&plan.input)?;
@@ -1264,6 +1339,7 @@ impl OpenpyxlXlsxValidator {
             true,
             false,
             Some((&sheets, &actual)),
+            None,
         )?;
         Ok(true)
     }
@@ -1276,6 +1352,7 @@ impl OpenpyxlXlsxValidator {
         aspose_defaults: bool,
         static_print: bool,
         scope: Option<(&BTreeSet<&str>, &[String])>,
+        exact_fill_sheet_count: Option<usize>,
     ) -> Result<Vec<String>> {
         let read = |path: &Path| match scope {
             Some((sheets, _)) => read_workbook_sheets(path, sheets),
@@ -1294,6 +1371,27 @@ impl OpenpyxlXlsxValidator {
             "openpyxl output contains no worksheets"
         );
         validate_sheet_names(&source.sheets, &output.sheets, &plan.operations)?;
+        if let Some(expected) = exact_fill_sheet_count {
+            match scope {
+                Some((selected, roster)) => anyhow::ensure!(
+                    roster.len() == expected && source.sheets.len() == selected.len(),
+                    "填色回执与工作表数不一致"
+                ),
+                None => anyhow::ensure!(
+                    source.sheets.len() == expected && output.sheets.len() == expected,
+                    "填色回执与工作表数不一致"
+                ),
+            }
+            for (before, after) in source.sheets.iter().zip(&output.sheets) {
+                anyhow::ensure!(
+                    before.values == after.values
+                        && before.formulas == after.formulas
+                        && before.formula_status == after.formula_status,
+                    "填色候选的单元格值、公式或缓存发生变化：{}",
+                    before.name
+                );
+            }
+        }
         let mut imports = BTreeMap::<&Path, BTreeSet<&str>>::new();
         for operation in &plan.operations {
             if let EditOperation::ImportRange {
@@ -1311,12 +1409,21 @@ impl OpenpyxlXlsxValidator {
         let imports = imports
             .into_iter()
             .map(|(path, names)| {
-                let workbook = read_workbook_sheets(path, &names).with_context(|| {
+                let mut workbook = read_workbook_sheets(path, &names).with_context(|| {
                     format!(
                         "read ImportRange source {} for output validation",
                         path.display()
                     )
                 })?;
+                if static_print {
+                    for sheet in &mut workbook.sheets {
+                        sheet.values.retain(|address, value| {
+                            !(sheet.formulas.contains_key(address)
+                                && value.get("value").and_then(serde_json::Value::as_str)
+                                    == Some(""))
+                        });
+                    }
+                }
                 Ok((path, workbook))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1340,13 +1447,18 @@ impl OpenpyxlXlsxValidator {
                 scope.map(|(sheets, _)| sheets),
             )?;
         }
-        let array_results = ArrayFormulaResults::read(&plan.input)?;
+        let fill_scope = scope.filter(|_| exact_fill_sheet_count.is_some()).map(|(sheets, _)| sheets);
+        let read_array_results = |path: &Path| match fill_scope {
+            Some(sheets) => ArrayFormulaResults::read_sheets(path, sheets),
+            None => ArrayFormulaResults::read(path),
+        };
+        let array_results = read_array_results(&plan.input)?;
         if plan
             .preserve
             .contains(&PreservationRequirement::FormulaText)
             && !array_results.ranges.is_empty()
         {
-            let actual = ArrayFormulaResults::read(candidate_output)?;
+            let actual = read_array_results(candidate_output)?;
             let order = source
                 .sheets
                 .iter()
@@ -1377,22 +1489,28 @@ impl OpenpyxlXlsxValidator {
                 }
             }
         }
-        validate_preserved_values_with_array_results(
-            &source.sheets,
-            &output.sheets,
-            plan,
-            &array_results,
-        )?;
-        let formula_sheets = match scope {
-            Some((_, names)) => names.iter().map(String::as_str).collect::<Vec<_>>(),
-            None => output.sheets.iter().map(|sheet| sheet.name.as_str()).collect(),
-        };
-        validate_preserved_formulas_with_roster(
-            &source.sheets,
-            &output.sheets,
-            plan,
-            &formula_sheets,
-        )?;
+        if exact_fill_sheet_count.is_none() {
+            validate_preserved_values_with_array_results(
+                &source.sheets,
+                &output.sheets,
+                plan,
+                &array_results,
+            )?;
+            let formula_sheets = match scope {
+                Some((_, names)) => names.iter().map(String::as_str).collect::<Vec<_>>(),
+                None => output
+                    .sheets
+                    .iter()
+                    .map(|sheet| sheet.name.as_str())
+                    .collect(),
+            };
+            validate_preserved_formulas_with_roster(
+                &source.sheets,
+                &output.sheets,
+                plan,
+                &formula_sheets,
+            )?;
+        }
         validate_preserved_comments(&source.sheets, &output.sheets, plan)?;
         validate_preserved_merges(&source.sheets, &output.sheets, plan, &imports)?;
         validate_preserved_ooxml_metadata_internal(
@@ -1401,41 +1519,41 @@ impl OpenpyxlXlsxValidator {
             plan,
             adjust_print_areas_for_row_deletions,
             aspose_defaults,
+            fill_scope,
         )?;
         validate_requested_sheet_layout(plan, candidate_output)?;
         Ok(notes)
     }
 }
 
-fn row_split_package_is_local(
+fn package_preserves_unedited_parts(
     input: &Path,
     candidate: &Path,
     edited_sheets: &BTreeSet<&str>,
+    editable_parts: &[&str],
+    optional_part: Option<&str>,
 ) -> Result<bool> {
     let parts = worksheet_parts_by_name(input)?;
     if parts != worksheet_parts_by_name(candidate)? {
         return Ok(false);
     }
     let editable = |name: &str| {
-        matches!(
-            name,
-            "xl/workbook.xml" | "xl/_rels/workbook.xml.rels" | "[Content_Types].xml" | "xl/calcChain.xml"
-        ) || edited_sheets
-            .iter()
-            .any(|sheet| parts.get(*sheet).is_some_and(|part| part == name))
+        editable_parts.contains(&name)
+            || edited_sheets
+                .iter()
+                .any(|sheet| parts.get(*sheet).is_some_and(|part| part == name))
     };
     let mut before = zip::ZipArchive::new(File::open(input)?)?;
     let mut after = zip::ZipArchive::new(File::open(candidate)?)?;
-    let names = |zip: &zip::ZipArchive<File>| {
-        zip.file_names().map(str::to_owned).collect::<BTreeSet<_>>()
-    };
+    let names =
+        |zip: &zip::ZipArchive<File>| zip.file_names().map(str::to_owned).collect::<BTreeSet<_>>();
     let before_names = names(&before);
     let after_names = names(&after);
     if before_names.len() != before.len()
         || after_names.len() != after.len()
         || before_names
             .symmetric_difference(&after_names)
-            .any(|name| name != "xl/calcChain.xml")
+            .any(|name| Some(name.as_str()) != optional_part)
     {
         return Ok(false);
     }
@@ -1453,6 +1571,123 @@ fn row_split_package_is_local(
         b.read_to_end(&mut output)?;
         if source != output {
             return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Existing style indices must resolve to the same records after appending
+/// fills or number formats. New number formats cannot reuse an existing ID.
+pub fn style_tables_have_original_prefix(
+    source: &str,
+    candidate: &str,
+    extendable: &[&str],
+) -> Result<bool> {
+    let source_doc = roxmltree::Document::parse(source)?;
+    let candidate_doc = roxmltree::Document::parse(candidate)?;
+    let left = source_doc.root_element();
+    let right = candidate_doc.root_element();
+    let fixed = |node: &roxmltree::Node<'_, '_>| {
+        node.is_element()
+            && !(node.tag_name().namespace() == Some(SPREADSHEET_MAIN_NS)
+                && extendable.contains(&node.tag_name().name()))
+    };
+    if !left.has_tag_name((SPREADSHEET_MAIN_NS, "styleSheet"))
+        || left.tag_name() != right.tag_name()
+        || !left
+            .attributes()
+            .map(|a| (a.namespace(), a.name(), a.value()))
+            .eq(right
+                .attributes()
+                .map(|a| (a.namespace(), a.name(), a.value())))
+        || !left
+            .namespaces()
+            .map(|n| (n.name(), n.uri()))
+            .eq(right.namespaces().map(|n| (n.name(), n.uri())))
+        || !left
+            .children()
+            .filter(fixed)
+            .map(|n| &source[n.range()])
+            .eq(right
+                .children()
+                .filter(fixed)
+                .map(|n| &candidate[n.range()]))
+    {
+        return Ok(false);
+    }
+    for &name in extendable {
+        let mut old = left
+            .children()
+            .filter(|n| n.has_tag_name((SPREADSHEET_MAIN_NS, name)));
+        let mut new = right
+            .children()
+            .filter(|n| n.has_tag_name((SPREADSHEET_MAIN_NS, name)));
+        let (before, after) = (old.next(), new.next());
+        if old.next().is_some() || new.next().is_some() {
+            return Ok(false);
+        }
+        let entry_name = match name {
+            "numFmts" => "numFmt",
+            "fills" => "fill",
+            "cellXfs" => "xf",
+            _ => return Ok(false),
+        };
+        if after.is_some_and(|table| {
+            table
+                .children()
+                .filter(roxmltree::Node::is_element)
+                .any(|node| !node.has_tag_name((SPREADSHEET_MAIN_NS, entry_name)))
+        }) {
+            return Ok(false);
+        }
+        if let Some(before) = before {
+            let Some(after) = after else {
+                return Ok(false);
+            };
+            let attributes = |attr: &roxmltree::Attribute<'_, '_>| attr.name() != "count";
+            let entries = before.children().filter(roxmltree::Node::is_element);
+            if !before
+                .attributes()
+                .filter(attributes)
+                .map(|a| (a.namespace(), a.name(), a.value()))
+                .eq(after
+                    .attributes()
+                    .filter(attributes)
+                    .map(|a| (a.namespace(), a.name(), a.value())))
+                || !before
+                    .namespaces()
+                    .map(|n| (n.name(), n.uri()))
+                    .eq(after.namespaces().map(|n| (n.name(), n.uri())))
+                || !entries.clone().map(|n| &source[n.range()]).eq(after
+                    .children()
+                    .filter(roxmltree::Node::is_element)
+                    .take(entries.count())
+                    .map(|n| &candidate[n.range()]))
+            {
+                return Ok(false);
+            }
+        }
+        if name == "numFmts" {
+            let mut ids = BTreeSet::new();
+            let original_count = before.map_or(0, |table| {
+                table.children().filter(roxmltree::Node::is_element).count()
+            });
+            if let Some(table) = after {
+                if !table
+                    .children()
+                    .filter(roxmltree::Node::is_element)
+                    .enumerate()
+                    .all(|(index, node)| {
+                        node.attribute("numFmtId")
+                            .and_then(|id| id.parse::<u32>().ok())
+                            .is_some_and(|id| {
+                                (index < original_count || id >= 164) && ids.insert(id)
+                            })
+                    })
+                {
+                    return Ok(false);
+                }
+            }
         }
     }
     Ok(true)
@@ -1959,6 +2194,7 @@ fn validate_preserved_ooxml_metadata_with_print_area_policy(
         plan,
         adjust_print_areas_for_row_deletions,
         false,
+        None,
     )
 }
 
@@ -1968,6 +2204,7 @@ fn validate_preserved_ooxml_metadata_internal(
     plan: &ExcelEditPlan,
     adjust_print_areas_for_row_deletions: bool,
     aspose_defaults: bool,
+    selected: Option<&BTreeSet<&str>>,
 ) -> Result<()> {
     let checked = [
         PreservationRequirement::DefinedNames,
@@ -1987,12 +2224,12 @@ fn validate_preserved_ooxml_metadata_internal(
         return Ok(());
     }
 
-    let mut source = workbook_preservation_snapshot(input_path).map_err(|error| {
+    let mut source = workbook_preservation_snapshot(input_path, selected).map_err(|error| {
         anyhow::anyhow!(
             "read source OOXML metadata for openpyxl preservation validation: {error:#}"
         )
     })?;
-    let mut output = workbook_preservation_snapshot(output_path).map_err(|error| {
+    let mut output = workbook_preservation_snapshot(output_path, selected).map_err(|error| {
         anyhow::anyhow!(
             "read output OOXML metadata for openpyxl preservation validation: {error:#}"
         )
@@ -2462,7 +2699,7 @@ fn validate_requested_sheet_layout(plan: &ExcelEditPlan, output_path: &Path) -> 
     }) {
         return Ok(());
     }
-    let output = workbook_preservation_snapshot(output_path)?;
+    let output = workbook_preservation_snapshot(output_path, None)?;
     for operation in &plan.operations {
         match operation {
             EditOperation::SetFreezePanes { sheet, cell } => {
@@ -2508,7 +2745,7 @@ fn validate_requested_sheet_layout(plan: &ExcelEditPlan, output_path: &Path) -> 
     Ok(())
 }
 
-fn workbook_preservation_snapshot(path: &Path) -> Result<WorkbookPreservationSnapshot> {
+fn workbook_preservation_snapshot(path: &Path, selected: Option<&BTreeSet<&str>>) -> Result<WorkbookPreservationSnapshot> {
     const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const DOCUMENT_REL_NS: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -2575,6 +2812,9 @@ fn workbook_preservation_snapshot(path: &Path) -> Result<WorkbookPreservationSna
     }
 
     for (sheet_name, part_name) in sheet_parts {
+        if selected.is_some_and(|names| !names.contains(sheet_name.as_str())) {
+            continue;
+        }
         let xml = read_zip_part(&mut archive, &part_name)
             .with_context(|| format!("read worksheet part {part_name}"))?;
         let document = roxmltree::Document::parse(&xml)
@@ -3450,7 +3690,8 @@ fn validate_requested_operations(
                 hide_zero,
                 ..
             } => {
-                let imported = imports.get(source_workbook.as_path())
+                let imported = imports
+                    .get(source_workbook.as_path())
                     .context("ImportRange source was not read for output validation")?;
                 validate_range_copy(
                     &imported.sheets,
@@ -3570,8 +3811,28 @@ fn validate_umya_readback(
         let expected_styles = expected_import_styles(plan, static_print)?;
         for ((sheet_name, address), expected) in expected_styles {
             let actual = style_at(&output, &sheet_name, &address)?;
+            let actual = if static_print {
+                // A static-print engine can store a merged edge on the perimeter
+                // cell instead of repeating it on the anchor. Compare the
+                // rendered anchor while still requiring the sheet's merge.
+                project_import_style_for_openpyxl_merge(
+                    &output,
+                    output.sheet_by_name(&sheet_name)?,
+                    &address,
+                    &actual,
+                    RangeStyleMode::Full,
+                    true,
+                )?
+            } else {
+                actual
+            };
+            let styles_match = if static_print {
+                static_print_styles_match(&actual, &expected)
+            } else {
+                styles_semantically_equal(&actual, &expected)
+            };
             anyhow::ensure!(
-                styles_semantically_equal(&actual, &expected),
+                styles_match,
                 "Rust style readback mismatch at {sheet_name}!{address}: expected {expected:?}, got {actual:?}"
             );
         }
@@ -3771,6 +4032,43 @@ fn validate_unmodified_styles_for_sheets(
     selected: Option<&BTreeSet<&str>>,
 ) -> Result<Vec<String>> {
     let mut notes = Vec::new();
+    let mut styled_cells = BTreeMap::<&str, BTreeSet<String>>::new();
+    let mut styled_ranges = BTreeMap::<&str, Vec<(&str, &str)>>::new();
+    for operation in &plan.operations {
+        match operation {
+            EditOperation::SetCellFillColor { sheet, cell, .. }
+            | EditOperation::SetCellValue {
+                sheet,
+                cell,
+                value: crate::CellValue::DateTime { .. },
+            } => {
+                styled_cells
+                    .entry(sheet)
+                    .or_default()
+                    .insert(normalize_address(cell));
+            }
+            EditOperation::CopyRange {
+                target_sheet,
+                source_range,
+                target_start,
+                copy_styles: true,
+                ..
+            }
+            | EditOperation::ImportRange {
+                target_sheet,
+                source_range,
+                target_start,
+                style_mode: RangeStyleMode::Basic | RangeStyleMode::Full,
+                ..
+            } => {
+                styled_ranges
+                    .entry(target_sheet)
+                    .or_default()
+                    .push((source_range, target_start));
+            }
+            _ => {}
+        }
+    }
     for source_sheet in source.sheet_collection_no_check() {
         let source_name = source_sheet.name();
         if selected.is_some_and(|names| !names.contains(source_name)) {
@@ -3799,6 +4097,14 @@ fn validate_unmodified_styles_for_sheets(
             .sheet_by_name(&output_name)
             .with_context(|| format!("style-preservation output sheet {output_name:?} missing"))?;
         let row_map = plan_row_map(plan, source_name)?;
+        let source_styles = styled_cells.get(source_name);
+        let output_styles = styled_cells.get(output_name.as_str());
+        let ranges = styled_ranges.get(source_name).into_iter().flatten().chain(
+            styled_ranges
+                .get(output_name.as_str())
+                .into_iter()
+                .flatten(),
+        );
         let mut cosmetic_count = 0;
         let mut examples = Vec::new();
         for source_cell in source_sheet.cells() {
@@ -3812,10 +4118,22 @@ fn validate_unmodified_styles_for_sheets(
                 },
                 None => address.clone(),
             };
-            if !append_only
-                && style_is_modified_by_plan(plan, source_name, &output_name, &output_address)?
-            {
-                continue;
+            if !append_only {
+                if source_styles.is_some_and(|cells| cells.contains(output_address.as_str()))
+                    || output_styles.is_some_and(|cells| cells.contains(output_address.as_str()))
+                {
+                    continue;
+                }
+                let mut in_styled_range = false;
+                for (source_range, target_start) in ranges.clone() {
+                    if target_range_contains(source_range, target_start, &output_address)? {
+                        in_styled_range = true;
+                        break;
+                    }
+                }
+                if in_styled_range {
+                    continue;
+                }
             }
             let actual = output_sheet
                 .cell(output_address.as_str())
@@ -3846,10 +4164,7 @@ fn validate_unmodified_styles_for_sheets(
                         "Rust unmodified merged-anchor border readback mismatch at {output_name}!{address}"
                     );
                     anyhow::ensure!(
-                        styles_semantically_equal_except_borders(
-                            &actual,
-                            source_cell.style()
-                        ),
+                        styles_semantically_equal_except_borders(&actual, source_cell.style()),
                         "Rust unmodified merged-anchor style readback mismatch at {output_name}!{address}"
                     );
                     continue;
@@ -4171,54 +4486,6 @@ fn plan_row_map(plan: &ExcelEditPlan, source_sheet: &str) -> Result<Option<PlanR
     }))
 }
 
-fn style_is_modified_by_plan(
-    plan: &ExcelEditPlan,
-    source_sheet_name: &str,
-    output_sheet_name: &str,
-    address: &str,
-) -> Result<bool> {
-    let sheet_matches = |sheet: &str| sheet == source_sheet_name || sheet == output_sheet_name;
-    let address = normalize_address(address);
-    for operation in &plan.operations {
-        match operation {
-            EditOperation::SetCellFillColor { sheet, cell, .. }
-                if sheet_matches(sheet) && normalize_address(cell) == address =>
-            {
-                return Ok(true);
-            }
-            EditOperation::SetCellValue {
-                sheet,
-                cell,
-                value: crate::CellValue::DateTime { .. },
-            } if sheet_matches(sheet) && normalize_address(cell) == address => return Ok(true),
-            EditOperation::CopyRange {
-                target_sheet,
-                source_range,
-                target_start,
-                copy_styles: true,
-                ..
-            } if sheet_matches(target_sheet)
-                && target_range_contains(source_range, target_start, &address)? =>
-            {
-                return Ok(true);
-            }
-            EditOperation::ImportRange {
-                target_sheet,
-                source_range,
-                target_start,
-                style_mode: RangeStyleMode::Basic | RangeStyleMode::Full,
-                ..
-            } if sheet_matches(target_sheet)
-                && target_range_contains(source_range, target_start, &address)? =>
-            {
-                return Ok(true);
-            }
-            _ => {}
-        }
-    }
-    Ok(false)
-}
-
 fn target_range_contains(source_range: &str, target_start: &str, address: &str) -> Result<bool> {
     let (source_min_row, source_min_column, source_max_row, source_max_column) =
         parse_range(source_range)?;
@@ -4309,9 +4576,10 @@ fn expected_import_styles(
             let names = &import_sheets[import_path.as_path()];
             let probe_cells =
                 materialize_implicit_style_zero(import_path, normalized.path(), Some(names))?;
-            let workbook = read_style_workbook(normalized.path(), Some(names)).with_context(|| {
-                format!("open ImportRange styles from {}", import_path.display())
-            })?;
+            let workbook =
+                read_style_workbook(normalized.path(), Some(names)).with_context(|| {
+                    format!("open ImportRange styles from {}", import_path.display())
+                })?;
             normalized_import_sources.insert(
                 import_path,
                 NormalizedImportStyleSource {
@@ -5015,6 +5283,61 @@ fn styles_semantically_equal(
         }
 }
 
+fn static_print_styles_match(
+    actual: &umya_spreadsheet::Style,
+    expected: &umya_spreadsheet::Style,
+) -> bool {
+    use umya_spreadsheet::{Border, BorderStyleValues, PatternValues};
+
+    // OOXML can carry colors for a line or a pattern that Excel does not draw.
+    // Keep the printed foreground, line style, alignment and number format.
+    let visible_fill = |style: &umya_spreadsheet::Style| {
+        let mut style = style.clone();
+        if let Some(fill) = style.fill().filter(|fill| fill.gradient_fill().is_none()) {
+            match fill.pattern_fill().map(|pattern| pattern.pattern_type()) {
+                None | Some(PatternValues::None) => {
+                    style.remove_fill();
+                }
+                Some(PatternValues::Solid) => {
+                    style
+                        .fill_mut()
+                        .pattern_fill_mut()
+                        .remove_background_color();
+                }
+                _ => {}
+            }
+        }
+        style
+    };
+    let line_matches = |a: &Border, b: &Border| {
+        let color = |line: &Border| {
+            line.color().filter(|color| {
+                *color != Default::default() && !(color.automatic() && color.tint() == 0.0)
+            })
+        };
+        a.style() == b.style() && (a.style() == &BorderStyleValues::None || color(a) == color(b))
+    };
+    let a = actual.borders().cloned().unwrap_or_default();
+    let b = expected.borders().cloned().unwrap_or_default();
+    let diagonal_a = a.diagonal().style() != &BorderStyleValues::None;
+    let diagonal_b = b.diagonal().style() != &BorderStyleValues::None;
+    styles_semantically_equal_except_borders(&visible_fill(actual), &visible_fill(expected))
+        && [
+            (a.left(), b.left()),
+            (a.right(), b.right()),
+            (a.top(), b.top()),
+            (a.bottom(), b.bottom()),
+            (a.vertical(), b.vertical()),
+            (a.horizontal(), b.horizontal()),
+        ]
+        .into_iter()
+        .all(|(left, right)| line_matches(left, right))
+        && (a.diagonal_up() && diagonal_a) == (b.diagonal_up() && diagonal_b)
+        && (a.diagonal_down() && diagonal_a) == (b.diagonal_down() && diagonal_b)
+        && (!(diagonal_a && (a.diagonal_up() || a.diagonal_down()))
+            || line_matches(a.diagonal(), b.diagonal()))
+}
+
 fn styles_semantically_equal_except_borders(
     actual: &umya_spreadsheet::Style,
     expected: &umya_spreadsheet::Style,
@@ -5408,10 +5731,34 @@ pub struct ArrayFormulaResults {
 }
 
 impl ArrayFormulaResults {
+    pub fn from_references(by_sheet: BTreeMap<String, Vec<String>>) -> Result<Self> {
+        let mut ranges = BTreeMap::new();
+        for (sheet, references) in by_sheet {
+            let mut sheet_ranges = references
+                .iter()
+                .map(|reference| parse_range(reference))
+                .collect::<Result<Vec<_>>>()?;
+            sheet_ranges.sort_unstable();
+            ranges.insert(sheet, sheet_ranges);
+        }
+        Ok(Self { ranges })
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
+        Self::read_matching(path, |_| true)
+    }
+
+    pub fn read_sheets(path: &Path, sheets: &BTreeSet<&str>) -> Result<Self> {
+        Self::read_matching(path, |name| sheets.contains(name))
+    }
+
+    fn read_matching(path: &Path, matches: impl Fn(&str) -> bool) -> Result<Self> {
         let mut result = Self::default();
         let mut zip = zip::ZipArchive::new(File::open(path)?)?;
         for (sheet, part) in worksheet_parts_by_name(path)? {
+            if !matches(&sheet) {
+                continue;
+            }
             let xml = read_zip_part(&mut zip, &part)?;
             let document = roxmltree::Document::parse(&xml)?;
             for formula in document.descendants().filter(|n| {
@@ -5420,11 +5767,16 @@ impl ArrayFormulaResults {
                 let reference = formula
                     .attribute("ref")
                     .context("array formula result range missing")?;
-                result
-                    .ranges
-                    .entry(sheet.clone())
-                    .or_default()
-                    .push(parse_range(reference)?);
+                let range = parse_range(reference)?;
+                let anchor = formula
+                    .parent_element()
+                    .and_then(|cell| cell.attribute("r"))
+                    .context("array formula anchor missing")?;
+                anyhow::ensure!(
+                    parse_cell(anchor)? == (range.0, range.1),
+                    "array formula anchor differs from result range"
+                );
+                result.ranges.entry(sheet.clone()).or_default().push(range);
             }
         }
         for ranges in result.ranges.values_mut() {
@@ -5471,6 +5823,7 @@ fn validate_preserved_values_with_array_results(
         return Ok(());
     }
     let append_only = is_append_only(plan, source)?;
+    let has_value_writes = plan.operations.iter().any(writes_cell_contents);
     let renamed: BTreeMap<String, String> = plan
         .operations
         .iter()
@@ -5508,6 +5861,7 @@ fn validate_preserved_values_with_array_results(
                 None => address.clone(),
             };
             if !append_only
+                && has_value_writes
                 && cell_value_is_modified(&old_sheet.name, &output_address, &plan.operations)
             {
                 continue;
@@ -5570,6 +5924,7 @@ fn validate_preserved_formulas_with_roster(
         return Ok(());
     }
     let append_only = is_append_only(plan, source)?;
+    let has_value_writes = plan.operations.iter().any(writes_cell_contents);
     let (renamed, deleted) = sheet_name_changes(&plan.operations);
     for old_sheet in source {
         if deleted.contains(&old_sheet.name) {
@@ -5598,6 +5953,7 @@ fn validate_preserved_formulas_with_roster(
                 continue;
             }
             if !append_only
+                && has_value_writes
                 && cell_formula_is_modified(&old_sheet.name, &output_address, &plan.operations)
             {
                 continue;
@@ -5739,7 +6095,8 @@ fn validate_preserved_merges(
         else {
             continue;
         };
-        let imported = imports.get(source_workbook.as_path())
+        let imported = imports
+            .get(source_workbook.as_path())
             .context("ImportRange source was not read for merge validation")?;
         let imported_sheet = imported
             .sheets
@@ -6010,6 +6367,23 @@ fn column_letters(mut column: u32) -> String {
         column = (column - 1) / 26;
     }
     result.chars().rev().collect()
+}
+
+fn writes_cell_contents(operation: &EditOperation) -> bool {
+    match operation {
+        EditOperation::SetCellValue { .. } | EditOperation::SetFormulaText { .. } => true,
+        EditOperation::CopyRange {
+            copy_values,
+            copy_formulas,
+            ..
+        }
+        | EditOperation::ImportRange {
+            copy_values,
+            copy_formulas,
+            ..
+        } => *copy_values || *copy_formulas,
+        _ => false,
+    }
 }
 
 fn cell_value_is_modified(sheet: &str, address: &str, operations: &[EditOperation]) -> bool {
@@ -6402,6 +6776,29 @@ fn worker_failure_with_diagnostics(message: String, diagnostics: &serde_json::Va
 #[cfg(test)]
 mod tests {
     #[test]
+    fn local_style_scope_preserves_existing_number_format_overrides() -> Result<()> {
+        let before = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="42" formatCode="0"/></numFmts><cellXfs count="1"><xf numFmtId="42"/></cellXfs></styleSheet>"#;
+        let valid = before
+            .replace("numFmts count=\"1\"", "numFmts count=\"2\"")
+            .replace(
+                "</numFmts>",
+                r#"<numFmt numFmtId="164" formatCode="yyyy-mm-dd"/></numFmts>"#,
+            );
+        let tables = ["numFmts", "cellXfs"];
+        assert!(style_tables_have_original_prefix(before, &valid, &tables)?);
+        for altered in [
+            valid.replace("164", "42"),
+            valid.replace("164", "43"),
+            valid.replace("formatCode=\"0\"", "formatCode=\"0.00\""),
+        ] {
+            assert!(!style_tables_have_original_prefix(
+                before, &altered, &tables
+            )?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_row_split_checks_edits_and_requires_unchanged_package_parts() -> Result<()> {
         let directory = exemption_test_directory("local-row-split");
         let source = directory.join("source.xlsx");
@@ -6411,7 +6808,10 @@ mod tests {
             let sheet = workbook.add_worksheet().set_name("Split")?;
             sheet.write_number(0, 0, split_value)?;
             sheet.set_row_height(0, height)?;
-            workbook.add_worksheet().set_name("Other")?.write_number(0, 0, other_value)?;
+            workbook
+                .add_worksheet()
+                .set_name("Other")?
+                .write_number(0, 0, other_value)?;
             workbook.save(path)?;
             Ok(())
         };
@@ -6432,17 +6832,24 @@ mod tests {
             BTreeMap::new(),
         );
         plan.input = source.clone();
-        plan.preserve.insert(PreservationRequirement::CellValuesAndTypes);
+        plan.preserve
+            .insert(PreservationRequirement::CellValuesAndTypes);
         let validator = OpenpyxlXlsxValidator;
         write(&candidate, 2.0, 8.0, 18.0)?;
         assert!(validator.try_validate_local_row_split(&plan, &candidate)?);
         write(&candidate, 3.0, 8.0, 18.0)?;
-        assert!(validator.try_validate_local_row_split(&plan, &candidate).is_err());
+        assert!(validator
+            .try_validate_local_row_split(&plan, &candidate)
+            .is_err());
         write(&candidate, 2.0, 8.0, 19.0)?;
-        assert!(validator.try_validate_local_row_split(&plan, &candidate).is_err());
+        assert!(validator
+            .try_validate_local_row_split(&plan, &candidate)
+            .is_err());
         write(&candidate, 2.0, 9.0, 18.0)?;
         assert!(!validator.try_validate_local_row_split(&plan, &candidate)?);
-        assert!(validator.validate_sanitized_aspose(&plan, &candidate).is_err());
+        assert!(validator
+            .validate_sanitized_aspose(&plan, &candidate)
+            .is_err());
         fs::remove_file(source)?;
         fs::remove_file(candidate)?;
         fs::remove_dir(directory)?;
@@ -6558,6 +6965,43 @@ mod tests {
             &[sheet]
         )?);
         Ok(())
+    }
+
+    #[test]
+    fn print_style_ignores_unrendered_colors_but_checks_visible_formatting() {
+        use umya_spreadsheet::{BorderStyleValues, Color, Style};
+
+        let mut expected = Style::default();
+        expected.set_background_color_solid("FFFF0000");
+        expected
+            .borders_mut()
+            .bottom_mut()
+            .set_style(BorderStyleValues::Thin);
+        let mut actual = expected.clone();
+        let mut color = Color::default();
+        color.set_argb_str("FF112233");
+        actual
+            .fill_mut()
+            .pattern_fill_mut()
+            .set_background_color(color.clone());
+        actual.borders_mut().left_mut().set_color(color);
+        actual.borders_mut().bottom_mut().set_color({
+            let mut automatic = Color::default();
+            automatic.set_automatic(true);
+            automatic
+        });
+        assert!(!styles_semantically_equal(&actual, &expected));
+        assert!(static_print_styles_match(&actual, &expected));
+        let mut no_fill = actual.clone();
+        no_fill.remove_fill();
+        assert!(!static_print_styles_match(&no_fill, &expected));
+        let mut no_border = actual.clone();
+        no_border.remove_borders();
+        assert!(!static_print_styles_match(&no_border, &expected));
+        actual
+            .alignment_mut()
+            .set_vertical(umya_spreadsheet::VerticalAlignmentValues::Center);
+        assert!(!static_print_styles_match(&actual, &expected));
     }
 
     #[test]
@@ -6702,7 +7146,9 @@ mod tests {
         )
         .is_err());
         candidate.merges.clear();
-        assert!(validate_preserved_merges(&[source], &[candidate], &plan, &BTreeMap::new()).is_err());
+        assert!(
+            validate_preserved_merges(&[source], &[candidate], &plan, &BTreeMap::new()).is_err()
+        );
         Ok(())
     }
 
@@ -8249,8 +8695,11 @@ mod tests {
 
         let explicit_style_zero =
             ScratchFile::create(&std::env::temp_dir(), "explicit-xf0-reader-copy")?;
-        let probes =
-            materialize_implicit_style_zero(styled_source.path(), explicit_style_zero.path(), None)?;
+        let probes = materialize_implicit_style_zero(
+            styled_source.path(),
+            explicit_style_zero.path(),
+            None,
+        )?;
         let normalized_umya = crate::open_xlsx(explicit_style_zero.path())?;
         let normalized_style = style_at(&normalized_umya, "Sheet1", "K5")?;
         assert_eq!(

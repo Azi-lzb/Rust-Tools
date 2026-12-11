@@ -46,9 +46,9 @@ if [[ -n "${PACKAGE_REVISION:-}" ]]; then
     VERSION="$VERSION.$PACKAGE_REVISION"
 fi
 case "$branch" in
-  feature/business-development) default_target=/mnt/d/RustBuild/pytools-feature ;;
-  test/business-coverage) default_target=/mnt/d/RustBuild/pytools-test ;;
-  main) default_target=/mnt/d/RustBuild/pytools ;;
+  feature/business-development) default_target=/mnt/f/RustBuild/VibeCode/pytools-feature ;;
+  test/business-coverage) default_target=/mnt/f/RustBuild/VibeCode/pytools-test ;;
+  main) default_target=/mnt/f/RustBuild/VibeCode/pytools ;;
   *) [[ -n "$CARGO_TARGET_DIR" ]] || { echo "Set a separate CARGO_TARGET_DIR for this branch" >&2; exit 1; } ;;
 esac
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$default_target}"
@@ -60,8 +60,10 @@ check_output_location() {
         location="$(realpath -m -- "$location")"
     fi
     case "$location" in
+        /mnt/f/RustBuild/VibeCode|/mnt/f/RustBuild/VibeCode/*)
+            ;;
         [eEfF]:*|/mnt/[eEfF]|/mnt/[eEfF]/*)
-            printf '%s points to E: or F: (%s). Use D: or a Linux-local directory.\n' "$label" "$location" >&2
+            printf '%s points outside the designated build directory on E: or F: (%s). Use /mnt/f/RustBuild/VibeCode or a Linux-local directory.\n' "$label" "$location" >&2
             return 1 ;;
     esac
 }

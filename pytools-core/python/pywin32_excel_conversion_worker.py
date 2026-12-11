@@ -1491,8 +1491,15 @@ class ConversionSession:
             }
 
     def static_print_layout_com(self, source_text: str, output_text: str) -> dict[str, Any]:
-        """Extract layout from a staged XLS. The Rust writer reads the original BIFF cache."""
-        source = self._legacy_xls_path(source_text, "静态打印源副本")
+        """Extract layout from a staged Excel workbook; values come from the original cache."""
+        source = _absolute(source_text)
+        allowed_formats = {
+            ".xls": BIFF_FILE_FORMATS,
+            ".xlsx": {XLSX_FILE_FORMAT, 61},  # OOXML standard and strict workbook
+            ".xlsm": {52},  # xlOpenXMLWorkbookMacroEnabled
+        }.get(source.suffix.lower())
+        if allowed_formats is None or not source.is_file():
+            raise ValueError(f"静态打印源须为已有的 XLS、XLSX 或 XLSM 文件：{source}")
         output = _absolute(output_text)
         if output.suffix.lower() != ".xlsx" or output.exists():
             raise ValueError(f"静态打印版式需使用新的 XLSX 临时路径：{output}")
@@ -1509,15 +1516,15 @@ class ConversionSession:
             if int(application.Calculation) != manual or application.CalculateBeforeSave:
                 raise RuntimeError("Excel/WPS COM 无法关闭静态打印的自动计算")
             workbook = application.Workbooks.Open(str(source), 0, True)
-            if int(workbook.FileFormat) not in BIFF_FILE_FORMATS:
-                raise ValueError("静态打印 COM 版式仅接受实际 BIFF XLS 文件")
+            if int(workbook.FileFormat) not in allowed_formats:
+                raise ValueError(f"静态打印源的实际格式与扩展名不符：{source.name}（FileFormat={workbook.FileFormat}）")
             if int(application.Calculation) != manual:
-                raise RuntimeError("打开 XLS 后不再处于手动计算模式，已取消版式提取")
+                raise RuntimeError("打开源工作簿后不再处于手动计算模式，已取消版式提取")
             # WPS retains manual calculation on open but can restore the
             # workbook's calculate-before-save setting. Disable it again.
             application.CalculateBeforeSave = False
             if application.CalculateBeforeSave:
-                raise RuntimeError("无法关闭 XLS 保存前重算，已取消版式提取")
+                raise RuntimeError("无法关闭保存前重算，已取消版式提取")
             workbook.SaveAs(str(output), XLSX_FILE_FORMAT)
             return {
                 "ok": True,
@@ -1690,6 +1697,7 @@ class ConversionSession:
             sheets = {sheet.Name: sheet for sheet in workbook.Worksheets}
             pending_sheets = []
             touched = set()
+            runs = []
             for operation in operations:
                 kind = operation["operation"]
                 if kind == "create_sheet":
@@ -1707,19 +1715,61 @@ class ConversionSession:
                 if (sheet_name, address) in touched:
                     raise ValueError(f"单元格被重复写入：{sheet_name}!{address}")
                 touched.add((sheet_name, address))
-                if sheet_name in sheets:
-                    cell = sheets[sheet_name].Range(address)
-                    if (int(match[2]) <= last_rows.get(sheet_name, 0) or cell.HasFormula
-                            or cell.Value2 is not None or cell.MergeCells or cell.Comment is not None):
-                        raise ValueError(f"追加位置不为空：{sheet_name}!{address}")
-                elif sheet_name not in pending_sheets:
+                row = int(match[2])
+                if sheet_name in sheets and row <= last_rows.get(sheet_name, 0):
+                    raise ValueError(f"追加位置不为空：{sheet_name}!{address}")
+                if sheet_name not in sheets and sheet_name not in pending_sheets:
                     raise ValueError(f"目标工作表不存在：{sheet_name!r}")
+                value_type = "formula"
+                number_format = None
                 if kind == "set_cell_value":
-                    value_type = operation["value"]["type"]
+                    typed = operation["value"]
+                    value_type = typed["type"]
                     if value_type not in {"text", "decimal", "date_time", "boolean", "blank"}:
                         raise ValueError(f"XLS 追加不支持类型 {value_type}：{sheet_name}!{address}")
+                    if value_type == "date_time":
+                        number_format = typed["value"]["number_format"]
+                    elif value_type == "text":
+                        number_format = "@"
                 elif kind != "set_formula_text":
                     raise ValueError(f"XLS 追加不支持操作 {kind}")
+                column = 0
+                for letter in match[1]:
+                    column = column * 26 + ord(letter) - ord("A") + 1
+                key = (sheet_name, row, value_type, number_format)
+                # Group only contiguous literals with a single write policy.
+                if (value_type not in ("blank", "formula")
+                        and runs and runs[-1][0] == key and runs[-1][1][-1][0] + 1 == column):
+                    runs[-1][1].append((column, operation))
+                else:
+                    runs.append((key, [(column, operation)]))
+
+            comments = {
+                name: {item[0].replace("$", "") for item in notes}
+                for name, notes in before.get("comments", {}).items()
+            }
+            if not self.verify_content:
+                batched_sheets = {key[0] for key, items in runs if len(items) > 1}
+                for name in batched_sheets.intersection(sheets):
+                    comments[name] = {
+                        note.Parent.Address.replace("$", "") for note in sheets[name].Comments
+                    }
+            for (sheet_name, _, _, _), items in runs:
+                if sheet_name not in sheets:
+                    continue
+                addresses = [operation["cell"] for _, operation in items]
+                sheet = sheets[sheet_name]
+                if len(items) == 1:
+                    cell = sheet.Range(addresses[0])
+                    if cell.HasFormula or cell.Value2 is not None or cell.MergeCells or cell.Comment is not None:
+                        raise ValueError(f"追加位置不为空：{sheet_name}!{addresses[0]}")
+                    continue
+                range_address = f"{addresses[0]}:{addresses[-1]}"
+                cells = sheet.Range(range_address)
+                if (cells.HasFormula is not False or cells.MergeCells is not False
+                        or any(value is not None for value in _matrix(cells.Value2, 1, len(items))[0])
+                        or any(address in comments[sheet_name] for address in addresses)):
+                    raise ValueError(f"追加区域不为空：{sheet_name}!{range_address}")
 
             stage = "写入 XLS 追加区域"
             for name in pending_sheets:
@@ -1727,33 +1777,38 @@ class ConversionSession:
                 sheet.Name = name
                 sheets[name] = sheet
                 formulas[name] = {}
-            for operation in operations:
-                kind = operation["operation"]
-                if kind == "create_sheet":
-                    continue
-                cell = sheets[operation["sheet"]].Range(operation["cell"])
-                if kind == "set_formula_text":
-                    formula = operation["formula"]
-                    cell.Formula = "=" + formula.lstrip("=")
-                    if self.verify_content:
-                        if not cell.HasFormula:
-                            raise ValueError(f"COM 未保存公式：{operation['cell']}")
-                        formulas[operation["sheet"]][(int(cell.Row), int(cell.Column))] = cell.FormulaR1C1
-                    continue
-                typed = operation["value"]
-                value_type, value = typed["type"], typed.get("value")
+            for (sheet_name, _, value_type, number_format), items in runs:
                 if value_type == "blank":
                     continue
-                if value_type == "text":
-                    cell.NumberFormat = "@"
-                elif value_type == "decimal":
-                    value = float(value)
+                first = items[0][1]
+                address = first["cell"]
+                if len(items) > 1:
+                    address += ":" + items[-1][1]["cell"]
+                cells = sheets[sheet_name].Range(address)
+                if value_type == "formula":
+                    formula = first["formula"]
+                    cells.Formula = "=" + formula.lstrip("=")
+                    if self.verify_content:
+                        if not cells.HasFormula:
+                            raise ValueError(f"COM 未保存公式：{sheet_name}!{address}")
+                        formulas[sheet_name][(int(cells.Row), int(cells.Column))] = cells.FormulaR1C1
+                    continue
+                values = tuple(operation["value"].get("value") for _, operation in items)
+                if value_type == "decimal":
+                    values = tuple(float(value) for value in values)
                 elif value_type == "date_time":
-                    cell.NumberFormat = value["number_format"]
-                    value = float(value["serial"])
-                cell.Value2 = value
-                if self.verify_content and (cell.HasFormula or cell.Value2 != value):
-                    raise ValueError(f"COM 单元格类型或值回读不一致：{operation['cell']}")
+                    values = tuple(float(value["serial"]) for value in values)
+                if number_format is not None:
+                    cells.NumberFormat = number_format
+                cells.Value2 = values[0] if len(items) == 1 else (values,)
+                if self.verify_content or len(items) > 1:
+                    actual = tuple(_matrix(cells.Value2, 1, len(items))[0])
+                    has_formula = cells.HasFormula
+                    if (has_formula or (len(items) > 1 and has_formula is None)
+                            or actual != values
+                            or any(isinstance(left, bool) != isinstance(right, bool)
+                                   for left, right in zip(actual, values))):
+                        raise ValueError(f"COM 单元格类型或值回读不一致：{sheet_name}!{address}")
 
             stage = "保存并回读 XLS 追加候选"
             if pending_sheets:

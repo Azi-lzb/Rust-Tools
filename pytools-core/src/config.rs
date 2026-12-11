@@ -500,10 +500,15 @@ pub fn load_print_tasks(config_path: impl AsRef<Path>) -> Result<Vec<PrintTask>>
     for row in 2..=max_row(sheet) {
         let source_wb_text = field_text(sheet, &headers, row, "源工作簿");
         let target_wb_text = field_text(sheet, &headers, row, "目标工作簿");
+        let mode_text = field_text(sheet, &headers, row, "打印模式");
         tasks.push(PrintTask {
             row_no: row,
             enabled: field_truthy(sheet, &headers, row, "是否启用"),
-            mode: to_int(&field_text(sheet, &headers, row, "打印模式"), 0).unwrap_or(0),
+            mode: if mode_text.trim().is_empty() {
+                1
+            } else {
+                to_int(&mode_text, 0).unwrap_or(0)
+            },
             source_wb: resolve_optional_task_path(&base, &source_wb_text),
             source_ws: field_text(sheet, &headers, row, "源工作表"),
             source_ranges: field_text(sheet, &headers, row, "源工作表打印区域"),

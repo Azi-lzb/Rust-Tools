@@ -47,6 +47,7 @@ pub(crate) struct Ordinary3d {
     cells: BTreeMap<CellKey, CellPlan>,
     literal_cells: BTreeMap<CellKey, String>,
     ordinary_cells: BTreeMap<CellKey, String>,
+    scalar_xlookup_cells: BTreeSet<CellKey>,
     external_links: ExternalBooks,
 }
 
@@ -69,6 +70,7 @@ pub(crate) struct Links {
     self_books: Vec<bool>,
     xtis: Vec<Xti>,
     external: ExternalBooks,
+    future_selectors: BTreeMap<u32, String>,
 }
 pub(crate) struct ScanFailure {
     tokens: Vec<Token>,
@@ -115,6 +117,8 @@ pub(crate) fn globals(data: &[u8]) -> Result<Links> {
     let mut sheets = Vec::new();
     let mut self_books = Vec::new();
     let mut xtis = Vec::new();
+    let mut future_selectors = BTreeMap::new();
+    let mut label_ordinal = 0;
     let mut at = 0;
     loop {
         let (id, range, next) = record(data, at, data.len())?;
@@ -138,6 +142,12 @@ pub(crate) fn globals(data: &[u8]) -> Result<Links> {
                 ensure!(raw.len() >= 4, "truncated SupBook");
                 // The self-reference marker is not a sheet count or XTI index.
                 self_books.push(word(raw, 2) == 0x0401 && raw.len() == 4);
+            }
+            0x0018 => {
+                label_ordinal += 1;
+                if let Some(name) = crate::xls_shared_conversion::future_function_name(raw) {
+                    future_selectors.insert(label_ordinal, name);
+                }
             }
             0x0017 => {
                 ensure!(raw.len() >= 2, "truncated ExternSheet");
@@ -173,7 +183,97 @@ pub(crate) fn globals(data: &[u8]) -> Result<Links> {
         self_books,
         xtis,
         external: ExternalBooks::read(data)?,
+        future_selectors,
     })
+}
+
+fn ordinary_future_name(name: &str, args: usize) -> Option<&'static str> {
+    Some(match name {
+        "_xlfn.IFERROR" if args == 2 => "IFERROR",
+        "_xlfn.IFNA" if args == 2 => "_xlfn.IFNA",
+        "_xlfn.SUMIFS" if (3..=253).contains(&args) && args % 2 == 1 => "SUMIFS",
+        "_xlfn.COUNTIFS" if (2..=254).contains(&args) && args % 2 == 0 => "COUNTIFS",
+        "_xlfn.AGGREGATE" if args == 3 => "_xlfn.AGGREGATE",
+        "_xlfn.TEXTJOIN" if args == 3 => "_xlfn.TEXTJOIN",
+        "_xlfn.XLOOKUP" if args == 4 => "_xlfn.XLOOKUP",
+        _ => return None,
+    })
+}
+
+// An ordinary future function has a workbook-name selector in the first
+// operand slot and a final User call. Arguments are composed without the
+// selector on the stack, so no operator can consume it as a value.
+fn ordinary_future_call<'a>(
+    raw: &[u8],
+    tokens: &[Token],
+    links: &'a Links,
+) -> Option<(&'a str, usize)> {
+    let first = tokens.first()?;
+    let last = tokens.last()?;
+    if first.kind != 0x23 || last.kind != 0x22 || word(raw, last.start + 2) != 0x00ff {
+        return None;
+    }
+    let index = u32::from_le_bytes(raw.get(first.start + 1..first.start + 5)?.try_into().ok()?);
+    let name = links.future_selectors.get(&index)?;
+    Some((name, usize::from(raw[last.start + 1])))
+}
+
+pub(crate) fn is_standalone_future_formula(payload: &[u8], links: &Links) -> bool {
+    if payload.len() < 22 || usize::from(word(payload, 20)) != payload.len() - 22 {
+        return false;
+    }
+    let raw = &payload[22..];
+    let Ok(tokens) = scan_tokens(raw) else {
+        return false;
+    };
+    ordinary_future_call(raw, &tokens, links).is_some_and(|(name, count)| {
+        count.checked_sub(1).and_then(|args| ordinary_future_name(name, args)).is_some()
+    })
+}
+
+fn qualified_criteria_operand(links: &Links, raw: &[u8], token: &Token) -> bool {
+    if token.kind != 0x23 {
+        return false;
+    }
+    let ordinal = u32::from_le_bytes(raw[token.start + 1..token.start + 5].try_into().unwrap());
+    matches!(links.future_selectors.get(&ordinal).map(String::as_str), Some("_xlfn.SUMIFS" | "_xlfn.COUNTIFS"))
+}
+
+/// Read source-qualified ordinary BIFF8 criteria functions without reading a
+/// converted workbook. Coordinates are zero-based. This also handles a nested
+/// call inside another recognized future function, such as IFERROR.
+pub fn read_qualified_criteria_formulas(path: &Path) -> Result<BTreeMap<String, BTreeMap<(u32, u32), String>>> {
+    let workbook = crate::biff_records::read_workbook_stream(path)?;
+    let mut result = BTreeMap::<String, BTreeMap<(u32, u32), String>>::new();
+    if workbook.get(4..6) != Some(&0x0600u16.to_le_bytes()) {
+        return Ok(result);
+    }
+    let labels = ["_xlfn.SUMIFS", "_xlfn.COUNTIFS"];
+    if !labels.iter().any(|label| {
+        let bytes = label.as_bytes();
+        let utf16: Vec<_> = label.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        workbook.windows(bytes.len()).any(|value| value == bytes)
+            || workbook.windows(utf16.len()).any(|value| value == utf16)
+    }) {
+        return Ok(result);
+    }
+    let links = globals(&workbook)?;
+    for formula in formulas(&workbook, &links, &mut BTreeSet::new())? {
+        let raw = &workbook[formula.rgce.clone()];
+        if formula.unqualified.is_some() || !formula.tokens.iter().any(|token| qualified_criteria_operand(&links, raw, token)) {
+            continue;
+        }
+        let Some((source_name, count)) = ordinary_future_call(raw, &formula.tokens, &links) else {
+            continue;
+        };
+        let args = count.checked_sub(1).context("User call is missing its selector")?;
+        let name = ordinary_future_name(source_name, args).with_context(|| {
+            format!("unsupported {source_name} arguments at {}!R{}C{}", formula.sheet, formula.row + 1, formula.col + 1)
+        })?;
+        let text = compose_ordinary_future_formula(&workbook, &links, &formula, raw, name, args)?;
+        result.entry(formula.sheet).or_default().insert((formula.row, formula.col), text);
+    }
+    Ok(result)
 }
 
 impl Links {
@@ -349,7 +449,7 @@ fn formulas(data: &[u8], links: &Links, literals: &mut BTreeSet<String>) -> Resu
                     }
                     Err(failure) => (failure.tokens, Some(failure.reason)),
                 };
-                let shared = word(raw, 14) & 8 != 0;
+                let shared = word(raw, 14) & 8 != 0 && !is_standalone_future_formula(raw, links);
                 if shared || tokens.iter().any(|t| matches!(t.kind, 0x01 | 0x02)) {
                     unqualified = Some(
                         "shared/array/data-table binding is not an ordinary 3D formula".into(),
@@ -620,12 +720,28 @@ struct ReferenceExpr {
     text: String,
     precedence: u8,
 }
+
+struct FutureExpression<'a> {
+    name: &'static str,
+    arguments: usize,
+    selectors: &'a BTreeMap<u32, String>,
+}
+
+const FUTURE_SELECTOR: u8 = 254;
+
+fn pop_reference_value(stack: &mut Vec<ReferenceExpr>, error: &str) -> std::result::Result<ReferenceExpr, String> {
+    let value = stack.pop().ok_or(error)?;
+    if value.precedence == FUTURE_SELECTOR {
+        return Err("future function selector used outside a qualified User call".into());
+    }
+    Ok(value)
+}
 pub(crate) fn reference_expression(
     raw: &[u8],
     tokens: &[Token],
     rendered: &BTreeMap<usize, String>,
 ) -> std::result::Result<String, String> {
-    compose_reference_expression(raw, tokens, rendered, true, None, str::to_owned)
+    compose_reference_expression(raw, tokens, rendered, true, None, str::to_owned, None)
 }
 
 fn compose_workbook_formula<'a>(
@@ -635,10 +751,18 @@ fn compose_workbook_formula<'a>(
     encode_literal: impl Fn(&str) -> String + Copy,
     resolve_names: impl FnOnce() -> Option<&'a defined_names::Names>,
 ) -> std::result::Result<String, String> {
-    compose_reference_expression(raw, tokens, rendered, false, None, encode_literal).or_else(
+    compose_reference_expression(raw, tokens, rendered, false, None, encode_literal, None).or_else(
         |original_error| {
             let names = resolve_names().ok_or(original_error)?;
-            compose_reference_expression(raw, tokens, rendered, false, Some(names), encode_literal)
+            compose_reference_expression(
+                raw,
+                tokens,
+                rendered,
+                false,
+                Some(names),
+                encode_literal,
+                None,
+            )
         },
     )
 }
@@ -650,6 +774,7 @@ fn compose_reference_expression(
     worksheet_rule: bool,
     names: Option<&defined_names::Names>,
     encode_literal: impl Fn(&str) -> String,
+    future: Option<FutureExpression<'_>>,
 ) -> std::result::Result<String, String> {
     let mut stack: Vec<ReferenceExpr> = Vec::new();
     for t in tokens {
@@ -664,6 +789,13 @@ fn compose_reference_expression(
             0x29 => {} // PtgMemFunc is a non-displaying reference annotation.
             0x1e => stack.push(ReferenceExpr {
                 text: word(raw, t.start + 1).to_string(),
+                precedence: 255,
+            }),
+            // WPS can leave a literal deleted-reference error inside an
+            // IFERROR operand. Keep the error in the formula so Excel can
+            // evaluate the original fallback argument after conversion.
+            0x1c if future.is_some() && raw[t.start + 1] == 0x17 => stack.push(ReferenceExpr {
+                text: "#REF!".to_owned(),
                 precedence: 255,
             }),
             0x1d => {
@@ -684,7 +816,7 @@ fn compose_reference_expression(
                     precedence: 255,
                 });
             }
-            0x1f if names.is_some() => {
+            0x1f if names.is_some() || future.is_some() => {
                 let data = raw[t.start + 1..t.start + 9].try_into().unwrap();
                 let value = f64::from_le_bytes(data);
                 let text = crate::xls_number_text::g15(value).map_err(|e| e.to_string())?;
@@ -693,9 +825,13 @@ fn compose_reference_expression(
                     precedence: 255,
                 });
             }
-            0x23 if names.is_some() => {
+            0x23 if names.is_some() || future.is_some() => {
                 let data = raw[t.start + 1..t.start + 5].try_into().unwrap();
                 let ordinal = u32::from_le_bytes(data);
+                if let Some(selector) = future.as_ref().and_then(|scope| scope.selectors.get(&ordinal)) {
+                    stack.push(ReferenceExpr { text: selector.clone(), precedence: FUTURE_SELECTOR });
+                    continue;
+                }
                 let text = names
                     .and_then(|n| n.global_formula_operand(ordinal))
                     .ok_or("PtgName does not reference a qualified global name")?;
@@ -708,7 +844,7 @@ fn compose_reference_expression(
                 text: cell_name(word(raw, t.start + 1), word(raw, t.start + 3))?,
                 precedence: 255,
             }),
-            0x25 if names.is_some() => {
+            0x25 if names.is_some() || future.is_some() => {
                 let r0 = word(raw, t.start + 1);
                 let r1 = word(raw, t.start + 3);
                 let c0 = word(raw, t.start + 5);
@@ -727,8 +863,8 @@ fn compose_reference_expression(
             // reassociated because the original numeric rounding may differ.
             // This serializes text only, never operands or cached answers.
             kind if matches!(kind, 0x03..=0x06) || (kind == 0x08 && names.is_some()) => {
-                let right = stack.pop().ok_or("arithmetic stack underflow")?;
-                let left = stack.pop().ok_or("arithmetic stack underflow")?;
+                let right = pop_reference_value(&mut stack, "arithmetic stack underflow")?;
+                let left = pop_reference_value(&mut stack, "arithmetic stack underflow")?;
                 let (operator, precedence) = match t.kind {
                     0x03 => ("+", 3),
                     0x04 => ("-", 3),
@@ -752,7 +888,7 @@ fn compose_reference_expression(
                 });
             }
             0x12 | 0x13 => {
-                let expression = stack.pop().ok_or("unary arithmetic stack underflow")?;
+                let expression = pop_reference_value(&mut stack, "unary arithmetic stack underflow")?;
                 // Normal net48 serializes prefix-on-percentage as -A1%,
                 // without inventing a group around the postfix percentage.
                 // The eight unary-percent controls qualify that spelling;
@@ -768,7 +904,7 @@ fn compose_reference_expression(
                 });
             }
             0x14 => {
-                let expression = stack.pop().ok_or("percentage stack underflow")?;
+                let expression = pop_reference_value(&mut stack, "percentage stack underflow")?;
                 let operand = if expression.precedence < 6 {
                     format!("({})", expression.text)
                 } else {
@@ -783,8 +919,8 @@ fn compose_reference_expression(
             // >= and 0x0D is >. Compose original RPN operands independently;
             // never repair an already-rendered comparison string.
             0x09..=0x0e => {
-                let right = stack.pop().ok_or("comparison stack underflow")?;
-                let left = stack.pop().ok_or("comparison stack underflow")?;
+                let right = pop_reference_value(&mut stack, "comparison stack underflow")?;
+                let left = pop_reference_value(&mut stack, "comparison stack underflow")?;
                 let operator = match t.kind {
                     0x09 => "<",
                     0x0a => "<=",
@@ -819,6 +955,22 @@ fn compose_reference_expression(
                 } else {
                     (usize::from(raw[t.start + 1]), word(raw, t.start + 2))
                 };
+                if function_id == 0x00ff && future.is_some() {
+                    if argc == 0 || stack.len() < argc {
+                        return Err("invalid future function argument stack".into());
+                    }
+                    let arguments = stack.split_off(stack.len() - argc);
+                    let selector = &arguments[0];
+                    let name = ordinary_future_name(&selector.text, argc - 1)
+                        .filter(|_| selector.precedence == FUTURE_SELECTOR)
+                        .ok_or("inner User call has no qualified future function signature")?;
+                    if arguments[1..].iter().any(|arg| arg.precedence == FUTURE_SELECTOR) {
+                        return Err("future function selector used as an argument".into());
+                    }
+                    let args = arguments[1..].iter().map(|arg| arg.text.as_str()).collect::<Vec<_>>();
+                    stack.push(ReferenceExpr { text: format!("{name}({})", args.join(",")), precedence: 255 });
+                    continue;
+                }
                 // SPEC: Ftab identifies IF=1, SUM=4, CHOOSE=0x64. This is a
                 // deliberately bounded expression-text codec, not an evaluator
                 // or an assertion of support for all BIFF built-in functions.
@@ -830,6 +982,7 @@ fn compose_reference_expression(
                     (0x22, 0x0000) if names.is_some() => ("COUNT", 1, 30),
                     (0x22, 0x0025) if names.is_some() => ("OR", 1, 30),
                     (0x22, 0x004e) if names.is_some() => ("OFFSET", 3, 5),
+                    (0x22, 0x0040) if future.is_some() => ("MATCH", 2, 3),
                     (0x21, 0x0018) => ("ABS", 1, 1),
                     (0x21, 0x0019) => ("INT", 1, 1),
                     (0x21, 0x0026) => ("NOT", 1, 1),
@@ -845,6 +998,9 @@ fn compose_reference_expression(
                     return Err(format!("invalid {name} argument count/stack"));
                 }
                 let arguments = stack.split_off(stack.len() - argc);
+                if arguments.iter().any(|arg| arg.precedence == FUTURE_SELECTOR) {
+                    return Err("future function selector used as an argument".into());
+                }
                 let text = arguments
                     .into_iter()
                     .map(|arg| arg.text)
@@ -856,8 +1012,8 @@ fn compose_reference_expression(
                 });
             }
             0x0f..=0x11 => {
-                let right = stack.pop().ok_or("reference expression stack underflow")?;
-                let left = stack.pop().ok_or("reference expression stack underflow")?;
+                let right = pop_reference_value(&mut stack, "reference expression stack underflow")?;
+                let left = pop_reference_value(&mut stack, "reference expression stack underflow")?;
                 let (operator, precedence) = match t.kind {
                     0x0f => (" ", 9),
                     0x10 => (",", 8),
@@ -876,14 +1032,14 @@ fn compose_reference_expression(
                 });
             }
             0x15 => {
-                let expression = stack.pop().ok_or("PtgParen stack underflow")?;
+                let expression = pop_reference_value(&mut stack, "PtgParen stack underflow")?;
                 stack.push(ReferenceExpr {
                     text: format!("({})", expression.text),
                     precedence: 255,
                 });
             }
             0x19 if raw[t.start + 1] == 0x10 => {
-                let expression = stack.pop().ok_or("PtgAttrSum stack underflow")?;
+                let expression = pop_reference_value(&mut stack, "PtgAttrSum stack underflow")?;
                 stack.push(ReferenceExpr {
                     text: format!("SUM({})", expression.text),
                     precedence: 255,
@@ -900,6 +1056,13 @@ fn compose_reference_expression(
                 ));
             }
         }
+    }
+    if let Some(FutureExpression { name, arguments, .. }) = future {
+        if stack.len() != arguments || stack.iter().any(|arg| arg.precedence == FUTURE_SELECTOR) {
+            return Err(format!("invalid {name} argument stack"));
+        }
+        let arguments = stack.into_iter().map(|arg| arg.text).collect::<Vec<_>>();
+        return Ok(format!("{name}({})", arguments.join(",")));
     }
     if stack.len() != 1 {
         return Err("reference expression final stack is not singular".into());
@@ -924,6 +1087,45 @@ fn source_candidates(source: &[u8], width: usize) -> BTreeSet<String> {
         }
     }
     candidates
+}
+
+fn compose_ordinary_future_formula(
+    workbook: &[u8], links: &Links, formula: &Formula,
+    raw: &[u8], name: &'static str, args: usize,
+) -> Result<String> {
+    let arguments = &formula.tokens[1..formula.tokens.len() - 1];
+    let mut rendered = BTreeMap::new();
+    for token in arguments.iter().filter(|t| matches!(t.kind, 0x3a | 0x3b)) {
+        let p = token.start;
+        let ixti = usize::from(word(raw, p + 1));
+        let whole_columns = token.kind == 0x3b
+            && word(raw, p + 3) == 0
+            && word(raw, p + 5) == u16::MAX
+            && links.xtis.get(ixti).is_some_and(|xti| {
+                xti.first == xti.last && links.self_books.get(xti.book) == Some(&true)
+            });
+        let reference = if whole_columns {
+            let scope = worksheet_formula_scope(links, ixti).map_err(anyhow::Error::msg)?;
+            let column = |flags: u16| -> Result<String> {
+                let address = cell_name(0, flags & !0x8000).map_err(anyhow::Error::msg)?;
+                Ok(address.trim_end_matches("$1").to_owned())
+            };
+            format!("{scope}!{}:{}", column(word(raw, p + 7))?, column(word(raw, p + 9))?)
+        } else {
+            render_reference_with_scope(links, raw, token, worksheet_formula_scope)
+                .map_err(anyhow::Error::msg)?
+        };
+        rendered.insert(p, reference);
+    }
+    let names = arguments.iter().any(|token| token.kind == 0x23).then(|| {
+        defined_names::Names::read(workbook, links)
+    }).transpose()?;
+    compose_reference_expression(
+        raw, arguments, &rendered, false, names.as_ref(), str::to_owned,
+        Some(FutureExpression { name, arguments: args, selectors: &links.future_selectors }),
+    )
+    .map_err(anyhow::Error::msg)
+    .with_context(|| format!("compose source-qualified {name} at {}!R{}C{}", formula.sheet, formula.row + 1, formula.col + 1))
 }
 
 fn next_symbol(
@@ -1006,6 +1208,20 @@ impl Ordinary3d {
                 out.shared_formulas_skipped += 1;
             }
             let raw = &out.workbook_before[f.rgce.clone()];
+            if f.unqualified.is_none() {
+                if let Some((source_name, count)) = ordinary_future_call(raw, &f.tokens, &links) {
+                    let args = count.checked_sub(1).context("User call is missing its selector")?;
+                    let name = ordinary_future_name(source_name, args)
+                        .with_context(|| format!("UNKNOWN: unresolved BIFF8 future-function selector {source_name} with {args} arguments at {}!R{}C{}", f.sheet, f.row + 1, f.col + 1))?;
+                    let text = compose_ordinary_future_formula(&out.workbook_before, &links, &f, raw, name, args)?;
+                    let key = (f.sheet, f.row, f.col);
+                    if name == "_xlfn.XLOOKUP" {
+                        out.scalar_xlookup_cells.insert(key.clone());
+                    }
+                    out.ordinary_cells.insert(key, text);
+                    continue;
+                }
+            }
             let unpatched_reader_overflow = f.tokens.iter().any(|t| {
                 matches!(t.kind, 0x24 | 0x3a)
                     && word(raw, t.start + if t.kind == 0x3a { 3 } else { 1 }) == u16::MAX
@@ -1409,6 +1625,7 @@ impl Ordinary3d {
             cells: BTreeMap::new(),
             literal_cells: BTreeMap::new(),
             ordinary_cells: BTreeMap::new(),
+            scalar_xlookup_cells: BTreeSet::new(),
             external_links: ExternalBooks::default(),
         }
     }
@@ -1537,6 +1754,11 @@ impl Ordinary3d {
             );
         }
         Ok(result)
+    }
+
+    pub(crate) fn is_scalar_xlookup(&self, sheet: &str, row: u32, col: u32) -> bool {
+        self.scalar_xlookup_cells
+            .contains(&(sheet.to_owned(), row, col))
     }
 
     pub fn apply_external_graph(&self, editor: &mut crate::XlsxEditor) -> Result<()> {

@@ -2764,6 +2764,22 @@ mod tests {
     }
 
     #[test]
+    fn shared_formula_expands_from_the_cell_with_formula_text() -> Result<()> {
+        let worksheet = format!(
+            r#"<worksheet xmlns="{SPREADSHEET_MAIN_NS}"><sheetData>
+                <row r="20"><c r="D20"><f t="shared" si="0" ref="D13:D25">C20-$B20+C$20+$B$20</f><v>0</v></c></row>
+                <row r="21"><c r="D21"><f t="shared" si="0"/><v>0</v></c></row>
+            </sheetData></worksheet>"#
+        );
+        let fixture = inherited_number_format_fixture("xlsx", &worksheet)?;
+        let dump = read_workbook(&fixture);
+        fs::remove_file(&fixture)?;
+        let dump = dump?;
+        assert_eq!(dump.sheets[0].formulas["D21"], "C21-$B21+C$20+$B$20");
+        Ok(())
+    }
+
+    #[test]
     fn cell_number_formats_read_custom_builtin_and_default_styles_for_xlsx_and_xlsm() -> Result<()>
     {
         for extension in ["xlsx", "xlsm"] {

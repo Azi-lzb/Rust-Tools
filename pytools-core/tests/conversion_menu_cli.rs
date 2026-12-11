@@ -136,15 +136,15 @@ fn v2_file_menu_routes_supported_workflows() -> Result<()> {
 
     let sheet_source = sources.join("sheet-rename.xlsx");
     create_source_workbook(&sheet_source, "OldSheet")?;
-    let sheet_rename = run_action(&config, 4, 1, &sheet_source)?;
+    let sheet_rename = run_menu(&config, "4\n5\n3\n1\n0\n0\n0\n")?;
     assert!(
         sheet_rename.status.success(),
         "sheet rename capability check failed: {}",
         stderr(&sheet_rename)
     );
-    // 默认路径不再要求预先提供 capability JSON；未确认时不执行改名。
+    // 不选择文件，直接取消改名。
     assert!(String::from_utf8_lossy(&sheet_rename.stdout)
-        .contains("[确认] 将直接修改所选源工作簿的工作表名称"));
+        .contains("将直接修改所选源工作簿的工作表名称"));
     assert!(String::from_utf8_lossy(&sheet_rename.stdout).contains("[已取消]"));
     assert!(sheet_source.is_file());
     let plan_files = find_files_with_extension(&root.path().join("output"), "json")?;
@@ -302,7 +302,7 @@ fn word_conversion_menu_only_offers_windows_word_com() -> Result<()> {
     assert!(output.status.success(), "{}", stderr(&output));
     let menu = String::from_utf8_lossy(&output.stdout);
     assert_eq!(menu.contains("2  Word 格式转换"), cfg!(windows));
-    assert_eq!(menu.contains("1 Word/WPS COM（仅 Windows"), cfg!(windows));
+    assert_eq!(menu.contains("1 Word/WPS COM"), cfg!(windows));
     assert!(!menu.contains("Aspose"));
     assert!(!menu.contains("自动路由"));
     Ok(())
@@ -368,8 +368,9 @@ fn conversion_cli_rejects_retired_xls_simple_engine() -> Result<()> {
 }
 
 #[test]
-fn menu_4_4_explicit_xls_simple_full_converts_with_external_engines_disabled() -> Result<()> {
-    check_menu_4_4_probe("5", "xls-simple-full")
+#[cfg(any(windows, target_os = "linux"))]
+fn menu_4_4_explicit_aspose_rust_converts_with_external_engines_disabled() -> Result<()> {
+    check_menu_4_4_probe("2", "xls-linked")
 }
 
 #[test]
@@ -594,10 +595,14 @@ fn menu_4_4_linked_converts_mixed_batch_and_guards_existing_output() -> Result<(
     let saved_hash = sha256(&saved)?;
 
     let retry = output_json(&run()?)?;
-    assert_eq!(retry["converted"], 0, "{retry}");
-    assert_eq!(retry["failed"], 3, "{retry}");
-    assert!(retry["items"][0]["detail"].as_str().unwrap().contains("refusing to overwrite"));
-    assert_eq!(fs::read_dir(&output_dir)?.count(), 2);
+    assert_eq!(retry["converted"], 2, "{retry}");
+    assert_eq!(retry["failed"], 1, "{retry}");
+    for (index, name) in [(0, "01 有效 工作簿_1.xlsx"), (2, "03 陈旧缓存 工作簿_1.xlsx")] {
+        let output = retry["items"][index]["output"].as_str().context("missing retry output")?;
+        assert_eq!(Path::new(output).file_name().and_then(|file| file.to_str()), Some(name));
+        assert!(output_dir.join(name).is_file());
+    }
+    assert_eq!(fs::read_dir(&output_dir)?.count(), 4);
     assert_eq!(sha256(&saved)?, saved_hash);
     assert_eq!([&first, &invalid, &last].map(|path| sha256(path).unwrap()), before);
     Ok(())
@@ -636,7 +641,11 @@ fn menu_4_4_linked_converter_runs_without_external_cli() -> Result<()> {
     assert_eq!(calc.formulas["A10"].trim_start_matches('='), "SUM($Z99:AA$100)");
     let original_output = fs::read(&output)?;
     let repeated = output_json(&execute()?)?;
-    assert_eq!(repeated["converted"], 0, "{repeated}");
+    assert_eq!(repeated["converted"], 1, "{repeated}");
+    assert_eq!(repeated["failed"], 1, "{repeated}");
+    let retry = output.with_file_name("数据 源_1.xlsx");
+    assert_eq!(repeated["items"][0]["output"].as_str().map(Path::new), Some(retry.as_path()));
+    assert_eq!(read_workbook(&retry)?.sheets[0].values["A1"]["value"].as_f64(), Some(8.0));
     assert_eq!(fs::read(&source)?, original);
     assert_eq!(fs::read(&invalid)?, original_invalid);
     assert_eq!(fs::read(&output)?, original_output);
@@ -664,12 +673,14 @@ fn linked_batch_keeps_input_priority_with_legacy_engine_name() -> Result<()> {
         .args([&first, &second])
         .output()?;
     let report = output_json(&result)?;
-    assert_eq!(report["converted"], 1, "{report}");
-    assert_eq!(report["failed"], 1, "{report}");
+    assert_eq!(report["converted"], 2, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
     assert_eq!(report["items"][0]["status"], "converted", "{report}");
-    assert_eq!(report["items"][1]["status"], "failed", "{report}");
-    assert!(report["items"][1]["detail"].as_str().unwrap().contains("refusing to overwrite"));
-    assert_eq!(fs::read_dir(&output_dir)?.count(), 1);
+    assert_eq!(report["items"][1]["status"], "converted", "{report}");
+    let suffixed = output_dir.join("report_1.xlsx");
+    assert_eq!(report["items"][1]["output"].as_str().map(Path::new), Some(suffixed.as_path()));
+    assert!(suffixed.is_file());
+    assert_eq!(fs::read_dir(&output_dir)?.count(), 2);
     let saved = read_workbook(output_dir.join("Report.xlsx"))?;
     assert_eq!(saved.sheets[0].values["B2"]["value"].as_f64(), Some(42.0));
     Ok(())
@@ -708,6 +719,36 @@ fn convert_file_xls_auto_converts_without_external_engines() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn convert_excel_reports_cache_only_formula_in_pure_rust() -> Result<()> {
+    let mut bytes = include_bytes!("fixtures/sheet_rename/com_input.xls").to_vec();
+    // Invalidate the final formula token without touching the saved result.
+    let rpn = [0x5a, 0, 0, 0, 0, 0, 0xc0, 0x1e, 2, 0, 5];
+    let positions: Vec<_> = bytes.windows(rpn.len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == rpn).then_some(offset))
+        .collect();
+    let [position] = positions.as_slice() else {
+        anyhow::bail!("expected one formula token sequence");
+    };
+    bytes[*position + rpn.len() - 1] = 0xff;
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let source = root.path().join("unsupported-formula.xls");
+    fs::write(&source, &bytes)?;
+    let output_dir = root.path().join("output");
+    let output = run_convert_excel_cli(&config, &source, &output_dir, "xls-simple-full", "user")?;
+    let panel = stderr(&output);
+    let failure = panel.lines().find(|line| line.contains("转换失败：unsupported-formula.xls"))
+        .with_context(|| format!("missing formula failure: {panel}"))?;
+    assert!(failure.contains("丢失 1 个源公式"), "{failure}");
+    assert!(failure.contains("1 个单元格仅保留缓存值"), "{failure}");
+    assert!(failure.contains("外币!A1"), "{failure}");
+    assert!(panel.contains("待核对副本已保存"), "{panel}");
+    assert_eq!(fs::read(source)?, bytes);
+    Ok(())
+}
+
 fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
@@ -723,27 +764,30 @@ fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
         .args(["--log-view", "developer"]);
     let output = finish_menu(
         child,
-        &format!("4\n4\n1\n{mode}\n1\n{}\n0\n0\n", source.display()),
+        &format!("4\n4\n1\n5\n{mode}\n1\n{}\n0\n0\n", source.display()),
     )?;
     assert!(output.status.success(), "{}", stderr(&output));
     let menu = String::from_utf8_lossy(&output.stdout);
-    assert!(menu.contains("1 自动路由（"));
-    assert!(menu.contains("3 Aspose .NET"));
-    assert_eq!(menu.contains("2 ASPOSE RUST（crate 直连）（BIFF8"), cfg!(any(windows, target_os = "linux")));
+    let auto = menu.find("1 自动路由").context("missing automatic mode")?;
+    let net = menu.find("3 Aspose .NET").context("missing Aspose .NET mode")?;
+    if cfg!(any(windows, target_os = "linux")) {
+        let rea = menu.find("2 ASPOSE RUST（仅 XLS）").context("missing ASPOSE RUST mode")?;
+        assert!(auto < rea && rea < net, "{menu}");
+    }
     assert_eq!(menu.contains("4 Excel/WPS COM"), cfg!(windows));
     if cfg!(windows) {
-        assert!(menu.contains("ASPOSE RUST 直连 → Aspose .NET → Excel/WPS COM → Rust 转换（全）"));
-        assert!(menu.contains("3 Aspose .NET（0.23× 快；XLS → XLSX 或 XLSM）"));
-        assert!(menu.contains("4 Excel/WPS COM（1× 基准；Windows）"));
-        assert!(menu.contains("50 文件批次，3 轮中位数"));
-    } else {
-        assert!(menu.contains("ASPOSE RUST 直连 → Aspose .NET → Rust 转换（全）"));
+        for (option, engine) in [("2 ASPOSE RUST", "xls-linked"), ("3 Aspose .NET", "aspose")] {
+            let timing = pytools_core::engine_reference::menu_timing("4-4-xls", engine);
+            assert!(!timing.is_empty(), "missing conversion benchmark for {engine}");
+            assert!(menu.contains(&format!("{option}（仅 XLS）{timing}")), "{menu}");
+        }
+        assert!(menu.contains("4 Excel/WPS COM（含 ET/ETT）（1× 基准）"));
     }
-    assert!(menu.contains("5 Rust 转换（全）"));
+    assert!(!menu.contains("实测参考"));
+    assert!(!menu.contains("5 Rust 转换（全）"));
+    assert!(menu.contains("请选择列表中的模式，或输入 0 返回"));
     assert!(!menu.contains("6 ASPOSE RUST"));
     assert!(!menu.contains("基础版"));
-    assert!(menu.contains("完整共享公式展开并保留缓存"));
-    assert!(menu.contains("单项内容无法迁移时仍生成副本并在运行记录中说明"));
     let report = output_json(&output)?;
     assert_eq!(report["converted"], 1, "{report}");
     assert_eq!(report["failed"], 0, "{report}");
@@ -998,6 +1042,55 @@ fn convert_excel_xls_simple_full_reports_blocked_output_folder_and_continues() -
     assert_eq!(fs::read(occupying_file)?, b"keep this file");
     assert_eq!(fs::read(blocked)?, original);
     assert_eq!(fs::read(available)?, original);
+    Ok(())
+}
+
+#[test]
+fn conversion_cli_records_empty_scan_and_preparation_failure_reasons() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let inputs = root.path().join("inputs");
+    fs::create_dir(&inputs)?;
+    fs::write(inputs.join("not-a-workbook.txt"), "text")?;
+
+    let empty = run_convert_excel_cli(
+        &config,
+        &inputs,
+        &root.path().join("output"),
+        "native",
+        "user",
+    )?;
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert!(stderr(&empty).contains("没有找到可转换的文件"));
+    assert_eq!(output_json(&empty)?["converted"], 0);
+
+    let occupied = root.path().join("output-is-a-file");
+    fs::write(&occupied, "existing file")?;
+    let failed = run_convert_excel_cli(&config, &inputs, &occupied, "native", "user")?;
+    assert!(!failed.status.success());
+    assert!(stderr(&failed).contains("无法创建转换输出目录"));
+    assert_eq!(fs::read_to_string(&occupied)?, "existing file");
+    let log_dir = root.path().join("logs");
+    let reports = fs::read_dir(&log_dir)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.to_string_lossy().ends_with(".run.json"))
+        .map(|path| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) })
+        .collect::<Result<Vec<_>>>()?;
+    let failure = reports
+        .iter()
+        .find(|report| report["overall_status"] == "FAILED")
+        .context("missing conversion failure report")?;
+    assert!(
+        failure["error_summary"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("无法创建转换输出目录"))
+    );
+    let diagnostic = fs::read_to_string(log_dir.join(
+        failure["diagnostic_log_path"]
+            .as_str()
+            .context("missing diagnostic log")?,
+    ))?;
+    assert!(diagnostic.contains("无法创建转换输出目录") && diagnostic.contains("error_chain"));
     Ok(())
 }
 
@@ -1538,7 +1631,34 @@ fn conversion_menu_and_cli_emit_redacted_dual_view_progress() -> Result<()> {
 }
 
 #[test]
-fn sheet_rename_menu_executes_openpyxl_after_confirmation() -> Result<()> {
+fn excel_open_repair_menu_repairs_copy_after_file_selection() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_config(root.path())?;
+    let input = root.path().join("source.xlsx");
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    workbook
+        .add_worksheet()
+        .set_name("预算（内部）")?
+        .write_number(0, 0, 42.0)?;
+    workbook
+        .add_worksheet()
+        .set_name("汇总")?
+        .write_formula(0, 0, "预算（内部）!A1+1")?;
+    workbook.save(&input)?;
+    let original = fs::read(&input)?;
+
+    let result = run_menu(&config, &format!("4\n7\n1\n{}\n0\n0\n", input.display()))?;
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(fs::read(&input)?, original);
+    let output = root.path().join("source-Excel修复.xlsx");
+    assert!(output.is_file(), "{}", stderr(&result));
+    let repaired = read_workbook(&output)?;
+    assert_eq!(repaired.sheets[1].formulas["A1"], "'预算（内部）'!A1+1");
+    Ok(())
+}
+
+#[test]
+fn sheet_rename_menu_executes_openpyxl_after_file_selection() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
     let input = root.path().join("rename-confirmed.xlsx");
@@ -1547,7 +1667,7 @@ fn sheet_rename_menu_executes_openpyxl_after_confirmation() -> Result<()> {
     write_sheet_rename_capability(&config, &input, &capability)?;
     let original = fs::read(&input)?;
 
-    let result = run_sheet_rename_menu(&config, &capability, &input, "y")?;
+    let result = run_sheet_rename_menu(&config, &capability, Some(&input))?;
     assert!(
         result.status.success(),
         "menu execution failed: {}",
@@ -1593,7 +1713,7 @@ fn sheet_rename_menu_executes_openpyxl_after_confirmation() -> Result<()> {
 }
 
 #[test]
-fn sheet_rename_menu_decline_keeps_the_source_and_writes_no_plan_or_copy() -> Result<()> {
+fn sheet_rename_menu_cancel_keeps_the_source_and_writes_no_plan_or_copy() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_config(root.path())?;
     let input = root.path().join("rename-declined.xlsx");
@@ -1602,14 +1722,14 @@ fn sheet_rename_menu_decline_keeps_the_source_and_writes_no_plan_or_copy() -> Re
     write_sheet_rename_capability(&config, &input, &capability)?;
     let original = fs::read(&input)?;
 
-    let result = run_sheet_rename_menu(&config, &capability, &input, "n")?;
+    let result = run_sheet_rename_menu(&config, &capability, None)?;
     assert!(
         result.status.success(),
         "menu cancellation failed: {}",
         stderr(&result)
     );
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("[已取消] 未执行改名，也未生成计划或输出文件。"));
+    assert!(stdout.contains("[已取消]"));
     assert_eq!(fs::read(&input)?, original);
     let plans = find_files_with_extension(&root.path().join("output"), "json")?;
     assert!(plans.is_empty());
@@ -1625,10 +1745,10 @@ fn sheet_rename_menu_without_capability_can_be_cancelled() -> Result<()> {
     create_source_workbook(&input, "OldSheet")?;
     let original = fs::read(&input)?;
 
-    let result = run_menu(&config, &format!("4\n5\n3\n1\n{}\n0\n0\n", input.display()))?;
+    let result = run_menu(&config, "4\n5\n3\n1\n0\n0\n0\n")?;
     assert!(result.status.success(), "menu failed: {}", stderr(&result));
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("[已取消] 未执行改名"));
+    assert!(stdout.contains("[已取消]"));
     assert!(!stdout.contains("Sheet 改名计划="));
     assert_eq!(fs::read(&input)?, original);
     assert!(find_files_with_extension(&root.path().join("output"), "json")?.is_empty());
@@ -1646,7 +1766,7 @@ fn sheet_rename_openpyxl_does_not_require_excel_com() -> Result<()> {
     child.env("PYTOOLS_CONVERT_ENGINES_DISABLED", "1");
     let result = finish_menu(
         child,
-        &format!("4\n5\n3\n1\n{}\ny\n0\n0\n", input.display()),
+        &format!("4\n5\n3\n1\n{}\n0\n0\n", input.display()),
     )?;
     assert!(result.status.success());
     let stdout = String::from_utf8_lossy(&result.stdout);
@@ -1674,7 +1794,7 @@ fn unified_worker_renames_sheet_with_formula_and_cache_via_menu() -> Result<()> 
     workbook.save(&input)?;
     let result = finish_menu(
         menu_command(&config),
-        &format!("4\n5\n2\n1\n{}\ny\n0\n0\n", input.display()),
+        &format!("4\n5\n2\n1\n{}\n0\n0\n", input.display()),
     )?;
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(stderr(&result).contains("已改名工作表数：1"), "{}", stderr(&result));
@@ -1703,7 +1823,7 @@ fn sheet_rename_legacy_capability_does_not_route_to_umya() -> Result<()> {
     book.save(&input)?;
     write_sheet_rename_capability(&config, &input, &capability)?;
     let original = fs::read(&input)?;
-    let result = run_sheet_rename_menu(&config, &capability, &input, "y")?;
+    let result = run_sheet_rename_menu(&config, &capability, Some(&input))?;
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(!String::from_utf8_lossy(&result.stdout).contains("使用 openpyxl"));
     let stdout = String::from_utf8_lossy(&result.stdout);
@@ -1759,7 +1879,7 @@ fn sheet_rename_menu_excel_updates_cross_sheet_formula() -> Result<()> {
     );
     let result = finish_menu(
         child,
-        &format!("4\n5\n3\n1\n{}\ny\n0\n0\n", input.display()),
+        &format!("4\n5\n3\n1\n{}\n0\n0\n", input.display()),
     )?;
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(
@@ -2365,8 +2485,7 @@ fn write_sheet_rename_capability(config: &Path, input: &Path, path: &Path) -> Re
 fn run_sheet_rename_menu(
     config: &Path,
     capability: &Path,
-    input: &Path,
-    confirmation: &str,
+    input: Option<&Path>,
 ) -> Result<Output> {
     let mut child = menu_command(config);
     child
@@ -2376,7 +2495,8 @@ fn run_sheet_rename_menu(
         .arg(SHEET_RENAME_PLATFORM)
         .arg("--log-view")
         .arg("user");
-    let menu_input = format!("4\n5\n3\n1\n{}\n{confirmation}\n0\n0\n", input.display());
+    let selection = input.map_or_else(|| "0".into(), Path::to_string_lossy);
+    let menu_input = format!("4\n5\n3\n1\n{selection}\n0\n0\n");
     finish_menu(child, &menu_input)
 }
 

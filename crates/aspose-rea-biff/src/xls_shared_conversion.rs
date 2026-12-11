@@ -137,11 +137,49 @@ fn reference(row: u16, col: u16) -> String {
         u32::from(row) + 1
     )
 }
+
+enum ReaderSymbol {
+    Reference(String),
+    FutureFunction(String),
+}
+
+// Excel uses a hidden, workbook-scoped Lbl containing #NAME? as the selector
+// for these future-function calls. Ordinary defined names keep their operands.
+pub(crate) fn future_function_name(raw: &[u8]) -> Option<String> {
+    if raw.len() < 17
+        || !matches!(word(raw, 0), 0x0001 | 0x000b | 0x038b)
+        || raw[2] != 0
+        || raw[4..14] != [2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        || raw[14] > 1
+        || raw.len() != 17 + usize::from(raw[3]) * (1 + usize::from(raw[14]))
+        || !raw.ends_with(&[0x1c, 0x1d])
+    {
+        return None;
+    }
+    let bytes = &raw[15..raw.len() - 2];
+    let name = if raw[14] == 0 {
+        std::str::from_utf8(bytes).ok()?.to_owned()
+    } else {
+        String::from_utf16(
+            &bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .ok()?
+    };
+    (name.is_ascii()
+        && name.starts_with("_xlfn.")
+        && (word(raw, 0) != 0x038b || name == "_xlfn.IFERROR"))
+        .then_some(name)
+}
+
 fn reader_symbols(
     tokens: &[u8],
     first_index: usize,
     prefix: &str,
-    names: &mut Vec<(String, String)>,
+    future_functions: &BTreeMap<u32, String>,
+    names: &mut Vec<(String, ReaderSymbol)>,
 ) -> Result<Vec<u8>> {
     let mut p = 0;
     let mut out = Vec::new();
@@ -180,7 +218,7 @@ fn reader_symbols(
             };
             let name = format!("{prefix}{}", names.len());
             let index = u32::try_from(first_index + names.len() + 1)?;
-            names.push((name, value));
+            names.push((name, ReaderSymbol::Reference(value)));
             out.push((t & 0x60) | 3);
             out.extend_from_slice(&index.to_le_bytes());
             // Keep each Area's nine bytes and all existing Attr jump offsets.
@@ -188,6 +226,15 @@ fn reader_symbols(
             if kind == 0x25 {
                 out.extend_from_slice(&[0x19, 1, 0, 0]);
             }
+        } else if let Some(name) = (kind == 0x23)
+            .then(|| u32::from_le_bytes(tokens[p + 1..p + 5].try_into().unwrap()))
+            .and_then(|index| future_functions.get(&index))
+        {
+            let alias = format!("{prefix}{}", names.len());
+            let index = u32::try_from(first_index + names.len() + 1)?;
+            names.push((alias, ReaderSymbol::FutureFunction(name.clone())));
+            out.push(t);
+            out.extend_from_slice(&index.to_le_bytes());
         } else if matches!(kind, 0x0c | 0x0d) {
             // MS-XLS PtgGe=0x0C and PtgGt=0x0D. The pinned public reader
             // renders those two opcodes in reverse. Adapt only the opcode
@@ -205,28 +252,48 @@ fn reader_symbols(
     }
     Ok(out)
 }
-fn resolve_symbols(text: &str, names: &BTreeMap<String, String>) -> String {
+fn resolve_symbols(mut text: &str, names: &BTreeMap<String, ReaderSymbol>) -> Result<String> {
     let mut out = String::new();
-    let mut token = String::new();
     let mut quoted = false;
-    for ch in text.chars() {
-        if !quoted && (ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\')) {
-            token.push(ch);
+    let is_name = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\');
+    while let Some(ch) = text.chars().next() {
+        if quoted || !is_name(ch) {
+            quoted ^= ch == '"';
+            out.push(ch);
+            text = &text[ch.len_utf8()..];
             continue;
         }
-        if !token.is_empty() {
-            out.push_str(names.get(&token).unwrap_or(&token));
-            token.clear();
+        let (token, remainder) = text.split_at(text.find(|ch| !is_name(ch)).unwrap_or(text.len()));
+        text = remainder;
+        // The reader renders BIFF8 function 255 as User(selector, arguments).
+        // Only substitute a selector alias we issued in this private stream.
+        if token == "User" {
+            if let Some((alias, arguments)) = text.strip_prefix('(').and_then(|s| s.split_once(','))
+            {
+                if let Some(ReaderSymbol::FutureFunction(name)) = names.get(alias) {
+                    let function = match name.as_str() {
+                        "_xlfn.IFERROR" => "IFERROR",
+                        "_xlfn.DAYS" => "_xlfn.DAYS",
+                        "_xlfn.WORKDAY.INTL" => "WORKDAY.INTL",
+                        "_xlfn.NETWORKDAYS.INTL" => "NETWORKDAYS.INTL",
+                        _ => bail!("unsupported shared BIFF8 future function {name}"),
+                    };
+                    out.push_str(function);
+                    out.push('(');
+                    text = arguments;
+                    continue;
+                }
+            }
         }
-        out.push(ch);
-        if ch == '"' {
-            quoted = !quoted;
+        match names.get(token) {
+            Some(ReaderSymbol::Reference(reference)) => out.push_str(reference),
+            Some(ReaderSymbol::FutureFunction(name)) => {
+                bail!("shared BIFF8 future function {name} is not a call selector")
+            }
+            None => out.push_str(token),
         }
     }
-    if !token.is_empty() {
-        out.push_str(names.get(&token).unwrap_or(&token));
-    }
-    out
+    Ok(out)
 }
 impl SharedFormulas {
     pub fn counts(&self) -> (usize, usize) {
@@ -238,6 +305,7 @@ impl SharedFormulas {
     pub fn prepare(input: &Path, arrays: &crate::xls_array_conversion::Arrays) -> Result<Self> {
         let original = biff_records::read_workbook_stream(input)?;
         let listing = biff_records::list_sheet_records(&original)?;
+        let formula_links = crate::xls_3d_formula::globals(&original)?;
         let mut groups = Vec::new();
         for (sheet, rs) in listing.iter().skip(1) {
             ensure!(
@@ -296,7 +364,9 @@ impl SharedFormulas {
                     }
                     let f = &original[o + 4..o + 4 + size];
                     ensure!(size >= 22, "truncated FORMULA");
-                    if word(f, 14) & 8 == 0 {
+                    if word(f, 14) & 8 == 0
+                        || crate::xls_3d_formula::is_standalone_future_formula(f, &formula_links)
+                    {
                         continue;
                     }
                     ensure!(
@@ -335,6 +405,9 @@ impl SharedFormulas {
                     ensure!(len >= 22, "truncated FORMULA");
                     let f = &original[off + 4..off + 4 + len];
                     if word(f, 14) & 8 != 0 {
+                        if crate::xls_3d_formula::is_standalone_future_formula(f, &formula_links) {
+                            continue;
+                        }
                         let cell = (word(f, 0), word(f, 2));
                         ensure!(
                             groups
@@ -367,7 +440,15 @@ impl SharedFormulas {
         // Optional INDEX/DBCELL are omitted; original value/cache/style reads
         // still come from the unmodified source reader in xls_conversion.
         let mut virtual_sheets = Vec::new();
-        let first_index = listing[0].1.iter().filter(|r| r.0 == 0x18).count();
+        let label_records = listing[0].1.iter().filter(|r| r.0 == 0x18);
+        let first_index = label_records.clone().count();
+        let future_functions = label_records
+            .zip(1u32..)
+            .filter_map(|(&(_, offset, len), index)| {
+                future_function_name(&original[offset + 4..offset + 4 + len])
+                    .map(|name| (index, name))
+            })
+            .collect();
         let mut prefix = "__RTSharedRef_".to_owned();
         loop {
             let wide = prefix
@@ -391,7 +472,11 @@ impl SharedFormulas {
                     continue;
                 }
                 let mut raw = original[off + 4..off + 4 + len].to_vec();
-                if id == 6 && raw.len() >= 22 && word(&raw, 14) & 8 != 0 {
+                if id == 6
+                    && raw.len() >= 22
+                    && word(&raw, 14) & 8 != 0
+                    && !crate::xls_3d_formula::is_standalone_future_formula(&raw, &formula_links)
+                {
                     let cell = (word(&raw, 0), word(&raw, 2));
                     let g = groups
                         .iter()
@@ -402,6 +487,7 @@ impl SharedFormulas {
                             &expand(&g.tokens, cell)?,
                             first_index,
                             &prefix,
+                            &future_functions,
                             &mut symbols,
                         )?
                     } else {
@@ -493,13 +579,18 @@ impl SharedFormulas {
                         !text.is_empty() && !text.contains("{Ptg"),
                         "shared formula cannot be decoded faithfully"
                     );
+                    let resolved = resolve_symbols(text, &symbols).with_context(|| {
+                        format!(
+                            "shared formula {}!R{}C{}",
+                            group.sheet,
+                            u32::from(row) + 1,
+                            u32::from(col) + 1
+                        )
+                    })?;
                     formulas
                         .entry(group.sheet.clone())
                         .or_insert_with(BTreeMap::new)
-                        .insert(
-                            (u32::from(row), u32::from(col)),
-                            resolve_symbols(text, &symbols),
-                        );
+                        .insert((u32::from(row), u32::from(col)), resolved);
                 }
             }
         }
@@ -571,7 +662,69 @@ impl SharedFormulas {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand, reader_symbols};
+    use super::{expand, future_function_name, reader_symbols, resolve_symbols, ReaderSymbol};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn restores_only_bound_shared_future_calls_and_preserves_required_prefixes() {
+        let names = BTreeMap::from([
+            (
+                "__a".into(),
+                ReaderSymbol::FutureFunction("_xlfn.IFERROR".into()),
+            ),
+            (
+                "__b".into(),
+                ReaderSymbol::FutureFunction("_xlfn.DAYS".into()),
+            ),
+            (
+                "__c".into(),
+                ReaderSymbol::FutureFunction("_xlfn.UNKNOWN".into()),
+            ),
+        ]);
+        assert_eq!(
+            resolve_symbols(r#"User(__a,User(__b,B5+7,B5),"User(__c,0)")"#, &names).unwrap(),
+            r#"IFERROR(_xlfn.DAYS(B5+7,B5),"User(__c,0)")"#,
+        );
+        assert_eq!(
+            resolve_symbols("User(RealUDF,B5)", &names).unwrap(),
+            "User(RealUDF,B5)"
+        );
+        assert!(resolve_symbols("User(__c,0)", &names).is_err());
+        assert!(resolve_symbols("SUM(__a,0)", &names).is_err());
+    }
+
+    #[test]
+    fn recognizes_both_biff8_name_encodings_for_hidden_global_selectors() {
+        let name = "_xlfn.DAYS";
+        for (flags, encoding) in [(1, 1), (0x0b, 0)] {
+            let mut raw = vec![
+                flags,
+                0,
+                0,
+                name.len() as u8,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                encoding,
+            ];
+            if encoding == 0 {
+                raw.extend_from_slice(name.as_bytes());
+            } else {
+                raw.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
+            }
+            raw.extend_from_slice(&[0x1c, 0x1d]);
+            assert_eq!(future_function_name(&raw).as_deref(), Some(name));
+            raw[8] = 1;
+            assert!(future_function_name(&raw).is_none());
+        }
+    }
 
     #[test]
     fn comparison_reader_adapter_keeps_literal_payload_and_source_unchanged() {
@@ -596,7 +749,8 @@ mod tests {
             let original = source;
             let expanded = expand(&source, (0, 0)).unwrap();
             let mut names = Vec::new();
-            let adapted = reader_symbols(&expanded, 0, "__test_", &mut names).unwrap();
+            let adapted =
+                reader_symbols(&expanded, 0, "__test_", &BTreeMap::new(), &mut names).unwrap();
             assert_eq!(source, original);
             assert_eq!(expanded, source);
             assert!(names.is_empty());

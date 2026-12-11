@@ -912,7 +912,7 @@ pub fn format_terminal_summary_with_outputs(
                     "已写入文件数" | "保存文件数" | "保存工作簿数" | "匹配工作表数" | "修改文件数"
                 ))
             || (summary.feature_id == "PT-7-4"
-                && matches!(name.as_str(), "命中目标工作表数" | "修改工作表数"))
+                && matches!(name.as_str(), "命中目标工作表数" | "修改工作表数" | "已更新单元格数"))
         {
             continue;
         }
@@ -1050,9 +1050,14 @@ pub fn format_terminal_summary_with_outputs(
             }
         }
     }
-    if summary.error_summary.is_some() || !summary.business_issues.is_empty() {
+    if summary.error_summary.is_some()
+        || !summary.business_issues.is_empty()
+        || summary.input_stats.skipped > 0
+        || summary.input_stats.failed > 0
+        || summary.overall_status == TaskStatus::Failed
+    {
         if let Some(path) = &summary.diagnostic_log_path {
-            lines.push(format!("详细日志：{path}"));
+            lines.push(format!("详细日志：{path}（运行编号 {}）", summary.run_id));
         }
     }
     // 2-3 prints its totals after the configuration rows with the exact
@@ -1088,13 +1093,20 @@ pub fn summarize_error_message(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     let reason = if lower.contains("formula cached value") {
         Some("公式尚无计算结果，请在 Excel/WPS 中计算并保存后重试")
+    } else if message.contains("未找到可用的 openpyxl 运行时")
+        || message.contains("openpyxl worker 不可用")
+    {
+        Some("缺少 Openpyxl 运行时，请用包含 Python 运行时的完整发行包")
     } else if lower.contains("permission denied")
         || lower.contains("access is denied")
         || message.contains("拒绝访问")
         || message.contains("另一个程序")
     {
         Some("文件被占用或没有访问权限，请关闭相关文件并检查权限")
-    } else if lower.contains("zip")
+    } else if lower.contains("zip error")
+        || lower.contains("invalid zip")
+        || lower.contains("bad zip")
+        || lower.contains("not a zip")
         || lower.contains("xml parse")
         || lower.contains("invalid xml")
         || lower.contains("eocd")
@@ -1889,6 +1901,15 @@ mod tests {
         assert!(!text.contains("XML parse"));
         assert_eq!(summary.input_stats.failed, 1);
         assert_eq!(summary.input_stats.skipped, 1);
+    }
+
+    #[test]
+    fn missing_openpyxl_runtime_is_not_reported_as_archive_damage() {
+        let message = "未找到可用的 openpyxl 运行时；ZIP/分发布局：python";
+        assert_eq!(
+            summarize_error_message(message),
+            "缺少 Openpyxl 运行时，请用包含 Python 运行时的完整发行包"
+        );
     }
 
     #[test]

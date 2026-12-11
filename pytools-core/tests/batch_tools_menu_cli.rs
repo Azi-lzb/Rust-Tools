@@ -595,6 +595,7 @@ fn interactive_foreign_bank_menu_creates_pycode_compatible_copies_and_user_histo
         .find(|line| line.contains("删除分机构表中的外资行总计"))
         .context("foreign-bank terminal total missing")?;
     assert!(total_line.contains("已删除行数=3"), "{total_line}");
+    assert!(total_line.contains("删行工作表数=2"), "{total_line}");
     assert!(!total_line.contains("已更新单元格数"), "{total_line}");
     assert!(
         !stdout.contains("\"mode\""),
@@ -664,6 +665,23 @@ fn interactive_foreign_bank_menu_creates_pycode_compatible_copies_and_user_histo
     assert!(!history_text.contains("foreign.xlsx"));
     assert!(!history_text.contains("外资甲"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("已完成 2"));
+    Ok(())
+}
+
+#[test]
+fn interactive_foreign_bank_menu_updates_original_when_selected() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_foreign_bank_config(root.path())?;
+    let source = root.path().join("foreign.xlsx");
+    make_foreign_bank_source(&source, true, true)?;
+    let input = format!("5\n3\n3\n2\n1\n{}\n0\n0\n", source.display());
+    let output = run_menu(&config, &input)?;
+    let terminal = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{terminal}");
+    assert!(terminal.contains("删行工作表数=2"), "{terminal}");
+    assert!(!root.path().join("foreign(金融局).xlsx").exists());
+    let updated = read_workbook(&source)?;
+    assert_eq!(updated.sheets[0].values["A3"]["value"], "普通乙");
     Ok(())
 }
 
@@ -889,7 +907,7 @@ fn foreign_bank_menu_input(sources: &[&Path]) -> String {
         .map(|path| path.to_string_lossy())
         .collect::<Vec<_>>()
         .join(";");
-    format!("5\n3\n3\n1\n{paths}\n0\n0\n")
+    format!("5\n3\n3\n1\n1\n{paths}\n0\n0\n")
 }
 
 #[test]

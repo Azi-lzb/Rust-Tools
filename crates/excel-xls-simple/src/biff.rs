@@ -162,7 +162,14 @@ pub fn prepare(
     extended: bool,
     mut resolve_link: impl FnMut(&ExternalLink) -> Result<String>,
 ) -> Result<Prepared> {
-    prepare_inner(xls, extended, None, &mut resolve_link)
+    prepare_inner(xls, extended, None, false, &mut resolve_link)
+}
+
+pub(super) fn prepare_formula_validation(
+    xls: &[u8],
+    mut resolve_link: impl FnMut(&ExternalLink) -> Result<String>,
+) -> Result<Prepared> {
+    prepare_inner(xls, true, None, true, &mut resolve_link)
 }
 
 pub(super) fn read_comment_texts(xls: &[u8]) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
@@ -304,6 +311,7 @@ fn prepare_inner(
     xls: &[u8],
     extended: bool,
     vba_omission: Option<String>,
+    formula_validation: bool,
     resolve_link: &mut impl FnMut(&ExternalLink) -> Result<String>,
 ) -> Result<Prepared> {
     let mut container = cfb::CompoundFile::open(Cursor::new(xls)).context("open XLS container")?;
@@ -538,6 +546,13 @@ fn prepare_inner(
         Default::default()
     };
     let groups = vba_project.as_ref().map(|_| &function_groups);
+    let future_functions = if formula_validation {
+        names.iter().enumerate().filter_map(|(index, record)| {
+            crate::biff_names::validation_future_function(record).map(|name| (index, name))
+        }).collect::<BTreeMap<_, _>>()
+    } else {
+        BTreeMap::new()
+    };
     let mut names = if extended {
         Names::read_with_report(
             &names,
@@ -599,6 +614,7 @@ fn prepare_inner(
             books: &books,
             refs: &references,
             names: &names,
+            future_functions: &future_functions,
             links: &links,
             link_labels: &mut link_labels,
         };
@@ -675,6 +691,7 @@ fn prepare_inner(
                 xls,
                 extended,
                 Some(format!("VBA 未迁移，XLSM 副本不含 VBA 项目：{error:#}")),
+                formula_validation,
                 resolve_link,
             );
         }
@@ -841,7 +858,7 @@ fn prepare_inner(
                 payload = &[0; 20];
             }
             if kind == 0x0018 {
-                if names.omitted(name_index) {
+                if names.omitted(name_index) && !future_functions.contains_key(&name_index) {
                     // Preserve the private reader's original name indices without
                     // passing it the malformed name body. Never export this name.
                     placeholder[3] = 1;
@@ -1740,7 +1757,7 @@ fn prepare_sheet(
                 .flatten();
             let mut checked = || {
                 let tokens = formula_tokens(data, 20)?;
-                if flags & 8 == 0 {
+                if flags & 8 == 0 || workbook.is_future_call(tokens)? {
                     return checked_tokens(tokens, workbook, None);
                 }
                 let anchor = shared_anchor(tokens).with_context(context)?;
@@ -2249,11 +2266,32 @@ struct FormulaContext<'a> {
     books: &'a [bool],
     refs: &'a [(u16, u16, u16)],
     names: &'a Names,
+    future_functions: &'a BTreeMap<usize, String>,
     links: &'a LinkRecords,
     link_labels: &'a mut ReferenceLabels,
 }
 
 impl FormulaContext<'_> {
+    fn is_future_call(&self, tokens: &[u8]) -> Result<bool> {
+        if self.future_functions.is_empty() || !matches!(tokens.first(), Some(0x23 | 0x43 | 0x63)) {
+            return Ok(false);
+        }
+        let operand = tokens.get(1..5).context("truncated future function selector")?;
+        let Some(index) = (u32::from_le_bytes(operand.try_into()?) as usize).checked_sub(1) else {
+            return Ok(false);
+        };
+        let Some(name) = self.future_functions.get(&index) else {
+            return Ok(false);
+        };
+        let call = &tokens[tokens.len().saturating_sub(4)..];
+        ensure!(
+            tokens.len() > 9 && matches!(call, [0x22 | 0x42 | 0x62, count, 0xff, 0]
+                if count.checked_sub(1).is_some_and(|args| crate::biff_names::future_function_arity(name, args))),
+            "unverified BIFF8 future function call: {name}"
+        );
+        Ok(true)
+    }
+
     fn local_reference_sheet(&self, index: u16) -> Result<String> {
         let &(book, first, last) = self
             .refs
@@ -2279,9 +2317,15 @@ fn checked_tokens(
     Vec<String>,
     Vec<(usize, ExternalCacheReference)>,
 )> {
-    let compatibility = workbook.names.rewrite_future_iferror(tokens)?;
+    let future_call = workbook.is_future_call(tokens)?;
+    let compatibility = if future_call {
+        None
+    } else {
+        workbook.names.rewrite_future_iferror(tokens)?
+    };
     let mut tokens = compatibility.as_deref().unwrap_or(tokens);
-    let rewrite = compatibility.is_some() || member.is_some() || !workbook.links.links.is_empty();
+    let original_length = tokens.len();
+    let rewrite = future_call || compatibility.is_some() || member.is_some() || !workbook.links.links.is_empty();
     ensure!(!tokens.is_empty(), "empty formula token stream");
     let mut expanded = Vec::new();
     let mut external_area_references = Vec::new();
@@ -2333,14 +2377,16 @@ fn checked_tokens(
             0x22 | 0x42 | 0x62 => {
                 let operand = data.get(..3).context("truncated function call")?;
                 ensure!(
-                    word(&operand[1..]) != 255,
+                    word(&operand[1..]) != 255 || (future_call && tokens.len() == 4),
                     "unsupported external or user-defined function call"
                 );
                 3
             }
             0x23 | 0x43 | 0x63 => {
                 let index = data.get(..4).context("truncated PtgName")?;
-                workbook.names.check_reference(index, workbook.tab)?;
+                if !future_call || tokens.len() != original_length {
+                    workbook.names.check_reference(index, workbook.tab)?;
+                }
                 4
             }
             0x24 | 0x44 | 0x64 | 0x2a | 0x4a | 0x6a | 0x2c | 0x4c | 0x6c => 4,

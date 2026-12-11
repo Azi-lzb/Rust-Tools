@@ -3,24 +3,21 @@
 //! migration slice.
 
 use crate::{
-    config::{GlobalConfig, PathMapRule, TimelineRule, load_global},
+    config::{load_global, GlobalConfig, PathMapRule, TimelineRule},
     dedup_ops::{
-        AppendCell, AppendTargetPlan, NewAppendSheet, NewAppendWorkbook,
-        write_append_workbook_payload,
+        write_append_workbook_payload, AppendCell, AppendTargetPlan, NewAppendSheet,
+        NewAppendWorkbook,
     },
-    rule_engine::{MergeRange, SheetValue, pick_rules_for_workbook},
-    workbook_extract::{WorkbookCell, matrix_from_dump},
+    rule_engine::{pick_rules_for_workbook, MergeRange, SheetValue},
+    workbook_extract::{matrix_from_dump, WorkbookCell},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::Local;
 use excel_editor::{
-    CellValue, EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode,
-    WorkbookFormat, inspect_xlsx_profile,
+    inspect_xlsx_profile, CellValue, EditOperation, ExcelEditPlan, PreservationRequirement,
+    RangeStyleMode, WorkbookFormat,
 };
-use excel_reader::{
-    CellValue as ReaderCellValue, SheetDump, read_value_columns_with_iso_dates, read_workbook,
-    uses_1904_date_system,
-};
+use excel_reader::{read_matching_workbook_cells, read_workbook, uses_1904_date_system, SheetDump};
 use excel_writer::{Format, FormatAlign, FormatBorder, Workbook};
 use serde::Serialize;
 use std::{
@@ -1554,11 +1551,17 @@ fn run_wide_summary_inner(
         "source_match",
         "completed",
         if row_suffix_enabled {
-            format!("所选 {} 个，支持读取 {} 个，路径无效或格式不支持 {} 个", source_paths.len(), sources.len(), skipped_sources.len())
+            format!(
+                "所选 {} 个，支持读取 {} 个，路径无效或格式不支持 {} 个",
+                source_paths.len(),
+                sources.len(),
+                skipped_sources.len()
+            )
         } else {
             format!(
-                "已按启用规则的工作簿关键字筛选：所选 {} 个，匹配 {} 个，未匹配 {} 个，路径无效或格式不支持 {} 个；开始读取匹配文件",
-                source_paths.len(), sources.len(), unmatched_sources, skipped_sources.len()
+                "所选 {} 个工作簿中，{} 个命中工作簿规则",
+                source_paths.len(),
+                sources.len()
             )
         },
         None,
@@ -1623,6 +1626,20 @@ fn run_wide_summary_inner(
         emitter.current_workbook_started = Some(Instant::now());
         emitter.progress.processed_inputs += 1;
         emitter.progress.current_input = Some(input_index);
+        let workbook_rules =
+            pick_rules_for_workbook(rules, &filename, &global.timeline_rule_match_mode);
+        let skipped_worksheets = std::cell::Cell::new(0);
+        let matches_sheet = |name: &str| {
+            let matched = workbook_rules.iter().any(|rule| {
+                rule.set_parse_error.is_empty()
+                    && wide_rule_compatible(rule)
+                    && keyword_match(name, &rule.sheet_keyword)
+            });
+            if !matched {
+                skipped_worksheets.set(skipped_worksheets.get() + 1);
+            }
+            matched
+        };
         let read_started = Instant::now();
         emitter.emit(
             "source_read",
@@ -1637,7 +1654,7 @@ fn run_wide_summary_inner(
             None,
             None,
         );
-        let mut workbook = match read_workbook(path) {
+        let mut workbook = match read_matching_workbook_cells(path, matches_sheet) {
             Ok(value) => {
                 emitter.emit(
                     "source_read",
@@ -1692,199 +1709,103 @@ fn run_wide_summary_inner(
                 return Err(error).with_context(|| format!("read {}", path.display()));
             }
         };
-        let elapsed_metadata_started = Instant::now();
+        emitter.progress.skipped_worksheets += skipped_worksheets.get();
+        let metadata_started = Instant::now();
         let is_legacy_xls = path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("xls"));
-        let elapsed_time_cells = if is_legacy_xls {
+        if is_legacy_xls && !workbook.sheets.is_empty() {
             emitter.emit(
                 "elapsed_duration_metadata",
                 "skipped",
-                "BIFF .xls 不支持当前 OOXML 样式读取；累计时长格式识别未验证，继续按 Calamine 读取值处理",
+                "BIFF .xls 的累计时长格式识别未验证，继续按 Calamine 读取值处理",
                 Some(input_index),
-                Some(elapsed_metadata_started.elapsed()),
+                Some(metadata_started.elapsed()),
                 &["pytools-core", "Excel number-format metadata", "BIFF .xls"],
                 None,
                 None,
             );
-            BTreeMap::new()
+        }
+        let (elapsed_time_cells, date_cells) = if is_legacy_xls || workbook.sheets.is_empty() {
+            Default::default()
         } else {
-            match crate::summary_ops::read_elapsed_time_cells(path, &workbook.sheets) {
+            match crate::summary_ops::read_wide_temporal_cells(path, &workbook.sheets) {
                 Ok(cells) => cells,
                 Err(error) if global.error_policy == "continue" => {
-                    emitter.progress.failed_inputs += 1;
-                    emitter.emit(
-                        "elapsed_duration_metadata",
-                        "failed",
-                        format!(
-                            "工作簿 {filename}（第 {input_index}/{} 个）无法读取累计时长格式，跳过该工作簿",
-                            sources.len()
-                        ),
-                        Some(input_index),
-                        Some(elapsed_metadata_started.elapsed()),
-                        &["pytools-core", "OOXML styles", "roxmltree"],
-                        Some("pytools-core OOXML adapter"),
-                        Some("elapsed_duration_metadata_error"),
-                    );
-                    let _ = error;
-                    continue;
+                    match crate::summary_ops::read_elapsed_time_cells(path, &workbook.sheets) {
+                        Ok(elapsed) => {
+                            emitter.emit(
+                                "header_date_projection", "warning",
+                                format!("工作簿 {filename} 的日期格式读取失败，表头可能显示为序列号：{error:#}"),
+                                Some(input_index), Some(metadata_started.elapsed()),
+                                &["pytools-core", "OOXML styles"], None, Some("header_date_projection_error"),
+                            );
+                            (elapsed, BTreeMap::new())
+                        }
+                        Err(error) => {
+                            emitter.progress.failed_inputs += 1;
+                            emitter.emit(
+                                "elapsed_duration_metadata",
+                                "failed",
+                                format!(
+                                    "工作簿 {filename} 的累计时长格式读取失败，已跳过：{error:#}"
+                                ),
+                                Some(input_index),
+                                Some(metadata_started.elapsed()),
+                                &["pytools-core", "OOXML styles"],
+                                None,
+                                Some("elapsed_duration_metadata_error"),
+                            );
+                            continue;
+                        }
+                    }
                 }
                 Err(error) => {
                     emitter.progress.failed_inputs += 1;
                     emitter.emit(
                         "elapsed_duration_metadata",
                         "failed",
-                        format!(
-                            "第 {input_index}/{} 个工作簿累计时长格式读取失败",
-                            sources.len()
-                        ),
+                        format!("工作簿 {filename} 的日期和累计时长格式读取失败：{error:#}"),
                         Some(input_index),
-                        Some(elapsed_metadata_started.elapsed()),
-                        &["pytools-core", "OOXML styles", "roxmltree"],
-                        Some("pytools-core OOXML adapter"),
+                        Some(metadata_started.elapsed()),
+                        &["pytools-core", "OOXML styles"],
+                        None,
                         Some("elapsed_duration_metadata_error"),
                     );
-                    return Err(error).with_context(|| {
-                        format!("read elapsed-time formats from {}", path.display())
-                    });
+                    return Err(error)
+                        .with_context(|| format!("读取 {filename} 的日期和累计时长格式失败"));
                 }
             }
         };
-        let elapsed_duration_values =
+        let elapsed_values =
             overlay_wide_elapsed_duration_serials(&mut workbook.sheets, &elapsed_time_cells);
-        if elapsed_duration_values > 0 {
+        if elapsed_values > 0 {
             emitter.emit(
                 "elapsed_duration_normalization",
                 "completed",
-                format!("按 PyCode 语义规范化 {elapsed_duration_values} 个累计时长值"),
+                format!("已规范化 {elapsed_values} 个累计时长值"),
                 Some(input_index),
-                Some(elapsed_metadata_started.elapsed()),
+                Some(metadata_started.elapsed()),
                 &["pytools-core", "openpyxl timedelta projection"],
                 Some("pytools-core"),
                 None,
             );
         }
-        let date_projection_started = Instant::now();
-        let source_uses_1904_epoch;
-        match wide_calendar_date_values(path, &workbook.sheets, &elapsed_time_cells) {
-            Ok((uses_1904_epoch, values)) => {
-                source_uses_1904_epoch = uses_1904_epoch;
-                if uses_1904_epoch {
-                    let projected_dates = overlay_wide_calendar_date_values(
-                        &mut workbook.sheets,
-                        &values,
-                        &elapsed_time_cells,
-                    );
-                    emitter.emit(
-                        "calendar_date_projection",
-                        "completed",
-                        format!("已按工作簿日期系统归一化 {projected_dates} 个日历日期"),
-                        Some(input_index),
-                        Some(date_projection_started.elapsed()),
-                        &[
-                            "pytools-core",
-                            "excel-reader",
-                            "calamine ISO date projection",
-                        ],
-                        Some("calamine"),
-                        None,
-                    );
-                }
-            }
-            Err(error) if global.error_policy == "continue" => {
-                emitter.progress.failed_inputs += 1;
-                emitter.emit(
-                    "calendar_date_projection",
-                    "failed",
-                    format!(
-                        "工作簿 {filename}（第 {input_index}/{} 个）日期系统投影失败，跳过该工作簿",
-                        sources.len()
-                    ),
-                    Some(input_index),
-                    Some(date_projection_started.elapsed()),
-                    &[
-                        "pytools-core",
-                        "excel-reader",
-                        "calamine ISO date projection",
-                    ],
-                    Some("calamine"),
-                    Some("calendar_date_projection_error"),
-                );
-                let _ = error;
-                continue;
-            }
-            Err(error) => {
-                emitter.progress.failed_inputs += 1;
-                emitter.emit(
-                    "calendar_date_projection",
-                    "failed",
-                    format!(
-                        "第 {input_index}/{} 个工作簿日期系统投影失败",
-                        sources.len()
-                    ),
-                    Some(input_index),
-                    Some(date_projection_started.elapsed()),
-                    &[
-                        "pytools-core",
-                        "excel-reader",
-                        "calamine ISO date projection",
-                    ],
-                    Some("calamine"),
-                    Some("calendar_date_projection_error"),
-                );
-                return Err(error)
-                    .with_context(|| format!("project calendar dates from {}", path.display()));
-            }
-        };
-        // 表头里手工填成序列号的日期（单元格格式是日期、值敲 46334）Calamine
-        // 返回 Int/Float，`to_sheet_text` 会当成数字。这里按 number-format 元数据
-        // 把它们投影成日期序列号，表头才会写成 `yyyy-MM-dd` 而不是 `46334.0`。
-        // 放在日期系统投影之后，才能拿到本工作簿的 1904 标记。
-        if !is_legacy_xls {
-            match crate::summary_ops::read_date_formatted_cells(path, &workbook.sheets) {
-                Ok(date_cells) => {
-                    let projected = overlay_wide_date_formatted_cells(
-                        &mut workbook.sheets,
-                        &date_cells,
-                        &elapsed_time_cells,
-                        source_uses_1904_epoch,
-                    );
-                    if projected > 0 {
-                        emitter.emit(
-                            "header_date_projection",
-                            "completed",
-                            format!("已按单元格日期格式投影 {projected} 个日期值"),
-                            Some(input_index),
-                            Some(elapsed_metadata_started.elapsed()),
-                            &["pytools-core", "OOXML styles", "roxmltree"],
-                            Some("pytools-core OOXML adapter"),
-                            None,
-                        );
-                    }
-                }
-                Err(error) if global.error_policy == "continue" => {
-                    emitter.emit(
-                        "header_date_projection",
-                        "skipped",
-                        format!(
-                            "工作簿 {filename}（第 {input_index}/{} 个）日期格式读取失败；表头日期可能显示为序列号",
-                            sources.len()
-                        ),
-                        Some(input_index),
-                        Some(elapsed_metadata_started.elapsed()),
-                        &["pytools-core", "OOXML styles", "roxmltree"],
-                        Some("pytools-core OOXML adapter"),
-                        Some("header_date_projection_error"),
-                    );
-                    let _ = error;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("read date formats from {}", path.display()));
-                }
-            }
+        let source_uses_1904_epoch = workbook.date_1904;
+        if source_uses_1904_epoch {
+            overlay_wide_calendar_date_values(
+                &mut workbook.sheets,
+                &workbook.iso_dates,
+                &elapsed_time_cells,
+            );
         }
+        overlay_wide_date_formatted_cells(
+            &mut workbook.sheets,
+            &date_cells,
+            &elapsed_time_cells,
+            source_uses_1904_epoch,
+        );
         let time_normalization_started = Instant::now();
         let normalized_subday_values =
             normalize_wide_subday_serials(&mut workbook.sheets, source_uses_1904_epoch);
@@ -1915,40 +1836,6 @@ fn run_wide_summary_inner(
             None,
             None,
         );
-        let workbook_rules =
-            pick_rules_for_workbook(rules, &filename, &global.timeline_rule_match_mode);
-        let matched_sheet_names = workbook
-            .sheets
-            .iter()
-            .filter(|sheet| {
-                workbook_rules.iter().any(|rule| {
-                    rule.set_parse_error.is_empty()
-                        && wide_rule_compatible(rule)
-                        && keyword_match(&sheet.name, &rule.sheet_keyword)
-                })
-            })
-            .map(|sheet| sheet.name.clone())
-            .collect::<BTreeSet<_>>();
-        for sheet in workbook
-            .sheets
-            .iter()
-            .filter(|sheet| !matched_sheet_names.contains(&sheet.name))
-        {
-            emitter.current_worksheet_name = Some(sheet.name.clone());
-            emitter.current_rule_name = None;
-            emitter.current_config_row = None;
-            emitter.progress.skipped_worksheets += 1;
-            emitter.emit(
-                "worksheet_match",
-                "skipped",
-                format!("工作簿 {filename}：跳过未匹配工作表 {}", sheet.name),
-                Some(input_index),
-                None,
-                &["pytools-core", "rule_engine"],
-                None,
-                Some("no_matching_wide_rule"),
-            );
-        }
         for rule in workbook_rules {
             if !rule.set_parse_error.is_empty() {
                 continue;
@@ -2231,7 +2118,7 @@ fn run_wide_summary_inner(
                     "worksheet_aggregation",
                     "completed",
                     format!(
-                        "工作簿 {filename}：工作表 {} 按时序规则汇总完成，提取 {worksheet_cells} 个单元格",
+                        "工作簿 {filename}：工作表 {} 命中时序规则「{rule_display_name}」，提取 {worksheet_cells} 个单元格",
                         sheet.name
                     ),
                     Some(input_index),
@@ -2357,10 +2244,10 @@ fn run_wide_summary_inner(
                 column += 1;
                 sheet.write_string(row, column, &key.sheet)?;
                 column += 1;
-                write_wide_data_date(sheet, row, column, &key.data_date)?;
+                write_wide_data_date(sheet, row, column, &key.data_date, !row_suffix_enabled)?;
                 column += 1;
                 for value in &bucket.set_values {
-                    write_wide_cell(sheet, row, column, value.as_ref())?;
+                    write_wide_cell(sheet, row, column, value.as_ref(), !row_suffix_enabled)?;
                     column += 1;
                 }
                 if state.include_row_path {
@@ -2372,7 +2259,13 @@ fn run_wide_summary_inner(
                     column += 1;
                 }
                 for path in &state.columns {
-                    write_wide_cell(sheet, row, column, bucket.values.get(path))?;
+                    write_wide_cell(
+                        sheet,
+                        row,
+                        column,
+                        bucket.values.get(path),
+                        !row_suffix_enabled,
+                    )?;
                     column += 1;
                 }
             }
@@ -2413,49 +2306,6 @@ fn run_wide_summary_inner(
 
 fn wide_rule_compatible(rule: &TimelineRule) -> bool {
     rule.row_header_col_specified || (rule.data_row_start > 0 && rule.data_col_start > 0)
-}
-
-fn wide_calendar_date_values(
-    path: &Path,
-    sheets: &[SheetDump],
-    elapsed_time_cells: &BTreeMap<String, BTreeSet<String>>,
-) -> Result<(bool, HashMap<(String, String), String>)> {
-    let has_serial_values = sheets.iter().any(|sheet| {
-        sheet.values.values().any(|value| {
-            value.get("type").and_then(serde_json::Value::as_str) == Some("datetime_serial")
-        })
-    });
-    if !has_serial_values {
-        return Ok((false, HashMap::new()));
-    }
-    let uses_1904_epoch = uses_1904_date_system(path)?;
-    let has_calendar_datetime_serial = sheets.iter().any(|sheet| {
-        sheet.values.iter().any(|(address, value)| {
-            value.get("type").and_then(serde_json::Value::as_str) == Some("datetime_serial")
-                && !elapsed_time_cells
-                    .get(&sheet.name)
-                    .is_some_and(|addresses| addresses.contains(address))
-        })
-    });
-    if !uses_1904_epoch || !has_calendar_datetime_serial {
-        return Ok((uses_1904_epoch, HashMap::new()));
-    }
-
-    let max_columns = sheets
-        .iter()
-        .map(wide_used_column_count)
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let mut dates = HashMap::new();
-    for sheet in read_value_columns_with_iso_dates(path, max_columns)? {
-        for (address, value) in sheet.values {
-            if let ReaderCellValue::DateTimeIso(value) = value {
-                dates.insert((sheet.name.clone(), address), value);
-            }
-        }
-    }
-    Ok((uses_1904_epoch, dates))
 }
 
 fn normalize_wide_blank_values(matrix: &mut [Vec<Option<WorkbookCell>>]) {
@@ -2700,8 +2550,13 @@ fn write_wide_data_date(
     row: u32,
     column: u16,
     text: &str,
+    date_only: bool,
 ) -> Result<()> {
-    let format = excel_writer::Format::new().set_num_format("yyyy/m/d");
+    let format = excel_writer::Format::new().set_num_format(if date_only {
+        WIDE_DATE_FORMAT
+    } else {
+        "yyyy/m/d"
+    });
     if let Some(serial) = wide_datetime_serial(text) {
         sheet.write_number_with_format(row, column, serial, &format)?;
     } else if text.is_empty() {
@@ -2748,6 +2603,7 @@ fn write_wide_cell(
     row: u32,
     column: u16,
     value: Option<&WorkbookCell>,
+    date_only: bool,
 ) -> Result<()> {
     use WorkbookCell as Cell;
     let Some(value) = value else {
@@ -2767,7 +2623,7 @@ fn write_wide_cell(
             sheet.write_boolean(row, column, *boolean)?;
         }
         Cell::DateTimeSerial(serial) => {
-            let format = wide_date_format();
+            let format = wide_date_format(date_only);
             sheet.write_number_with_format(row, column, *serial, &format)?;
         }
         Cell::DurationSerial(serial) => {
@@ -2776,7 +2632,7 @@ fn write_wide_cell(
         }
         Cell::DateTimeIso(text) => {
             if let Some(serial) = wide_datetime_serial(text) {
-                let format = wide_date_format();
+                let format = wide_date_format(date_only);
                 sheet.write_number_with_format(row, column, serial, &format)?;
             } else {
                 sheet.write_string(row, column, text)?;
@@ -2794,11 +2650,14 @@ fn write_wide_cell(
     Ok(())
 }
 
-fn wide_date_format() -> excel_writer::Format {
-    // PyCode writes the summary through pandas `to_excel`, whose default datetime
-    // number format is `YYYY-MM-DD HH:MM:SS` for every datetime value, regardless
-    // of whether the value carries a time component.
-    excel_writer::Format::new().set_num_format("YYYY-MM-DD HH:MM:SS")
+const WIDE_DATE_FORMAT: &str = "yyyy-mm-dd";
+
+fn wide_date_format(date_only: bool) -> excel_writer::Format {
+    excel_writer::Format::new().set_num_format(if date_only {
+        WIDE_DATE_FORMAT
+    } else {
+        "YYYY-MM-DD HH:MM:SS"
+    })
 }
 
 fn wide_datetime_serial(text: &str) -> Option<f64> {
@@ -3146,7 +3005,7 @@ pub fn build_wide_target_append_plans(
                         aligned.resize(state.headers.len(), AppendCell::Value(CellValue::Blank));
                     }
                     if let Some(value) = input_row.get(source_column) {
-                        aligned[target_column] = wide_append_cell(value.as_ref(), header)?;
+                        aligned[target_column] = wide_append_cell(value.as_ref())?;
                     }
                 }
                 if !state.initialized {
@@ -3179,7 +3038,7 @@ pub fn build_wide_target_append_plans(
                     rows: state.rows.clone(),
                     style_header_row: true,
                     header_bold: false,
-                    data_date_column: state.headers.iter().position(|header| header == "数据日期"),
+                    data_date_column: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -3675,19 +3534,17 @@ fn wide_existing_append_rows(
     sheet: &excel_reader::SheetDump,
     headers: &[String],
 ) -> Result<Vec<Vec<AppendCell>>> {
-    let mut rows = vec![
-        headers
-            .iter()
-            .cloned()
-            .map(|header| AppendCell::Value(CellValue::Text(header)))
-            .collect::<Vec<_>>(),
-    ];
+    let mut rows = vec![headers
+        .iter()
+        .cloned()
+        .map(|header| AppendCell::Value(CellValue::Text(header)))
+        .collect::<Vec<_>>()];
     let max_row = wide_used_row_count(sheet);
     for row in 2..=max_row {
         let mut values = Vec::with_capacity(headers.len());
-        for (column, header) in headers.iter().enumerate() {
+        for column in 0..headers.len() {
             let value = wide_dump_cell_strict(sheet, row, column + 1)?;
-            values.push(wide_append_cell(value.as_ref(), header)?);
+            values.push(wide_append_cell(value.as_ref())?);
         }
         rows.push(values);
     }
@@ -3820,20 +3677,10 @@ fn wide_cell_key(value: &WorkbookCell) -> String {
     }
 }
 
-fn wide_append_cell(value: Option<&WorkbookCell>, header: &str) -> Result<AppendCell> {
+fn wide_append_cell(value: Option<&WorkbookCell>) -> Result<AppendCell> {
     use WorkbookCell as Cell;
     let Some(value) = value else {
         return Ok(AppendCell::Value(CellValue::Blank));
-    };
-    let number_format = |header: &str| {
-        if header == "数据日期" {
-            "yyyy/m/d".to_owned()
-        } else {
-            // PyCode writes summary and target rows through pandas `to_excel`,
-            // whose default datetime number format applies to every datetime
-            // value regardless of any time component.
-            "YYYY-MM-DD HH:MM:SS".to_owned()
-        }
     };
     Ok(match value {
         Cell::Text(value) if value.is_empty() => AppendCell::Value(CellValue::Blank),
@@ -3843,7 +3690,7 @@ fn wide_append_cell(value: Option<&WorkbookCell>, header: &str) -> Result<Append
         Cell::Boolean(value) => AppendCell::Value(CellValue::Boolean(*value)),
         Cell::DateTimeSerial(serial) => AppendCell::DateTime {
             serial: serial.to_string(),
-            number_format: number_format(header),
+            number_format: WIDE_DATE_FORMAT.to_owned(),
         },
         Cell::DurationSerial(serial) => AppendCell::Number {
             serial: serial.to_string(),
@@ -3854,7 +3701,7 @@ fn wide_append_cell(value: Option<&WorkbookCell>, header: &str) -> Result<Append
                 .with_context(|| format!("unsupported date value {value:?}"))?;
             AppendCell::DateTime {
                 serial: serial.to_string(),
-                number_format: number_format(header),
+                number_format: WIDE_DATE_FORMAT.to_owned(),
             }
         }
         Cell::DurationIso(value) => {
@@ -4409,8 +4256,8 @@ fn write_compare_summary_table(workbook: &mut Workbook, rows: &[Vec<String>]) ->
 #[cfg(test)]
 mod keyword_match_tests {
     #[test]
-    fn validation_policy_compares_replacement_literals_and_formulas_not_old_caches()
-    -> anyhow::Result<()> {
+    fn validation_policy_compares_replacement_literals_and_formulas_not_old_caches(
+    ) -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "wide-replacement-policy-{}-{}",
             std::process::id(),
@@ -4439,41 +4286,35 @@ mod keyword_match_tests {
         output.sheets[0]
             .values
             .insert("A1".into(), json!({"type":"string","value":"7"}));
-        assert!(
-            super::ensure_sheet_dump_matches(
-                &original.sheets[0],
-                &output.sheets[0],
-                "Keep",
-                &arrays
-            )
-            .is_err()
-        );
+        assert!(super::ensure_sheet_dump_matches(
+            &original.sheets[0],
+            &output.sheets[0],
+            "Keep",
+            &arrays
+        )
+        .is_err());
         output.sheets[0]
             .values
             .insert("A1".into(), json!({"type":"number","value":7.0}));
         output.sheets[0]
             .values
             .insert("Z99".into(), json!({"type":"number","value":99.0}));
-        assert!(
-            super::ensure_sheet_dump_matches(
-                &original.sheets[0],
-                &output.sheets[0],
-                "Keep",
-                &arrays
-            )
-            .is_err()
-        );
+        assert!(super::ensure_sheet_dump_matches(
+            &original.sheets[0],
+            &output.sheets[0],
+            "Keep",
+            &arrays
+        )
+        .is_err());
         output.sheets[0].values.remove("Z99");
         output.sheets[0].formulas.insert("C1".into(), "A1+2".into());
-        assert!(
-            super::ensure_sheet_dump_matches(
-                &original.sheets[0],
-                &output.sheets[0],
-                "Keep",
-                &arrays
-            )
-            .is_err()
-        );
+        assert!(super::ensure_sheet_dump_matches(
+            &original.sheets[0],
+            &output.sheets[0],
+            "Keep",
+            &arrays
+        )
+        .is_err());
         Ok(())
     }
     use super::{
@@ -4577,12 +4418,9 @@ mod keyword_match_tests {
         assert!(by_path.iter().all(|(kind, _, _)| kind != "行头"));
         assert!(positional.iter().any(|(kind, _, _)| kind == "列头"));
         assert!(by_path.iter().any(|(kind, _, _)| kind == "列头"));
-        assert!(
-            by_path
-                .iter()
-                .all(|(_, source_value, template_value)| source_value != "e"
-                    && template_value != "a")
-        );
+        assert!(by_path
+            .iter()
+            .all(|(_, source_value, template_value)| source_value != "e" && template_value != "a"));
     }
 
     #[test]

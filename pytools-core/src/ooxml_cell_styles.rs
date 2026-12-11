@@ -22,13 +22,13 @@ const PKG_REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relatio
 /// Legacy indexed-color palette (Excel 97 standard 64 entries).
 const INDEXED_COLORS: [&str; 64] = [
     "FF000000", "FFFFFFFF", "FFFF0000", "FF00FF00", "FF0000FF", "FFFFFF00", "FFFF00FF", "FF00FFFF",
+    "FF000000", "FFFFFFFF", "FFFF0000", "FF00FF00", "FF0000FF", "FFFFFF00", "FFFF00FF", "FF00FFFF",
     "FF800000", "FF008000", "FF000080", "FF808000", "FF800080", "FF008080", "FFC0C0C0", "FF808080",
-    "FF9999FF", "FF993366", "FFFFFFCC", "FFCCFFFF", "FF660066", "FF808000", "FF00AA00", "FFAA7F3C",
-    "FF7F7F7F", "FFDDDDDD", "FFB3B3B3", "FF666666", "FF808080", "FFB36666", "FFB3B366", "FFB3B3B3",
-    "FF66B366", "FF66B3B3", "FFB366B3", "FF6666B3", "FFB3993C", "FF3F3F3F", "FF5B5B5B", "FF7F7F7F",
-    "FFB3B3B3", "FF33B333", "FF33B3B3", "FFB33333", "FF3333B3", "FFB333B3", "FF3333B3", "FF666666",
-    "FFCC9999", "FFCC99CC", "FFCCCC99", "FFCCFFCC", "FFCCFFFF", "FFCC99CC", "FFCCCC66", "FF99CCCC",
-    "FFCC99CC", "FFCC9999", "FF9999CC", "FFCCCC99", "FF99CCCC", "FFCC99CC", "FFCC9999", "FF3F3F3F",
+    "FF9999FF", "FF993366", "FFFFFFCC", "FFCCFFFF", "FF660066", "FFFF8080", "FF0066CC", "FFCCCCFF",
+    "FF000080", "FFFF00FF", "FFFFFF00", "FF00FFFF", "FF800080", "FF800000", "FF008080", "FF0000FF",
+    "FF00CCFF", "FFCCFFFF", "FFCCFFCC", "FFFFFF99", "FF99CCFF", "FFFF99CC", "FFCC99FF", "FFFFCC99",
+    "FF3366FF", "FF33CCCC", "FF99CC00", "FFFFCC00", "FFFF9900", "FFFF6600", "FF666699", "FF969696",
+    "FF003366", "FF339966", "FF003300", "FF333300", "FF993300", "FF993366", "FF333399", "FF333333",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -113,6 +113,7 @@ struct StylesheetTablesSnapshot {
     fonts: Vec<FontRaw>,
     fills: Vec<FillRaw>,
     borders: Vec<BorderRaw>,
+    indexed_colors: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -160,6 +161,7 @@ impl SourceStyles {
                 fonts: tables.fonts,
                 fills: tables.fills,
                 borders: tables.borders,
+                indexed_colors: tables.indexed_colors,
             })
             .ok();
         Ok(Self {
@@ -170,7 +172,7 @@ impl SourceStyles {
         })
     }
 
-    /// Read the `s` style indices of one worksheet's cells.
+    /// Read styles of physically present cells, including the default XF.
     pub fn cell_style_indices(
         &self,
         path: &Path,
@@ -185,7 +187,7 @@ impl SourceStyles {
         let mut archive = zip::ZipArchive::new(file).context("reopen OOXML package")?;
         let xml = read_zip_part(&mut archive, part)?;
         let text = std::str::from_utf8(&xml).context("worksheet XML must be UTF-8")?;
-        parse_cell_style_indices(text)
+        parse_style_indices(text, true)
     }
 
     /// Read explicit column widths / row heights of one worksheet.
@@ -306,6 +308,9 @@ impl SourceStyles {
         }
         if let Some(indexed) = color.indexed {
             let index = indexed as usize;
+            if let Some(Some(rgb)) = self.tables.get().and_then(|tables| tables.indexed_colors.get(index)) {
+                return Some(normalize_rgb(rgb));
+            }
             return INDEXED_COLORS
                 .get(index)
                 .map(|value| (*value).to_string())
@@ -362,6 +367,7 @@ struct StylesheetTables {
     fonts: Vec<FontRaw>,
     fills: Vec<FillRaw>,
     borders: Vec<BorderRaw>,
+    indexed_colors: Vec<Option<String>>,
 }
 
 fn parse_stylesheet(
@@ -458,6 +464,16 @@ fn collect_style_tables(root: roxmltree::Node) -> StylesheetTables {
         fonts: Vec::new(),
         fills: Vec::new(),
         borders: Vec::new(),
+        indexed_colors: find_child(&root, "colors")
+            .and_then(|colors| {
+                find_child(&colors, "indexedColors").map(|indexed| {
+                    element_children(indexed)
+                        .filter(|color| node_name(color) == "rgbColor")
+                        .map(|color| attr(&color, "rgb").map(str::to_owned))
+                        .collect()
+                })
+            })
+            .unwrap_or_default(),
     };
     let parse_color = |node: &roxmltree::Node| -> Option<ColorRaw> {
         let rgb = attr(&node, "rgb").map(str::to_owned);
@@ -597,6 +613,10 @@ fn builtin_num_fmt(id: u32) -> Option<String> {
 }
 
 pub(crate) fn parse_cell_style_indices(xml: &str) -> Result<BTreeMap<String, u32>> {
+    parse_style_indices(xml, false)
+}
+
+fn parse_style_indices(xml: &str, include_default: bool) -> Result<BTreeMap<String, u32>> {
     let doc = roxmltree::Document::parse(xml).context("parse worksheet for cell styles")?;
     let mut out = BTreeMap::new();
     for cell in doc
@@ -607,13 +627,10 @@ pub(crate) fn parse_cell_style_indices(xml: &str) -> Result<BTreeMap<String, u32
         let Some(address) = attr(&cell, "r") else {
             continue;
         };
-        let Some(style) = attr(&cell, "s").and_then(|v| v.parse::<u32>().ok()) else {
-            continue;
-        };
-        if style == 0 {
-            continue;
+        let style = attr(&cell, "s").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        if include_default || style != 0 {
+            out.insert(address.to_owned(), style);
         }
-        out.insert(address.to_owned(), style);
     }
     Ok(out)
 }

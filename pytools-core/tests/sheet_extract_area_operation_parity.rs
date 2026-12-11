@@ -482,7 +482,7 @@ fn interactive_menu_warns_and_does_not_publish_for_invalid_area_configuration() 
     let source = fixture_path("省级月度报表_A.xlsx");
     let source_before = fs::read(&source).unwrap();
 
-    let input = format!("5\n6\nn\n{}\n", source.display());
+    let input = format!("5\n6\n{}\n", source.display());
     let output = run_menu_with_view(&config, &input, "user");
     assert!(
         output.status.success(),
@@ -516,6 +516,18 @@ fn interactive_menu_warns_and_does_not_publish_for_invalid_area_configuration() 
         .unwrap();
     let history: Value = serde_json::from_slice(&fs::read(history_path).unwrap()).unwrap();
     assert_eq!(history["result"]["output_files"], 0);
+    let unified_path = fs::read_dir(log_dir.join("run-unified"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let unified: Value = serde_json::from_slice(&fs::read(unified_path).unwrap()).unwrap();
+    assert_eq!(unified["input_stats"]["skipped"], 1);
+    assert_eq!(unified["input_stats"]["succeeded"], 0);
+    let diagnostic =
+        fs::read_to_string(log_dir.join(unified["diagnostic_log_path"].as_str().unwrap())).unwrap();
+    assert!(diagnostic.contains("RANGE_INVALID") && diagnostic.contains("NOT_A_RANGE"));
     assert!(history["events"].as_array().unwrap().iter().any(|event| {
         event["phase"] == "area_parse"
             && event["status"] == "warning"
@@ -591,7 +603,7 @@ fn interactive_menu_routes_area_extraction_matches_python_and_records_engines() 
         .map(|path| (path.clone(), fs::read(path).unwrap()))
         .collect::<Vec<_>>();
     let input = format!(
-        "5\n6\nn\n{}\n",
+        "5\n6\n{}\n",
         sources
             .iter()
             .map(|path| path.to_string_lossy())
@@ -611,20 +623,27 @@ fn interactive_menu_routes_area_extraction_matches_python_and_records_engines() 
     assert!(stdout.contains("not-validated.xls") || stderr.contains("not-validated.xls"));
     assert!(stdout.contains("\"files\": 2"));
     assert!(stdout.contains("\"extracted_sheets\": 4"));
-    assert!(stdout.contains("\"output_files\": 1"));
+    assert!(stdout.contains("\"output_files\": 4"));
     assert!(stdout.contains(if cfg!(windows) {
         "\"failed_files\": 2"
     } else {
         "\"failed_files\": 1"
     }));
 
-    let output_path = root.join("app/output/区域提取/area-result.xlsx");
-    assert!(output_path.is_file());
-    let actual_sheets = read_value_columns_with_iso_dates(&output_path, 16_384).unwrap();
     let expected_sheets = baseline()["worksheets"].as_array().unwrap().clone();
-    assert_eq!(actual_sheets.len(), expected_sheets.len());
-    for (actual, expected) in actual_sheets.iter().zip(&expected_sheets) {
-        let expected_name = expected["name"].as_str().unwrap();
+    let output_dir = root.join("app/output/区域提取");
+    for (index, expected) in expected_sheets.iter().enumerate() {
+        let file = if index == 0 {
+            "area-result.xlsx".to_owned()
+        } else {
+            format!("area-result_{}.xlsx", index + 1)
+        };
+        let actual_sheets = read_value_columns_with_iso_dates(output_dir.join(file), 16_384).unwrap();
+        assert_eq!(actual_sheets.len(), 1);
+        let actual = &actual_sheets[0];
+        // In append mode a collision adds a workbook suffix. The worksheet
+        // keeps its name, while the older baseline used worksheet suffixes.
+        let expected_name = expected_sheets[0]["name"].as_str().unwrap();
         assert_eq!(actual.name, expected_name);
         assert_eq!(
             actual.max_row,
@@ -744,7 +763,7 @@ fn interactive_menu_routes_area_extraction_matches_python_and_records_engines() 
         "schema_version": 1,
         "status": "passed",
         "suite": "pytools.sheet_extract_area_menu_parity",
-        "entry_point": "pytools menu -> 7 -> 6",
+        "entry_point": "pytools menu -> 5 -> 6",
         "baseline": "probe/reports/sheet_extract_area_python_baseline.json",
         "inputs": {
             "xlsx": 3,
@@ -754,10 +773,10 @@ fn interactive_menu_routes_area_extraction_matches_python_and_records_engines() 
         "stats": {
             "files": 2,
             "extracted_sheets": 4,
-            "output_files": 1,
-            "failed_files": 1,
+            "output_files": expected_sheets.len(),
+            "failed_files": if cfg!(windows) { 2 } else { 1 },
         },
-        "worksheet_count": actual_sheets.len(),
+        "worksheet_count": expected_sheets.len(),
         "compared_cells": compared_cells,
         "actual_engines": ["calamine", "rust_xlsxwriter"],
         "checks": {
@@ -803,7 +822,7 @@ fn interactive_menu_writes_area_extraction_to_configured_target_sheet() -> anyho
         remark: String::new(),
     };
     let config = create_menu_config(&root, &[task]);
-    let input = format!("5\n6\nn\n{}\n", source.display());
+    let input = format!("5\n6\n{}\n", source.display());
     let output = run_menu(&config, &input);
     assert!(
         output.status.success(),
@@ -858,7 +877,7 @@ fn interactive_menu_routes_full_sheet_import_against_python_helper_baseline() ->
     tasks[0].output_folder = "整表导入".to_owned();
     tasks[0].output_name = "full-sheet-output.xlsx".to_owned();
     let config = create_menu_config(&root, &tasks);
-    let output = run_menu(&config, &format!("5\n6\nn\n{}\n", source.display()));
+    let output = run_menu(&config, &format!("5\n6\n{}\n", source.display()));
     assert!(
         output.status.success(),
         "full-sheet menu failed: {}",
@@ -1151,42 +1170,42 @@ fn interactive_menu_allows_full_sheet_tasks_without_capability_files() {
     assert!(full_sheet.status.success());
     let full_sheet_stdout = String::from_utf8_lossy(&full_sheet.stdout);
     assert!(full_sheet_stdout.contains("已加载"));
-    assert!(full_sheet_stdout.contains("若任务配置的输出工作簿已存在"));
+    assert!(!full_sheet_stdout.contains("若任务配置的输出工作簿已存在"));
     assert!(!full_sheet_stdout.contains("ExcelModifier 能力文件"));
-    assert!(!full_sheet_stdout.contains("文件路径>"));
+    assert!(full_sheet_stdout.contains("文件路径>"));
     assert!(!root.join("full-sheet/app/output").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(windows)]
 #[test]
-fn linked_menu_imports_full_sheet_styles_into_a_new_workbook() -> anyhow::Result<()> {
-    check_menu_imports_full_sheet_with_style("2", "aspose_rust", false, false)
+fn linked_cli_imports_full_sheet_styles_into_a_new_workbook() -> anyhow::Result<()> {
+    check_cli_imports_full_sheet_with_style("2", "aspose_rust", false, false)
 }
 
 #[test]
-fn openpyxl_menu_imports_full_sheet_styles_into_a_new_workbook() -> anyhow::Result<()> {
-    check_menu_imports_full_sheet_with_style("3", "openpyxl_worker", false, false)
+fn openpyxl_cli_imports_full_sheet_styles_into_a_new_workbook() -> anyhow::Result<()> {
+    check_cli_imports_full_sheet_with_style("3", "openpyxl_worker", false, false)
 }
 
 #[cfg(windows)]
 #[test]
-fn linked_menu_imports_styles_from_a_read_only_xlsm() -> anyhow::Result<()> {
-    check_menu_imports_full_sheet_with_style("2", "aspose_rust", true, false)
+fn linked_cli_imports_styles_from_a_read_only_xlsm() -> anyhow::Result<()> {
+    check_cli_imports_full_sheet_with_style("2", "aspose_rust", true, false)
 }
 
 #[cfg(windows)]
 #[test]
-fn linked_menu_appends_full_sheet_with_styles_to_existing_output() -> anyhow::Result<()> {
-    check_menu_imports_full_sheet_with_style("2", "aspose_rust", false, true)
+fn linked_cli_appends_full_sheet_with_styles_to_existing_output() -> anyhow::Result<()> {
+    check_cli_imports_full_sheet_with_style("2", "aspose_rust", false, true)
 }
 
 #[test]
-fn openpyxl_menu_appends_full_sheet_with_styles_to_existing_output() -> anyhow::Result<()> {
-    check_menu_imports_full_sheet_with_style("3", "openpyxl_worker", false, true)
+fn openpyxl_cli_appends_full_sheet_with_styles_to_existing_output() -> anyhow::Result<()> {
+    check_cli_imports_full_sheet_with_style("3", "openpyxl_worker", false, true)
 }
 
-fn check_menu_imports_full_sheet_with_style(
+fn check_cli_imports_full_sheet_with_style(
     route: &str,
     engine: &str,
     macro_source: bool,
@@ -1234,12 +1253,27 @@ fn check_menu_imports_full_sheet_with_style(
         )?;
         existing.save(&path)?;
     }
-    let output_mode = if append { "ys" } else { "s" };
-    let output = run_menu_with_view(
-        &config,
-        &format!("5\n6\n{output_mode}\n{route}\n{}\n", source.display()),
-        "developer",
-    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_RustTools"));
+    command
+        .args(["extract-sheets", "--config"])
+        .arg(&config)
+        .args(["--output-dir"])
+        .arg(path.parent().unwrap())
+        .arg("--log-dir")
+        .arg(root.join("logs"))
+        .args(["--log-view", "developer", "--keep-full-sheet-style"])
+        .env(
+            "PYTOOLS_EXCEL_EDIT_ROUTE",
+            if route == "2" {
+                "AsposeRustOnly"
+            } else {
+                "OpenpyxlOnly"
+            },
+        );
+    if append {
+        command.arg("--append-existing");
+    }
+    let output = command.arg(&source).output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
@@ -1271,7 +1305,7 @@ fn check_menu_imports_full_sheet_with_style(
 }
 
 #[test]
-fn interactive_menu_appends_after_confirmation_without_capability_files() -> anyhow::Result<()> {
+fn interactive_menu_appends_and_creates_suffixed_workbook_on_collision() -> anyhow::Result<()> {
     let root = temporary_directory("sheet-extract-append-menu");
     let source = root.join("menu-source.xlsx");
     write_append_source(&source, "新增工作表")?;
@@ -1295,18 +1329,16 @@ fn interactive_menu_appends_after_confirmation_without_capability_files() -> any
     };
     let config = create_menu_config(&root, &[task]);
 
-    let appended = run_menu(&config, &format!("5\n6\nyes\n3\n{}\n", source.display()));
+    let appended = run_menu(&config, &format!("5\n6\n{}\n", source.display()));
     assert!(
         appended.status.success(),
         "menu append failed: {}",
         String::from_utf8_lossy(&appended.stderr)
     );
     let stdout = String::from_utf8_lossy(&appended.stdout);
-    let stderr = String::from_utf8_lossy(&appended.stderr);
-    assert!(stdout.contains("[追加模式]"));
+    assert!(!stdout.contains("若任务配置的输出工作簿已存在"));
     assert!(stdout.contains("\"output_files\": 1"));
-    assert!(stderr.contains("\"phase\":\"openpyxl_import\""));
-    assert!(stderr.contains("\"actual_engine\":\"openpyxl_worker\""));
+
 
     let result = read_workbook(&output_path)?;
     assert_eq!(
@@ -1334,10 +1366,20 @@ fn interactive_menu_appends_after_confirmation_without_capability_files() -> any
         })
         .context("PT-7-6 append run history was not written")?;
     let history = fs::read_to_string(history_path)?;
-    assert!(history.contains("openpyxl_worker"));
     assert!(!history.contains("umya_spreadsheet"));
     assert!(!history.contains("R1C1"));
 
+    let original_target = fs::read(&output_path)?;
+    let collision = run_menu(&config, &format!("5\n6\n{}\n", source.display()));
+    assert!(
+        collision.status.success(),
+        "{}",
+        String::from_utf8_lossy(&collision.stderr)
+    );
+    assert_eq!(fs::read(&output_path)?, original_target);
+    let collision_output = read_workbook(&output_dir.join("合并结果_2.xlsx"))?;
+    assert_eq!(collision_output.sheets.len(), 1);
+    assert_eq!(collision_output.sheets[0].name, "新增工作表");
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -1352,7 +1394,7 @@ fn interactive_menu_supports_user_and_off_log_views() {
     let user_config = create_menu_config(&user_root, &tasks);
     let user_output = run_menu_with_view(
         &user_config,
-        &format!("5\n6\nn\n{}\n", input_path.display()),
+        &format!("5\n6\n{}\n", input_path.display()),
         "user",
     );
     assert!(user_output.status.success());
@@ -1362,7 +1404,7 @@ fn interactive_menu_supports_user_and_off_log_views() {
     assert!(
         user_stderr.contains("工作表数据提取：执行成功")
             && user_stderr.contains("提取工作表数：2")
-            && user_stderr.contains("输出工作簿数：1"),
+            && user_stderr.contains("输出工作簿数：2"),
         "{user_stderr}"
     );
     assert!(!user_stderr.contains("正在读取源工作簿"));
@@ -1374,7 +1416,7 @@ fn interactive_menu_supports_user_and_off_log_views() {
     let off_config = create_menu_config(&off_root, &tasks);
     let off_output = run_menu_with_view(
         &off_config,
-        &format!("5\n6\nn\n{}\n", input_path.display()),
+        &format!("5\n6\n{}\n", input_path.display()),
         "off",
     );
     assert!(off_output.status.success());
@@ -1580,10 +1622,12 @@ fn full_sheet_extraction_creates_output_and_existing_targets_are_protected() {
         Some("unused.xlsx"),
     )
     .unwrap();
-    assert_eq!(append_result.output_files, 1);
-    assert!(append_new_output_dir
-        .join("区域提取/area-result.xlsx")
-        .is_file());
+    assert_eq!(append_result.output_files, 2);
+    for name in ["area-result.xlsx", "area-result_2.xlsx"] {
+        let saved = read_workbook(append_new_output_dir.join("区域提取").join(name)).unwrap();
+        assert_eq!(saved.sheets.len(), 1);
+        assert_eq!(saved.sheets[0].name, "月度资金报表");
+    }
 
     loaded_tasks[0].area_spec.clear();
     let full_sheet_result = run_extract_sheets_area_candidate(
@@ -1665,7 +1709,7 @@ fn interactive_menu_extracts_date_cells_as_excel_datetimes() {
     task.output_folder = "区域提取".to_owned();
     task.output_name = "date-menu-output.xlsx".to_owned();
     let config = create_menu_config(&root, &[task]);
-    let input = format!("5\n6\nn\n{}\n", source.display());
+    let input = format!("5\n6\n{}\n", source.display());
     let output = run_menu(&config, &input);
     assert!(
         output.status.success(),
@@ -1717,7 +1761,7 @@ fn interactive_menu_extracts_macro_enabled_xlsm_area_to_new_xlsx() {
     task.output_folder = "xlsm-area".to_owned();
     task.output_name = "xlsm-area.xlsx".to_owned();
     let config = create_menu_config(&root, &[task]);
-    let output = run_menu(&config, &format!("5\n6\nn\n{}\n", source.display()));
+    let output = run_menu(&config, &format!("5\n6\n{}\n", source.display()));
     assert!(
         output.status.success(),
         "XLSM area extraction menu failed: stdout={} stderr={}",
@@ -1771,7 +1815,7 @@ fn interactive_menu_preserves_excel_error_cells_during_area_extraction() {
     task.output_folder = "错误值提取".to_owned();
     task.output_name = "error-values-output.xlsx".to_owned();
     let config = create_menu_config(&root, &[task]);
-    let output = run_menu(&config, &format!("5\n6\nn\n{}\n", source.display()));
+    let output = run_menu(&config, &format!("5\n6\n{}\n", source.display()));
     assert!(
         output.status.success(),
         "error-cell extraction menu failed: {}",
@@ -1826,7 +1870,7 @@ fn interactive_menu_extracts_elapsed_duration_values() -> anyhow::Result<()> {
     task.output_folder = "区域提取".to_owned();
     task.output_name = "duration-menu-output.xlsx".to_owned();
     let config = create_menu_config(&root, &[task]);
-    let input = format!("5\n6\nn\n{}\n", source.display());
+    let input = format!("5\n6\n{}\n", source.display());
     let output = run_menu(&config, &input);
     assert!(
         output.status.success(),

@@ -40,7 +40,42 @@ pub struct ConversionItem {
     pub detail: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula_loss: Option<FormulaLoss>,
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FormulaLoss {
+    pub missing: usize,
+    pub cache_only: usize,
+    pub locations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_copy: Option<PathBuf>,
+}
+
+impl FormulaLoss {
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        let mut loss = error.downcast_ref::<Self>()?.clone();
+        loss.review_copy = crate::review_output::review_copy_path(error).map(Path::to_path_buf);
+        Some(loss)
+    }
+}
+
+impl std::fmt::Display for FormulaLoss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "XLS 转换丢失 {} 个源公式", self.missing)?;
+        if self.cache_only != 0 {
+            write!(f, "，其中 {} 个单元格仅保留缓存值", self.cache_only)?;
+        }
+        write!(f, "；位置 {}", self.locations.join("、"))?;
+        if self.missing > self.locations.len() {
+            write!(f, " 等 {} 处", self.missing)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for FormulaLoss {}
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionRun {
     pub converted: usize,
@@ -235,8 +270,10 @@ fn convert_xls_automatically(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let _review = crate::review_output::ReviewDestinationScope::enter_if_unset(output);
+    let review_notices = crate::review_output::ReviewNoticeScope::defer();
     let mut attempts = Vec::new();
     let mut errors = Vec::new();
+    let mut formula_failure = None;
     #[cfg(any(windows, target_os = "linux"))]
     {
         let start = Instant::now();
@@ -249,11 +286,12 @@ fn convert_xls_automatically(
                     "engine": XLS_LINKED_ENGINE, "status": "succeeded", "elapsed_ms": start.elapsed().as_millis()
                 }]);
                 report["output"] = serde_json::json!(output);
+                review_notices.conversion_succeeded();
                 return Ok(report.to_string());
             }
             Err(error) => {
                 crate::file_commit::verify_planning_snapshot(input, Some(&source_hash))?;
-                record_xls_fallback(&mut attempts, &mut errors, XLS_LINKED_ENGINE, error, start);
+                record_xls_fallback(&mut attempts, &mut errors, &mut formula_failure, XLS_LINKED_ENGINE, error, start);
             }
         }
     }
@@ -276,6 +314,15 @@ fn convert_xls_automatically(
             None => convert_one_with_runtime(input, &candidate, target, engine, runtime),
         }
             .and_then(|detail| {
+                let mut detail: serde_json::Value = serde_json::from_str(&detail)?;
+                if *engine == "aspose" {
+                    detail["source_formula_cells_checked"] = serde_json::json!(
+                        crate::xls_simple_recalc::verify_converted_formula_cells(input, &candidate)
+                            .map_err(|error| crate::review_output::retain_validation_error(
+                                input, &candidate, "xls-formula-preservation", error
+                            ))?
+                    );
+                }
                 if target == "xlsm" && *engine == XLS_SIMPLE_FULL_ENGINE {
                     // The explicit recovery route can produce a static XLSM
                     // shell. Automatic conversion must preserve the VBA project.
@@ -291,30 +338,37 @@ fn convert_xls_automatically(
         let elapsed_ms = start.elapsed().as_millis();
         crate::file_commit::verify_planning_snapshot(input, Some(&source_hash))?;
         match result {
-            Ok(detail) => {
-                let mut report: serde_json::Value = serde_json::from_str(&detail)?;
+            Ok(mut report) => {
                 crate::file_commit::create_target_from_candidate(&candidate, output)?;
                 attempts.push(serde_json::json!({
                     "engine": engine, "status": "succeeded", "elapsed_ms": elapsed_ms
                 }));
                 report["route_attempts"] = serde_json::json!(attempts);
                 report["output"] = serde_json::json!(output);
+                review_notices.conversion_succeeded();
                 return Ok(report.to_string());
             }
             Err(error) => {
-                record_xls_fallback(&mut attempts, &mut errors, engine, error, start);
+                record_xls_fallback(&mut attempts, &mut errors, &mut formula_failure, engine, error, start);
             }
         }
     }
-    if target == "xlsm" {
-        bail!("无法安全保留 VBA，已停止 XLSM 自动转换（{}）", errors.join("；"));
+    let reason = if target == "xlsm" {
+        "无法安全保留 VBA 或公式，已停止 XLSM 自动转换"
+    } else {
+        "XLS 自动转换失败"
+    };
+    let detail = format!("{reason}（{}）", errors.join("；"));
+    match formula_failure {
+        Some(error) => Err(error.context(detail)),
+        None => Err(anyhow!(detail)),
     }
-    bail!("XLS 自动转换失败（{}）", errors.join("；"))
 }
 
 fn record_xls_fallback(
     attempts: &mut Vec<serde_json::Value>,
     errors: &mut Vec<String>,
+    formula_failure: &mut Option<anyhow::Error>,
     engine: &str,
     error: anyhow::Error,
     started: Instant,
@@ -324,6 +378,9 @@ fn record_xls_fallback(
         "engine": engine, "status": "failed", "elapsed_ms": started.elapsed().as_millis(), "reason": reason
     }));
     errors.push(format!("{engine}: {reason}"));
+    if error.is::<FormulaLoss>() {
+        *formula_failure = Some(error);
+    }
 }
 
 /// Convert one file on an existing runtime.
@@ -387,14 +444,23 @@ pub(crate) fn convert_one_with_runtime(
                 .is_some_and(|ext| ext.eq_ignore_ascii_case(&target)),
             "输出文件扩展名必须与目标格式 .{target} 一致"
         );
-        let mut notices = excel_xls_simple::convert_extended_file(input, output)?;
-        match crate::xls_simple_recalc::recalculate_external_formula_caches(output) {
+        let _review = crate::review_output::ReviewDestinationScope::enter_if_unset(output);
+        let source_hash = crate::file_commit::sha256_file(input)?;
+        let candidate = crate::conversion_engine::unique_sibling_conversion_candidate(output, &target)?;
+        let formulas = aspose_rea_biff::read_qualified_criteria_formulas(input)?;
+        let mut notices =
+            excel_xls_simple::convert_extended_file_with_source_formulas(input, &candidate, &formulas)?;
+        let _cleanup = crate::conversion_engine::ConversionCandidateGuard(candidate.clone());
+        match crate::xls_simple_recalc::recalculate_external_formula_caches(&candidate) {
             Ok(report) if !report.recalculated.is_empty() || !report.skipped.is_empty() => {
                 let mut detail = format!(
                     "{XLS_SIMPLE_FULL_LABEL}公式缓存重算：更新 {} 个，未重算 {} 个",
                     report.recalculated.len(),
                     report.skipped.len()
                 );
+                if !report.skipped.is_empty() {
+                    detail.push_str("；未重算的公式已保留，沿用原缓存");
+                }
                 for item in report.skipped.iter().take(5) {
                     detail.push_str("；");
                     detail.push_str(item);
@@ -409,10 +475,19 @@ pub(crate) fn convert_one_with_runtime(
                 "{XLS_SIMPLE_FULL_LABEL}公式缓存重算未完成，保留转换结果中的原缓存：{error:#}"
             )),
         }
+        let candidate_hash = crate::file_commit::sha256_file(&candidate)?;
+        let source_formula_cells_checked =
+            crate::xls_simple_recalc::verify_converted_formula_cells(input, &candidate)
+                .map_err(|error| crate::review_output::retain_validation_error(
+                    input, &candidate, "xls-formula-preservation", error
+                ))?;
+        crate::file_commit::verify_planning_snapshot(input, Some(&source_hash))?;
+        crate::file_commit::create_target_from_validated_candidate(&candidate, output, &candidate_hash)?;
         return Ok(serde_json::json!({
             "engine": XLS_SIMPLE_FULL_ENGINE,
             "status": "converted",
             "notices": notices,
+            "source_formula_cells_checked": source_formula_cells_checked,
         })
         .to_string());
     }
@@ -449,7 +524,7 @@ pub(crate) fn convert_one_with_runtime(
     );
     anyhow::ensure!(
         engine != "lo",
-        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的纯 Rust 转换"
+        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的自动路由或 ASPOSE RUST 转换"
     );
     anyhow::ensure!(
         !xlsx_save_as_normalization || engine != "native",
@@ -483,7 +558,7 @@ pub(crate) fn convert_one_with_runtime(
         );
         anyhow::ensure!(
             !cfg!(target_os = "linux"),
-            "文件后缀为 XLSX、内容为旧版 OLE；确认是 XLS 后将副本扩展名改为 .xls，再用 4-4 的纯 Rust 转换"
+            "文件后缀为 XLSX、内容为旧版 OLE；确认是 XLS 后将副本扩展名改为 .xls，再用 4-4 的自动路由或 ASPOSE RUST 转换"
         );
     }
     if engine == "native" {
@@ -793,7 +868,7 @@ where
     );
     anyhow::ensure!(
         engine != "lo",
-        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的纯 Rust 转换"
+        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的自动路由或 ASPOSE RUST 转换"
     );
     anyhow::ensure!(
         !extended_probe
@@ -808,7 +883,12 @@ where
         "UNSUPPORTED: {XLS_LINKED_LABEL}仅支持 BIFF8 .xls → .xlsx 或 .xlsm"
     );
     if let Some(output_dir) = output_dir {
-        fs::create_dir_all(output_dir)?;
+        fs::create_dir_all(output_dir).with_context(|| {
+            format!(
+                "无法创建转换输出目录「{}」，请检查目录位置和写入权限",
+                crate::run_logging::portable_file_name(output_dir)
+            )
+        })?;
     }
     let mut run = ConversionRun {
         converted: 0,
@@ -830,7 +910,11 @@ where
         feature_id,
         function,
         "input_expansion",
-        "completed",
+        if inputs.is_empty() {
+            "skipped"
+        } else {
+            "completed"
+        },
         0,
         inputs.len(),
         &run,
@@ -838,8 +922,12 @@ where
         Some(expansion_started.elapsed().as_millis()),
         Vec::new(),
         None,
-        None,
-        format!("已发现 {} 个待处理文件。", inputs.len()),
+        inputs.is_empty().then(|| "no_conversion_input".to_owned()),
+        if inputs.is_empty() {
+            "没有找到可转换的文件，请检查所选目录中的文件格式，或直接选择源文件".to_owned()
+        } else {
+            format!("已发现 {} 个待处理文件。", inputs.len())
+        },
     );
     let batch = ConversionBatch {
         inputs: &inputs,
@@ -1012,6 +1100,7 @@ impl ConversionBatch<'_> {
                 status: "failed".into(),
                 detail,
                 notices: Vec::new(),
+                formula_loss: None,
             },
             components: vec!["Rust".to_owned(), "pytools-core::conversion".to_owned()],
             actual_engine: None,
@@ -1149,6 +1238,7 @@ impl ConversionBatch<'_> {
                     },
                     detail,
                     notices,
+                    formula_loss: None,
                 };
                 let action = if same_format_copy {
                     "格式相同，已复制到目标目录。".to_owned()
@@ -1165,13 +1255,19 @@ impl ConversionBatch<'_> {
             }
             Err(error) => {
                 let detail = format!("{error:#}");
-                let error_type = conversion_error_type(&detail);
+                let formula_loss = FormulaLoss::from_error(&error);
+                let error_type = if formula_loss.is_some() {
+                    "formula_preservation_failed"
+                } else {
+                    conversion_error_type(&detail)
+                };
                 let reason = match error_type {
                     "corrupt_xls" => "XLS 文件损坏",
                     "external_engine_required" => "需要外部引擎",
                     "unsupported_format" => "不支持的文件格式",
                     "output_exists" => "输出文件已存在",
                     "output_directory" => "输出目录不可用",
+                    "formula_preservation_failed" => "源公式未保留",
                     _ => "转换失败",
                 };
                 let display_detail = detail.replace(
@@ -1188,6 +1284,7 @@ impl ConversionBatch<'_> {
                     status: "failed".into(),
                     detail,
                     notices: Vec::new(),
+                    formula_loss,
                 };
                 (item, native_engine_for_attempt(&ext, target, engine), Some(error_type), message)
             }

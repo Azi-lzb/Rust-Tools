@@ -82,6 +82,7 @@ mod platform {
         expected_source_hash: Option<&str>,
     ) -> Result<PreparedConversion> {
         let started = Instant::now();
+        let _review = crate::review_output::ReviewDestinationScope::enter_if_unset(output);
         let scratch = TempDirGuard(unique_temp_dir(&env::temp_dir().canonicalize()?)?);
         let source_hash = match expected_source_hash {
             Some(hash) => hash.to_owned(),
@@ -145,6 +146,11 @@ mod platform {
         let publication_started = Instant::now();
         verify_planning_snapshot(&staged_input, Some(&source_hash))?;
         // Validate the final bytes before crossing the fallback boundary.
+        let source_formula_cells_checked =
+            crate::xls_simple_recalc::verify_converted_formula_cells(&staged_input, &candidate)
+                .map_err(|error| crate::review_output::retain_validation_error(
+                    input, &candidate, "xls-formula-preservation", error
+                ))?;
         let validated_sha256 = sha256_file(&candidate)?;
         excel_reader::verify_readable_workbook(&candidate)
             .context("ASPOSE RUST 直连候选无法读回")?;
@@ -154,6 +160,8 @@ mod platform {
             "transport": "in_process",
             "converter_sha256": Value::Null,
             "converter_source_sha256": LINKED_SOURCE_SHA256,
+            "biff8_formula_compatibility_report": 806,
+            "source_formula_cells_checked": source_formula_cells_checked,
             "converter_session_reused": false,
             "vba_preserved": target == "xlsm",
             "corrected_formulas": corrected_formulas,

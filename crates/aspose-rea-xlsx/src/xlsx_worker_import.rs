@@ -622,7 +622,7 @@ fn transfer_cell(
     options: TransferOptions,
     formula_scope: Option<&ImportFormulaScope<'_>>,
 ) -> Result<Option<(XlsxAppendValue, Option<usize>, Option<CellValue>)>> {
-    let mut style = if options.styles {
+    let style = if options.styles && (!options.profile.is_static_print() || cell.is_some()) {
         Some(
             cell.and_then(|node| node.attribute("s"))
                 .map(str::parse::<usize>)
@@ -632,9 +632,6 @@ fn transfer_cell(
     } else {
         None
     };
-    if options.profile.is_static_print() && style == Some(0) {
-        style = None;
-    }
     let mut cache = None;
     let value = if let Some(cell) = cell {
         let formula = child(cell, "f");
@@ -716,6 +713,12 @@ fn transfer_payload(
     types: &SourceTypes<'_, '_>,
     options: TransferOptions,
 ) -> Result<XlsxAppendValue> {
+    if options.profile.is_static_print()
+        && record.formula.is_some()
+        && record.value.as_deref() == Some("")
+    {
+        return Ok(XlsxAppendValue::Literal(CellValue::Blank));
+    }
     let kind = record.value_type.as_deref();
     if let Some(value) = record.value.as_deref().filter(|value| !value.is_empty()) {
         let iso_date = kind == Some("d");

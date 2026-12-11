@@ -586,6 +586,46 @@ fn interactive_dedup_append_repeated_run_filters_existing_target_rows() -> Resul
 }
 
 #[test]
+fn append_batches_source_sheets_without_changing_first_match_order() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let source = root.path().join("source.xlsx");
+    let other = root.path().join("other.xlsx");
+    let target = root.path().join("target.xlsx");
+    for (path, sheets) in [
+        (&source, vec![("First", vec![("A", 10)]), ("Last", vec![("Z", 99), ("M", 30)])]),
+        (&other, vec![("Other", vec![("Z", 20)])]),
+    ] {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        for (name, rows) in sheets {
+            let sheet = book.add_worksheet();
+            sheet.set_name(name)?.write_string(0, 0, "ID")?.write_string(0, 1, "Amount")?;
+            for (index, (key, amount)) in rows.into_iter().enumerate() {
+                sheet.write_string(index as u32 + 1, 0, key)?.write_number(index as u32 + 1, 1, amount as f64)?;
+            }
+        }
+        book.save(path)?;
+    }
+    let tasks = [(&source, "First"), (&other, "Other"), (&source, "Missing"), (&source, "Last")]
+        .into_iter().enumerate().map(|(index, (path, name))| pytools_core::config::DedupTask {
+            config_sheet_name: "Dedup".into(), row_no: index + 2, enabled: true,
+            task_name: name.into(), source_wb: Some(path.clone()), source_ws: name.into(),
+            key_cols: vec![1], target_wb: Some(target.clone()), target_ws: "Result".into(),
+            write_mode: "append".into(),
+        }).collect::<Vec<_>>();
+    let plans = pytools_core::dedup_ops::build_append_by_config_plans(&tasks, root.path())?;
+    let plan = &plans[0];
+    assert_eq!((plan.appended_rows, plan.duplicate_rows_filtered, plan.task_skipped), (3, 1, 1));
+    let saved = pytools_core::dedup_ops::write_new_append_candidate(plan)?;
+    let output = excel_reader::read_workbook(saved)?;
+    let results = &output.sheets[0].values;
+    assert_eq!(results["A2"]["value"], "A");
+    assert_eq!(results["A3"]["value"], "Z");
+    assert_eq!(results["B3"]["value"], 20.0);
+    assert_eq!(results["A4"]["value"], "M");
+    Ok(())
+}
+
+#[test]
 fn interactive_dedup_append_reports_each_config_row_once_for_a_shared_target() -> Result<()> {
     let root = TestDirectory::new()?;
     let config = create_append_menu_config(
@@ -729,6 +769,35 @@ fn interactive_dedup_append_auto_uses_linked_engine_without_worker_or_python() -
     assert_eq!(fs::read(&source)?, source_before);
     let book = read_workbook(&target)?;
     assert_eq!(book.sheets[0].values["C3"]["value"], 30.0);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn dedup_append_auto_keeps_conditional_formatting_and_checks_its_sheet() -> Result<()> {
+    for (rules_sheet, expected_engine) in [("Summary", "aspose_rust"), ("Append", "openpyxl_worker")] {
+        let root = TestDirectory::new()?;
+        let config = create_dedup_config(root.path())?;
+        let source = root.path().join("source.xlsx");
+        let target = root.path().join("target.xlsx");
+        create_duplicate_source(&source)?;
+        create_initial_target_with_conditional_format(&target, Some(rules_sheet))?;
+        let before = read_workbook(&target)?;
+        let rules_before = &before.sheets.iter().find(|sheet| sheet.name == rules_sheet)
+            .context("test sheet missing before append")?.conditional_formatting;
+        assert_eq!(rules_before.len(), 1);
+
+        let output = run_menu_with_view(&config, "2\n3\n1\n0\n", "developer")?;
+        let report = output_json(&output)?;
+        assert!(output.status.success());
+        assert_eq!(report[0]["status"], "succeeded", "{report}");
+        assert_eq!(report[0]["execution_result"]["engine"], expected_engine);
+        assert_eq!(report[0]["appended_rows"], 1);
+        let after = read_workbook(&target)?;
+        let rules_after = &after.sheets.iter().find(|sheet| sheet.name == rules_sheet)
+            .context("test sheet missing after append")?.conditional_formatting;
+        assert_eq!(rules_after, rules_before);
+    }
     Ok(())
 }
 
@@ -1416,6 +1485,10 @@ fn create_duplicate_source_with_formula(path: &Path) -> Result<()> {
 }
 
 fn create_initial_target(path: &Path) -> Result<()> {
+    create_initial_target_with_conditional_format(path, None)
+}
+
+fn create_initial_target_with_conditional_format(path: &Path, rules_sheet: Option<&str>) -> Result<()> {
     let mut workbook = rust_xlsxwriter::Workbook::new();
     let sheet = workbook.add_worksheet();
     sheet.set_name("Append")?;
@@ -1425,6 +1498,15 @@ fn create_initial_target(path: &Path) -> Result<()> {
     sheet.write_string(1, 0, "A")?;
     sheet.write_string(1, 1, "A")?;
     sheet.write_number(1, 2, 99.0)?;
+    if let Some(name) = rules_sheet {
+        let sheet = if name == "Append" {
+            workbook.worksheet_from_name(name)?
+        } else {
+            workbook.add_worksheet().set_name(name)?
+        };
+        let rule = rust_xlsxwriter::ConditionalFormatFormula::new().set_rule("=C2>0");
+        sheet.add_conditional_format(1, 2, 10, 2, &rule)?;
+    }
     workbook.save(path)?;
     Ok(())
 }

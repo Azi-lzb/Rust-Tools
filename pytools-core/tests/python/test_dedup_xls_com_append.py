@@ -58,6 +58,8 @@ class XlsAppend(unittest.TestCase):
         sheet.append(self.headers)
         sheet.append(["00123", 20.5, True, None, "=B2+5", datetime.datetime(2026, 11, 18), "=literal"])
         sheet["G2"].data_type = "s"
+        sheet["H2"] = "007"
+        sheet["P2"], sheet["Q2"] = 25, 30.5
         sheet["AA2"] = "far column"
         sheet.append(["old-2", 333])
         source.save(self.source)
@@ -105,6 +107,8 @@ class XlsAppend(unittest.TestCase):
             self.assertEqual(sheet.Range("F13").Value2, 46344)
             self.assertEqual(sheet.Range("G13").Value2, "=literal")
             self.assertFalse(sheet.Range("G13").HasFormula)
+            self.assertEqual(sheet.Range("H13").Value2, "007")
+            self.assertEqual(sheet.Range("P13:Q13").Value2[0], (25, 30.5))
             self.assertEqual(sheet.Range("AA13").Value2, "far column")
         finally:
             book.Close(False)

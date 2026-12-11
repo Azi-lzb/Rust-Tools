@@ -7,18 +7,19 @@
 use crate::config::ExtractTask;
 use crate::file_commit::{sha256_file, verify_planning_snapshot};
 use crate::summary_ops::{
-    PendingErrorCell, SummaryProgress, SummaryRunEvent, excel_error_value,
-    is_openpyxl_timedelta_format, iso_duration_serial, patch_error_cells,
+    excel_error_value, is_openpyxl_timedelta_format, iso_duration_serial, patch_error_cells,
+    PendingErrorCell, SummaryProgress, SummaryRunEvent,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use chrono::{Datelike, Local, NaiveDateTime, Timelike};
 use excel_editor::{
-    EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode, WorkbookFormat,
-    inspect_xlsx_profile,
+    inspect_xlsx_profile, EditOperation, ExcelEditPlan, PreservationRequirement, RangeStyleMode,
+    WorkbookFormat,
 };
 use excel_reader::{
-    CellNumberFormatRequest, CellValue, SheetValues, read_value_columns_with_iso_dates,
-    read_workbook, read_xlsx_cell_number_formats, read_xlsx_worksheet_extents,
+    read_value_columns_with_iso_dates, read_workbook, read_workbook_sheets,
+    read_xlsx_cell_number_formats, read_xlsx_worksheet_extents, CellNumberFormatRequest, CellValue,
+    SheetValues,
 };
 use excel_writer::{ExcelDateTime, Format, Workbook};
 use serde::Serialize;
@@ -725,6 +726,10 @@ where
         None,
     );
 
+    let configured_output_keys = tasks
+        .iter()
+        .map(|task| normalized_path_key(&output_path_for_task(task, output_dir, default_name)))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
     let mut output_indexes = BTreeMap::<String, usize>::new();
     let mut outputs = Vec::<PendingWorkbook>::new();
     let fallback_time = Local::now().format("%H%M%S").to_string();
@@ -864,19 +869,26 @@ where
             );
         }
         let extracted_sheets_before = result.extracted_sheets;
-        let has_matching_full_sheet_task = keep_full_sheet_style && tasks.iter().any(|task| {
-            is_full_sheet_task(task)
-                && workbook_matches(&source_file_name, task)
-                && !name_matches_exclude(&source_file_name, &task.exclude_keywords)
-                && !find_matched_sheets_for_task(&sheet_names, &task.sheet_keywords, &task.exclude_keywords).is_empty()
-        });
-        let source_has_ooxml_sheets = source_path
-            .extension()
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("xlsx") || extension.eq_ignore_ascii_case("xlsm")
+        let has_matching_full_sheet_task = keep_full_sheet_style
+            && tasks.iter().any(|task| {
+                is_full_sheet_task(task)
+                    && workbook_matches(&source_file_name, task)
+                    && !name_matches_exclude(&source_file_name, &task.exclude_keywords)
+                    && !find_matched_sheets_for_task(
+                        &sheet_names,
+                        &task.sheet_keywords,
+                        &task.exclude_keywords,
+                    )
+                    .is_empty()
             });
+        let source_has_ooxml_sheets = source_path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("xlsx") || extension.eq_ignore_ascii_case("xlsm")
+        });
         if has_matching_full_sheet_task && !source_has_ooxml_sheets {
-            bail!("保留整表样式需要 XLSX 或 XLSM，请先转换 {}", source_path.display());
+            bail!(
+                "保留整表样式需要 XLSX 或 XLSM，请先转换 {}",
+                source_path.display()
+            );
         }
         if has_matching_full_sheet_task {
             let extents = read_xlsx_worksheet_extents(source_path).with_context(|| {
@@ -908,17 +920,24 @@ where
             }
         }
 
+        let mut applicable_rows = Vec::new();
+        let mut excluded_rows = Vec::new();
+        let mut found_matching_sheet = false;
         for task in tasks {
-            if !workbook_matches(&source_file_name, task)
-                || name_matches_exclude(&source_file_name, &task.exclude_keywords)
-            {
+            if !workbook_matches(&source_file_name, task) {
                 continue;
             }
+            if name_matches_exclude(&source_file_name, &task.exclude_keywords) {
+                excluded_rows.push(task.row_no.to_string());
+                continue;
+            }
+            applicable_rows.push(task.row_no.to_string());
             let matched_indexes = find_matched_sheets_for_task(
                 &sheet_names,
                 &task.sheet_keywords,
                 &task.exclude_keywords,
             );
+            found_matching_sheet |= !matched_indexes.is_empty();
             for sheet_index in matched_indexes {
                 let source_sheet = &sparse_sheets[sheet_index];
                 emitter.progress.current_sheet = Some(source_sheet.name.clone());
@@ -953,6 +972,19 @@ where
                     let values = compact(&values);
                     if values.is_empty() {
                         emitter.progress.sheets_skipped += 1;
+                        emitter.emit(
+                            "area_extract",
+                            "warning",
+                            format!(
+                                "配置行 {} 的提取区域「{}」没有可提取的数据，已跳过该工作表",
+                                task.row_no, task.area_spec
+                            ),
+                            Some(source_path),
+                            Some(source_started.elapsed()),
+                            &["pytools-core"],
+                            None,
+                            Some("empty_extraction_area"),
+                        );
                         continue;
                     }
                     Some(values)
@@ -1021,12 +1053,62 @@ where
                         index
                     }
                 };
-                let pending = &mut outputs[output_index];
                 let target_sheet = if task.target_sheet.trim().is_empty() {
                     source_sheet.name.as_str()
                 } else {
                     task.target_sheet.trim()
                 };
+                let base_sheet_name = sanitize_sheet_name(target_sheet).to_lowercase();
+                let output_index = if append_existing
+                    && outputs[output_index]
+                        .sheet_names
+                        .iter()
+                        .any(|name| name.to_lowercase() == base_sheet_name)
+                {
+                    let path = &outputs[output_index].path;
+                    let stem = path
+                        .file_stem()
+                        .context("extraction output has no file name")?
+                        .to_string_lossy();
+                    let mut suffix = 2;
+                    let (path, key) = loop {
+                        let candidate = path.with_file_name(format!("{stem}_{suffix}.xlsx"));
+                        let key = normalized_path_key(&candidate)?;
+                        if !candidate.try_exists()?
+                            && !output_indexes.contains_key(&key)
+                            && !configured_output_keys.contains(&key)
+                        {
+                            break (candidate, key);
+                        }
+                        suffix += 1;
+                    };
+                    let index = outputs.len();
+                    output_indexes.insert(key, index);
+                    emitter.emit(
+                        "output_name_collision",
+                        "info",
+                        "目标工作表重名，提取结果将写入带后缀的新工作簿",
+                        Some(&path),
+                        None,
+                        &["pytools-core", "filesystem"],
+                        None,
+                        None,
+                    );
+                    outputs.push(PendingWorkbook {
+                        path,
+                        existing_sha256: None,
+                        workbook: Workbook::new(),
+                        sheets: Vec::new(),
+                        sheet_names: Vec::new(),
+                        existing_sheet_names: Vec::new(),
+                        import_operations: Vec::new(),
+                        error_cells: Vec::new(),
+                    });
+                    index
+                } else {
+                    output_index
+                };
+                let pending = &mut outputs[output_index];
                 let sheet_name =
                     unique_sheet_name(&pending.sheet_names, target_sheet, &fallback_time);
                 let worksheet = pending.workbook.add_worksheet();
@@ -1140,25 +1222,51 @@ where
         emitter.progress.completed_files = source_index + 1;
         emitter.progress.failed_files = result.failed_files;
         emitter.progress.processed_sheets = result.extracted_sheets;
+        let added_sheets = result.extracted_sheets - extracted_sheets_before;
+        let (status, message, error_type) = if added_sheets > 0 {
+            (
+                "succeeded",
+                format!("源工作簿数据提取完成，本文件新增 {added_sheets} 张提取工作表"),
+                None,
+            )
+        } else {
+            let reason = if found_matching_sheet {
+                "匹配的工作表未提取到数据，请查看上方配置行与区域提示".to_owned()
+            } else if !applicable_rows.is_empty() {
+                format!(
+                    "配置行 {} 没有匹配的工作表，请检查工作表关键词和排除词",
+                    applicable_rows.join("、")
+                )
+            } else if !excluded_rows.is_empty() {
+                format!("工作簿名命中配置行 {} 的排除词", excluded_rows.join("、"))
+            } else {
+                "工作簿名未命中任何启用配置的工作簿关键词".to_owned()
+            };
+            (
+                "skipped",
+                format!("跳过源工作簿：{reason}"),
+                Some("no_extraction_match"),
+            )
+        };
         emitter.emit(
             "source_extract",
-            "succeeded",
-            format!(
-                "源工作簿数据提取完成，本文件新增 {} 张提取工作表",
-                result.extracted_sheets - extracted_sheets_before
-            ),
+            status,
+            message,
             Some(source_path),
             Some(source_started.elapsed()),
             &["pytools-core"],
             None,
-            None,
+            error_type,
         );
     }
 
     let mut staged = Vec::<StagedWorkbook>::new();
     let mut temporary_files = Vec::<PathBuf>::new();
     let stage_result = (|| -> Result<()> {
-        for pending in &mut outputs {
+        for pending in outputs
+            .iter_mut()
+            .filter(|pending| !pending.sheets.is_empty())
+        {
             let output_started = Instant::now();
             emitter.emit(
                 "output_write",
@@ -1405,12 +1513,13 @@ where
                                 profile.clone()
                             } else {
                                 let profile =
-                                    excel_editor::inspect_import_source_profile(source_workbook).with_context(|| {
-                                        format!(
-                                            "inventory full-sheet extraction source {}",
-                                            source_workbook.display()
-                                        )
-                                    })?;
+                                    excel_editor::inspect_import_source_profile(source_workbook)
+                                        .with_context(|| {
+                                            format!(
+                                                "inventory full-sheet extraction source {}",
+                                                source_workbook.display()
+                                            )
+                                        })?;
                                 imported_source_profiles.insert(source_key, profile.clone());
                                 profile
                             };
@@ -2280,8 +2389,26 @@ fn validate_full_sheet_imports(operations: &[EditOperation], output: &Path) -> R
             .collect::<Vec<_>>();
         return crate::result_validation::check_saved_sheets(&expected, output);
     }
-    let output_dump = read_workbook(output)
+    let mut source_sheets = BTreeMap::<&Path, BTreeSet<&str>>::new();
+    let mut target_sheets = BTreeSet::new();
+    for operation in operations {
+        if let EditOperation::ImportRange {
+            source_workbook,
+            source_sheet,
+            target_sheet,
+            ..
+        } = operation
+        {
+            source_sheets
+                .entry(source_workbook)
+                .or_default()
+                .insert(source_sheet);
+            target_sheets.insert(target_sheet.as_str());
+        }
+    }
+    let output_dump = read_workbook_sheets(output, &target_sheets)
         .with_context(|| format!("reopen full-sheet candidate {}", output.display()))?;
+    let mut source_dumps = BTreeMap::new();
     for operation in operations {
         let EditOperation::ImportRange {
             source_workbook,
@@ -2304,8 +2431,15 @@ fn validate_full_sheet_imports(operations: &[EditOperation], output: &Path) -> R
             !copy_comments,
             "ordinary full-sheet extraction must not copy comments"
         );
-        let source_dump = read_workbook(source_workbook)
-            .with_context(|| format!("reopen extraction source {}", source_workbook.display()))?;
+        let source_dump = match source_dumps.entry(source_workbook.as_path()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                read_workbook_sheets(source_workbook, &source_sheets[source_workbook.as_path()])
+                    .with_context(|| {
+                        format!("reopen extraction source {}", source_workbook.display())
+                    })?,
+            ),
+        };
         let source = source_dump
             .sheets
             .iter()
@@ -2316,16 +2450,23 @@ fn validate_full_sheet_imports(operations: &[EditOperation], output: &Path) -> R
             .iter()
             .find(|sheet| sheet.name == *target_sheet)
             .with_context(|| format!("extracted worksheet {target_sheet:?} is missing"))?;
-        ensure!(
-            source.values.len() == target.values.len()
-                && source.values.iter().all(|(address, value)| {
-                    target
-                        .values
-                        .get(address)
-                        .is_some_and(|target_value| cell_values_match(value, target_value))
-                }),
-            "full-sheet extraction changed stored values or cell types in {source_sheet:?}"
-        );
+        for (address, value) in &source.values {
+            ensure!(
+                target
+                    .values
+                    .get(address)
+                    .is_some_and(|actual| cell_values_match(value, actual)),
+                "整表提取后单元格值或类型不一致：源 {source_sheet}!{address}，目标 {target_sheet}!{address}"
+            );
+        }
+        if source.values.len() != target.values.len() {
+            let address = target
+                .values
+                .keys()
+                .find(|address| !source.values.contains_key(*address))
+                .context("整表提取后非空单元格数量不一致")?;
+            bail!("整表提取后出现意外的非空单元格：{target_sheet}!{address}");
+        }
         ensure!(
             target.formulas.is_empty(),
             "full-sheet extraction unexpectedly retained formula text in {target_sheet:?}"
@@ -2369,6 +2510,10 @@ fn cell_values_match(source: &Value, target: &Value) -> bool {
         | (CellValue::DurationIso(left), CellValue::DurationIso(right))
         | (CellValue::Error(left), CellValue::Error(right)) => left == right,
         (CellValue::Integer(left), CellValue::Integer(right)) => left == right,
+        (CellValue::Integer(integer), CellValue::Number(number))
+        | (CellValue::Number(number), CellValue::Integer(integer)) => {
+            number.is_finite() && number.fract() == 0.0 && number as i128 == i128::from(integer)
+        }
         (CellValue::Boolean(left), CellValue::Boolean(right)) => left == right,
         (CellValue::Empty, CellValue::Empty) => true,
         _ => false,
@@ -2494,7 +2639,11 @@ fn column_number(letters: &str) -> usize {
             .saturating_mul(26)
             .saturating_add((letter.to_ascii_uppercase() - b'A' + 1) as usize)
     });
-    if column > 18_278 { 0 } else { column }
+    if column > 18_278 {
+        0
+    } else {
+        column
+    }
 }
 
 fn ordered<T: Ord>(left: T, right: T) -> (T, T) {
@@ -2518,6 +2667,24 @@ fn bounded_range(start: usize, end: usize, max: usize) -> Vec<usize> {
 #[cfg(test)]
 mod merged_child_values_tests {
     use super::*;
+
+    #[test]
+    fn full_sheet_values_allow_equivalent_numeric_storage_only() {
+        use serde_json::json;
+        let integer = json!({"type":"integer", "value":1});
+        let number = json!({"type":"number", "value":1.0});
+        assert!(cell_values_match(&integer, &number));
+        assert!(cell_values_match(&number, &integer));
+        assert!(!cell_values_match(
+            &json!({"type":"string", "value":"001"}),
+            &number
+        ));
+        assert!(!cell_values_match(&integer, &json!({"type":"empty"})));
+        assert!(!cell_values_match(
+            &json!({"type":"integer", "value":9_007_199_254_740_993_i64}),
+            &json!({"type":"number", "value":9_007_199_254_740_992.0})
+        ));
+    }
 
     #[test]
     fn suppresses_stored_values_in_merged_children_but_keeps_anchor() -> Result<()> {

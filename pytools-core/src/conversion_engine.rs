@@ -746,8 +746,7 @@ impl ConversionRuntime {
         }
     }
 
-    /// Apply PyCode's 5-4 COM header algorithm to an isolated legacy `.xls`
-    /// candidate through Excel/WPS COM.
+    /// Read the layout of a staged 3-1 source without recalculating the original.
     pub(crate) fn extract_static_print_layout(
         &mut self,
         source: &Path,
@@ -2507,7 +2506,7 @@ pub(crate) fn run_fidelity_conversion_with_runtime(
     );
     ensure!(
         engine != "lo",
-        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的纯 Rust 转换"
+        "LibreOffice 不用于格式转换；XLS 请使用 4-4 的自动路由或 ASPOSE RUST 转换"
     );
     ensure!(
         input.is_file(),
@@ -2627,6 +2626,7 @@ pub(crate) fn run_fidelity_conversion_with_runtime(
     if target == "xlsx" {
         crate::conversion::patch_full_calc_on_load(&candidate)?;
     }
+    let _review = crate::review_output::ReviewDestinationScope::enter_if_unset(output);
     let validation = validate_conversion(
         input,
         &candidate,
@@ -2905,6 +2905,15 @@ fn validate_conversion(
                 engine == "pywin32" && verified,
                 "pywin32 external validation evidence is invalid for this conversion"
             );
+            if source_ext == "xls" && source_file_format == Some(56) {
+                let mut validation = validation.clone();
+                let checked = crate::xls_simple_recalc::verify_converted_formula_cells(input, output)
+                    .map_err(|error| crate::review_output::retain_validation_error(
+                        input, output, "xls-formula-preservation", error
+                    ))?;
+                validation["source_formula_cells_checked"] = serde_json::json!(checked);
+                return Ok(validation.to_string());
+            }
             return serde_json::to_string(validation)
                 .context("encode pywin32 Excel preservation validation");
         }
@@ -3172,7 +3181,7 @@ pub(crate) fn unique_temp_dir(parent: &Path) -> Result<PathBuf> {
     bail!("cannot allocate conversion work directory")
 }
 
-fn unique_sibling_conversion_candidate(output: &Path, target: &str) -> Result<PathBuf> {
+pub(crate) fn unique_sibling_conversion_candidate(output: &Path, target: &str) -> Result<PathBuf> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     for index in 0..100 {
@@ -3187,7 +3196,7 @@ fn unique_sibling_conversion_candidate(output: &Path, target: &str) -> Result<Pa
     bail!("cannot allocate sibling conversion candidate")
 }
 
-struct ConversionCandidateGuard(PathBuf);
+pub(crate) struct ConversionCandidateGuard(pub(crate) PathBuf);
 
 impl Drop for ConversionCandidateGuard {
     fn drop(&mut self) {

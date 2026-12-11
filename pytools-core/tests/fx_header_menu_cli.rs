@@ -76,6 +76,10 @@ fn user_fx_header_batch_reports_committed_workbooks_without_success_names() -> R
     );
     let terminal = String::from_utf8_lossy(&output.stderr);
     assert!(terminal.contains("已修改：18 个工作簿"), "{terminal}");
+    let total = terminal.lines().find(|line| line.contains("修改外汇工作表页眉总计"))
+        .expect("FX header terminal total missing");
+    assert!(total.contains("修改页眉工作表数=18 "), "{total}");
+    assert!(!total.contains("已更新单元格数"), "{total}");
     for internal in [
         "private-fx-",
         "[处理中]",

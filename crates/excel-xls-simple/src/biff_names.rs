@@ -6,6 +6,49 @@ use std::collections::{BTreeMap, BTreeSet};
 // The pinned Calamine token table decodes 480 as native IFERROR.
 pub const IFERROR_INDEX: u16 = 480;
 
+/// BIFF8 future-function selectors verified against native XLSX output.
+pub(super) fn future_function_xlsx_name(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "_xlfn.IFERROR" => "IFERROR",
+        "_xlfn.SUMIFS" => "SUMIFS",
+        "_xlfn.COUNTIFS" => "COUNTIFS",
+        "_xlfn.IFNA" => "_xlfn.IFNA",
+        "_xlfn.AGGREGATE" => "_xlfn.AGGREGATE",
+        "_xlfn.TEXTJOIN" => "_xlfn.TEXTJOIN",
+        "_xlfn.XLOOKUP" => "_xlfn.XLOOKUP",
+        "_xlfn._xlws.FILTER" => "_xlfn._xlws.FILTER",
+        _ => return None,
+    })
+}
+
+pub(super) fn validation_future_function(raw: &[u8]) -> Option<String> {
+    if raw.len() < 17
+        || !matches!(word(raw), 0x0001 | 0x000b | 0x038b)
+        || raw[2] != 0
+        || raw[4..14] != [2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        || raw[14] > 1
+        || raw.len() != 17 + usize::from(raw[3]) * (1 + usize::from(raw[14]))
+        || !raw.ends_with(&[0x1c, 0x1d])
+    {
+        return None;
+    }
+    let label = unicode(&raw[15..], usize::from(raw[3]), raw[14]).ok()?;
+    future_function_xlsx_name(&label)?;
+    Some(label)
+}
+
+pub(super) fn future_function_arity(label: &str, args: u8) -> bool {
+    match label {
+        "_xlfn.IFERROR" | "_xlfn.IFNA" => args == 2,
+        "_xlfn.SUMIFS" => args >= 3 && args % 2 == 1,
+        "_xlfn.COUNTIFS" => args >= 2 && args % 2 == 0,
+        "_xlfn.AGGREGATE" | "_xlfn.TEXTJOIN" => args >= 3,
+        "_xlfn.XLOOKUP" => (3..=6).contains(&args),
+        "_xlfn._xlws.FILTER" => (2..=3).contains(&args),
+        _ => false,
+    }
+}
+
 pub struct DefinedName {
     pub name: String,
     pub scope: Option<usize>,

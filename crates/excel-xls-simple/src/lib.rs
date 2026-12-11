@@ -49,12 +49,21 @@ use std::path::Path;
 
 /// Converts one BIFF8 workbook into a new XLSX and returns conversion notices.
 pub fn convert_file(source: &Path, output: &Path) -> Result<Vec<String>> {
-    convert_with_profile(source, output, false)
+    convert_with_profile(source, output, false, &BTreeMap::new())
 }
 
 /// Converts with the extended BIFF8 profile, preserving supported VBA in XLSM.
 pub fn convert_extended_file(source: &Path, output: &Path) -> Result<Vec<String>> {
-    convert_with_profile(source, output, true)
+    convert_extended_file_with_source_formulas(source, output, &BTreeMap::new())
+}
+
+/// Source-verified formula text to use for the corresponding BIFF Formula records.
+pub type SourceFormulaOverrides = BTreeMap<String, BTreeMap<(u32, u32), String>>;
+
+pub fn convert_extended_file_with_source_formulas(
+    source: &Path, output: &Path, formulas: &SourceFormulaOverrides,
+) -> Result<Vec<String>> {
+    convert_with_profile(source, output, true, formulas)
 }
 
 /// Restore validated BIFF8 table definitions to a private conversion candidate.
@@ -115,6 +124,11 @@ pub struct VbaConversionSheet {
     pub comments: BTreeMap<String, String>,
 }
 
+/// Read BIFF8 notes independently of the converted workbook.
+pub fn read_biff8_comments(source: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    biff::read_comment_texts(&fs::read(source)?)
+}
+
 /// Decode formulas from the source BIFF8 inventory, including shared members
 /// expanded in a private reader copy.
 pub fn read_biff8_formulas(
@@ -138,6 +152,76 @@ pub fn read_biff8_formulas(
             ))
         })
         .collect()
+}
+
+pub struct Biff8FormulaValidation {
+    pub formulas: BTreeMap<String, BTreeMap<String, String>>,
+    pub array_ranges: BTreeMap<String, Vec<String>>,
+}
+
+/// Read the source formula inventory for validating a BIFF8-to-OOXML SaveAs.
+/// Array result cells are represented by their verified range and anchor.
+pub fn read_biff8_formula_validation(
+    source: &Path,
+    workbook: &Path,
+) -> Result<Biff8FormulaValidation> {
+    read_biff8_formula_validation_with_source_formulas(source, workbook, &BTreeMap::new())
+}
+
+pub fn read_biff8_formula_validation_with_source_formulas(
+    source: &Path, workbook: &Path, overrides: &SourceFormulaOverrides,
+) -> Result<Biff8FormulaValidation> {
+    let bytes = fs::read(source)?;
+    let prepared = biff::prepare_formula_validation(&bytes, |link| {
+        ooxml_links::resolved_target(link, source, workbook, true)
+    })?;
+    let mut reader = Xls::new(Cursor::new(
+        prepared.decoding_copy.as_deref().unwrap_or(&bytes),
+    ))?;
+    let mut formulas = BTreeMap::new();
+    let mut array_ranges = BTreeMap::new();
+    for sheet in &prepared.sheets {
+        let mut array_members = BTreeSet::new();
+        let mut ranges = Vec::new();
+        for (&anchor, group) in &sheet.formulas.groups {
+            if group.is_array() {
+                ranges.push(group.range.address());
+                array_members.extend(group.range.positions().filter(|&cell| cell != anchor));
+            }
+        }
+        if !ranges.is_empty() {
+            array_ranges.insert(sheet.name.clone(), ranges);
+        }
+        let decoded = reader.worksheet_formula(&sheet.name)?;
+        let mut inventory = BTreeMap::new();
+        for &(row, col) in sheet.formulas.all.difference(&array_members) {
+            let address = row_col_to_cell(row, col as u16);
+            if let Some(formula) = overrides.get(&sheet.name).and_then(|cells| cells.get(&(row, col))) {
+                inventory.insert(address, formula.clone());
+                continue;
+            }
+            let literal = sheet.formulas.groups.get(&(row, col)).and_then(|group| {
+                match &group.kind {
+                    formula_groups::GroupKind::Array { literal } => literal.as_deref(),
+                    _ => None,
+                }
+            });
+            let formula = literal.or_else(|| decoded.get_value((row, col)).map(String::as_str))
+                .filter(|text| !text.trim().is_empty() && !sheet.formulas.omitted.contains(&(row, col)))
+                .with_context(|| format!("无法核验源 XLS 公式：{}!{address}", sheet.name))?;
+            let formula = match formula.strip_prefix("User(").and_then(|args| args.split_once(',')) {
+                Some((label, args)) => {
+                    let name = biff_names::future_function_xlsx_name(label)
+                        .with_context(|| format!("无法核验源 XLS 扩展函数：{}!{address}", sheet.name))?;
+                    format!("{name}({args}")
+                }
+                None => formula.to_owned(),
+            };
+            inventory.insert(address, formula);
+        }
+        formulas.insert(sheet.name.clone(), inventory);
+    }
+    Ok(Biff8FormulaValidation { formulas, array_ranges })
 }
 
 /// Restore all source VBA streams in a native XLSM candidate after checking
@@ -277,16 +361,17 @@ pub fn reject_truncated_rk(source: &Path) -> Result<()> {
     Ok(())
 }
 
-fn convert_with_profile(source: &Path, output: &Path, extended: bool) -> Result<Vec<String>> {
+fn convert_with_profile(source: &Path, output: &Path, extended: bool, overrides: &SourceFormulaOverrides) -> Result<Vec<String>> {
     if !extended {
         require_extension(output, "xlsx")?;
     }
     require_extension(source, "xls")?;
-    let (result, notices) = convert(
+    let (result, notices) = convert_with_source_formulas(
         &fs::read(source).with_context(|| source.display().to_string())?,
         source,
         output,
         extended,
+        overrides,
     )
     .with_context(|| source.display().to_string())?;
     if extended {
@@ -313,18 +398,24 @@ fn require_extension(path: &Path, extension: &str) -> Result<()> {
     Ok(())
 }
 
-fn convert(
+#[cfg(test)]
+fn convert(bytes: &[u8], source_path: &Path, output_path: &Path, extended: bool) -> Result<(Vec<u8>, Vec<String>)> {
+    convert_with_source_formulas(bytes, source_path, output_path, extended, &BTreeMap::new())
+}
+
+fn convert_with_source_formulas(
     bytes: &[u8],
     source_path: &Path,
     output_path: &Path,
     extended: bool,
+    overrides: &SourceFormulaOverrides,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let prepared = biff::prepare(bytes, extended, |link| {
         ooxml_links::resolved_target(link, source_path, output_path, extended)
     });
     let mut prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(error) if extended => {
+        Err(error) if extended && overrides.is_empty() => {
             // Keep the BIFF8/encryption and macro-format gates even on recovery.
             let mut container = cfb::CompoundFile::open(Cursor::new(bytes))?;
             let extension = biff::output_extension(&mut container)?;
@@ -358,8 +449,8 @@ fn convert(
             },
         )?;
     }
-    match convert_prepared(bytes, source_path, output_path, extended, &mut prepared) {
-        Err(error) if extended => recovery::value_copy(
+    match convert_prepared(bytes, source_path, output_path, extended, &mut prepared, overrides) {
+        Err(error) if extended && overrides.is_empty() => recovery::value_copy(
             bytes,
             prepared.decoding_copy.as_deref(),
             prepared.macro_enabled,
@@ -375,7 +466,17 @@ fn convert_prepared(
     output_path: &Path,
     extended: bool,
     prepared: &mut biff::Prepared,
+    overrides: &SourceFormulaOverrides,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    if !overrides.is_empty() {
+        let restored: BTreeSet<_> = overrides.iter().flat_map(|(sheet, cells)| {
+            cells.keys().map(move |&(row, col)| format!("{sheet}!{}", row_col_to_cell(row, col as u16)))
+        }).collect();
+        prepared.omitted.retain(|notice| {
+            !notice.split_once(" 的公式未迁移，仅保留可读取的原缓存：")
+                .is_some_and(|(cell, _)| restored.contains(cell))
+        });
+    }
     for sheet in &mut prepared.sheets {
         sheet
             .layout
@@ -583,6 +684,14 @@ fn convert_prepared(
                     .map(move |(r, c, formula)| (absolute(row, col, r, c), formula))
             })
             .collect::<BTreeMap<_, _>>();
+        let verified_formulas = overrides.get(&original.name);
+        if let Some(verified_formulas) = verified_formulas {
+            for (&(row, col), formula) in verified_formulas {
+                ensure!(original.formulas.all.contains(&(row, col)),
+                    "source-verified formula missing from {} BIFF inventory", original.name);
+                decoded_formulas.insert((row, col), formula);
+            }
+        }
         // Keep the worksheet value map intact. Removing only the formula-map
         // entry lets the ordinary cell writer emit its readable saved cache.
         reconcile_decoded_formula_inventory(
@@ -599,6 +708,9 @@ fn convert_prepared(
         );
         if extended {
             for &position in &original.formulas.all {
+                if verified_formulas.is_some_and(|formulas| formulas.contains_key(&position)) {
+                    continue;
+                }
                 if original.formulas.omitted.contains(&position) {
                     decoded_formulas.remove(&position);
                     continue;

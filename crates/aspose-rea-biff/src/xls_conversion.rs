@@ -318,6 +318,7 @@ pub fn convert_xls_to_xlsx(
     let mut column_width_patches: Vec<(String, u32, f64)> = Vec::new();
     let mut error_patches: Vec<(String, String, String)> = Vec::new();
     let mut formula_cache_patches: Vec<(String, String, CellValue)> = Vec::new();
+    let mut scalar_xlookups: BTreeMap<String, Vec<(crate::CellCoord, String)>> = BTreeMap::new();
     let mut merge_patches = Vec::new();
 
     for (sheet_index, sheet_name) in sheet_names.iter().enumerate() {
@@ -535,11 +536,30 @@ pub fn convert_xls_to_xlsx(
                     row,
                     col,
                 );
+                // XlsxWriter classifies XLOOKUP as a dynamic array. The
+                // source FORMULA is scalar, so reserve a normal <f> and
+                // change only its text on the generated workbook.
+                let writer_formula = if ordinary.is_scalar_xlookup(sheet_name, row, u32::from(col))
+                {
+                    scalar_xlookups
+                        .entry(sheet_name.clone())
+                        .or_default()
+                        .push((
+                            crate::CellCoord {
+                                row: row + 1,
+                                col: u32::from(col) + 1,
+                            },
+                            formula.to_owned(),
+                        ));
+                    "0"
+                } else {
+                    formula
+                };
                 worksheet
                     .write_formula_with_format(
                         row,
                         col,
-                        Formula::new(formula).set_result(result),
+                        Formula::new(writer_formula).set_result(result),
                         &format,
                     )
                     .with_context(|| {
@@ -722,6 +742,9 @@ pub fn convert_xls_to_xlsx(
         }
         for (sheet_name, reference, token) in &error_patches {
             editor.set_cell_value(sheet_name, reference, CellValue::Error(token.clone()))?;
+        }
+        for (sheet, patches) in scalar_xlookups {
+            patch_scalar_xlookups(&mut editor, &sheet, patches)?;
         }
         for (sheet_name, reference, cache) in &formula_cache_patches {
             editor.set_formula_cache(sheet_name, reference, cache.clone())?;
@@ -1402,6 +1425,43 @@ fn header_with_default_section(raw: &str) -> String {
     } else {
         format!("&C{raw}")
     }
+}
+
+fn patch_scalar_xlookups(
+    editor: &mut XlsxEditor,
+    sheet: &str,
+    patches: Vec<(crate::CellCoord, String)>,
+) -> Result<()> {
+    let part = editor.sheet(sheet)?.part.clone();
+    let mut xml = crate::part_text(&editor.parts, &part)?;
+    let document = roxmltree::Document::parse(&xml).context("parse scalar XLOOKUP worksheet")?;
+    let mut edits = Vec::with_capacity(patches.len());
+    for (coord, formula) in patches {
+        let cell = crate::find_cell(&document, coord)
+            .with_context(|| format!("scalar XLOOKUP missing at {sheet}!{}", coord.reference()))?;
+        let element = crate::direct_child(cell, "f").context("scalar XLOOKUP formula missing")?;
+        ensure!(
+            element.attribute("t").is_none_or(|kind| kind == "normal")
+                && element.text() == Some("0"),
+            "unexpected scalar XLOOKUP placeholder"
+        );
+        let element_start = element.range().start;
+        let start = crate::start_tag_end(&xml, element_start)?;
+        let end = element_start + crate::closing_tag_start(&xml, element)?;
+        ensure!(start <= end, "invalid scalar XLOOKUP formula element");
+        edits.push((start..end, crate::escape_text(&formula)));
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    ensure!(
+        edits
+            .windows(2)
+            .all(|pair| pair[0].0.end <= pair[1].0.start),
+        "overlapping scalar XLOOKUP formula patches"
+    );
+    for (range, formula) in edits.into_iter().rev() {
+        xml.replace_range(range, &formula);
+    }
+    editor.set_part_text(&part, &xml)
 }
 
 fn formula_result(value: &Data, summary: &mut XlsConversionSummary) -> String {

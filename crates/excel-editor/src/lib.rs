@@ -17,7 +17,7 @@ pub use native_ooxml_backend::{NativeOoxmlValidator, RustNativeOoxmlBackend};
 pub use ooxml_header_backend::{OoxmlHeaderTextBackend, OoxmlHeaderTextValidator};
 pub use openpyxl_backend::{
     expected_sheet_names_after_edit,
-    read_explicit_empty_formula_results, with_openpyxl_worker_reuse, ArrayFormulaResults, OpenpyxlWorkerConfig,
+    read_explicit_empty_formula_results, style_tables_have_original_prefix, with_openpyxl_worker_reuse, ArrayFormulaResults, OpenpyxlWorkerConfig,
     OpenpyxlXlsxBackend, OpenpyxlXlsxValidator,
 };
 pub use plan::{
@@ -31,7 +31,7 @@ pub use plan::{
 };
 pub use umya_backend::{apply_umya_append_operations, UmyaXlsxBackend, UmyaXlsxValidator};
 pub use umya_spreadsheet::{BorderStyleValues, Cell, Workbook};
-pub use workbook_profile::{inspect_ooxml_workbook_profile, inspect_xlsx_profile};
+pub use workbook_profile::{inspect_ooxml_workbook_profile, inspect_ooxml_workbook_profile_for_parts, inspect_xlsx_profile};
 pub use workbook_profile::inspect_ooxml_workbook_profile as inspect_import_source_profile;
 
 /// Opens an existing XLSX workbook with umya-spreadsheet.

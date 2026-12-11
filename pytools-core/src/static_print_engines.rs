@@ -1,12 +1,13 @@
-//! 3-1 按配置新建静态打印工作簿，Windows 另支持用 Excel/WPS COM 补 XLS 版式。
+//! 3-1 按配置新建静态打印工作簿，Windows 支持通过 Excel/WPS COM 读取版式。
 //! 含 XLS 源的目标使用 Calamine 和 rust_xlsxwriter，公式只取已保存的缓存。
 
 use crate::config::PrintTask;
 use crate::engine_diag::{DiagEvent, DiagOutcome, DiagStage};
 use crate::print_ops::{
     PRINT_AUTO_MAX_WIDTH, PRINT_AUTO_MIN_WIDTH, PRINT_AUTO_WIDTH_PADDING,
-    PRINT_DATE_DISPLAY_LENGTH, PRINT_WIDE_ASCII, StaticPrintExecution, is_xls_print_source,
-    write_xls_static_print_group, write_xls_static_print_group_with_layouts, xls_print_limitations,
+    PRINT_DATE_DISPLAY_LENGTH, PRINT_WIDE_ASCII, StaticPrintExecution, is_ooxml_print_source,
+    is_xls_print_source, write_static_print_group_with_layouts, write_xls_static_print_group,
+    xls_print_limitations,
 };
 use crate::run_logging::BusinessIssue;
 use anyhow::{Context, Result, bail, ensure};
@@ -33,7 +34,7 @@ impl StaticPrintEngine {
         match self {
             Self::RustWriter => "Rust (calamine + OOXML + rust_xlsxwriter)",
             Self::Openpyxl => "Openpyxl",
-            Self::Com => "Excel/WPS COM 补 XLS 版式，Calamine 读取已保存缓存",
+            Self::Com => "Excel/WPS COM 读取版式，Calamine 读取已保存缓存",
             Self::Aspose => "Aspose .NET (evaluation copy)",
             Self::AsposeRust => "ASPOSE RUST",
         }
@@ -175,68 +176,19 @@ pub fn run_rust_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
 }
 
 pub fn run_rust_writer_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
-    use crate::print_ops::{build_config_print_plans, write_static_print_plan};
+    ensure!(
+        tasks.iter().any(|task| task.enabled),
+        "未找到启用的打印任务，请检查“打印配置”工作表和“是否启用”列（Y/是/1）"
+    );
     let mut run = StaticPrintRun::default();
-    let enabled: Vec<PrintTask> = tasks.iter().filter(|task| task.enabled).cloned().collect();
-    if enabled.is_empty() {
-        bail!("未找到启用的打印任务，请检查“打印配置”工作表和“是否启用”列（Y/是/1）");
-    }
-    let (xls_groups, enabled) = partition_xls_print_tasks(&enabled);
-    // 必须一次传入全部启用行：同一目标工作簿通常由多行配置拼装，
-    // 逐行建计划会让后一行因“目标已存在”失败。
-    let mut rows_by_target = BTreeMap::new();
-    for task in &enabled {
-        if let Some(target) = task.target_wb.as_ref() {
-            *rows_by_target.entry(target.as_path()).or_insert(0) += 1;
-        }
-    }
-    let mut plans = Vec::new();
-    match build_config_print_plans(&enabled) {
-        Ok(reports) => {
-            for report in reports {
-                run.events.extend(report.diagnostics);
-                let rows = rows_by_target[report.output.as_path()];
-                match report.plan {
-                    Some(plan) => plans.push((plan, rows)),
-                    None => {
-                        run.task_skipped += rows;
-                        run.events.push(
-                            DiagEvent::new(
-                                "rust_xlsxwriter",
-                                DiagStage::SaveOutput,
-                                DiagOutcome::Skipped,
-                            )
-                            .with_file(report.output.to_string_lossy().into_owned())
-                            .with_message(format!(
-                                "未产生计划（命中工作表 {}，标记区域 {}）",
-                                report.matching_sheets, report.marked_ranges
-                            )),
-                        );
-                        run.issues.push(format!(
-                            "{} 未产生计划（命中工作表 {}，标记区域 {}）",
-                            report.output.display(),
-                            report.matching_sheets,
-                            report.marked_ranges
-                        ));
-                    }
-                }
-            }
-        }
-        Err(error) => {
-            run.task_failed += enabled.len();
-            run.events.push(
-                DiagEvent::new("rust_xlsxwriter", DiagStage::CopySheet, DiagOutcome::Failed)
-                    .with_message(format!("打印计划构建失败：{error:#}")),
-            );
-            run.issues.push(format!("打印计划构建失败：{error:#}"));
-        }
-    }
-    for (plan, rows) in plans {
+    let (xls_groups, remaining) = partition_xls_print_tasks(tasks);
+    let groups = group_new_xlsx_print_tasks(&remaining, "rust_xlsxwriter", &mut run);
+    for (target, rows) in groups {
         let started = Instant::now();
-        match write_static_print_plan(&plan) {
-            Ok(execution) => record_rust_print_output(&mut run, execution, rows, started),
+        match write_static_print_group_with_layouts(target, &rows, HashMap::new()) {
+            Ok(execution) => record_rust_print_output(&mut run, execution, rows.len(), started),
             Err(error) => {
-                run.task_failed += rows;
+                run.task_failed += rows.len();
                 let message = format!("打印目标未生成：{error:#}");
                 run.events.push(
                     DiagEvent::new(
@@ -244,7 +196,7 @@ pub fn run_rust_writer_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                         DiagStage::SaveOutput,
                         DiagOutcome::Failed,
                     )
-                    .with_file(plan.output.to_string_lossy().into_owned())
+                    .with_file(target.to_string_lossy().into_owned())
                     .with_message(message.clone()),
                 );
                 run.issues.push(message);
@@ -253,6 +205,34 @@ pub fn run_rust_writer_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
     }
     run_xls_print_groups(&mut run, xls_groups);
     Ok(run)
+}
+
+fn group_new_xlsx_print_tasks<'a>(
+    tasks: &'a [PrintTask],
+    engine: &str,
+    run: &mut StaticPrintRun,
+) -> BTreeMap<&'a Path, Vec<&'a PrintTask>> {
+    let mut groups = BTreeMap::<&Path, Vec<&PrintTask>>::new();
+    for task in tasks.iter().filter(|task| task.enabled) {
+        let target = task.target_wb.as_deref().filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        });
+        if let Some(target) = target {
+            groups.entry(target).or_default().push(task);
+        } else {
+            let message = format!("打印配置第 {} 行：目标工作簿须指定为新建 XLSX", task.row_no);
+            run.task_failed += 1;
+            run.issues.push(message.clone());
+            run.events.push(
+                DiagEvent::new(engine, DiagStage::ReadConfig, DiagOutcome::Failed)
+                    .with_row(task.row_no)
+                    .with_sheet(task.source_ws.clone())
+                    .with_message(message),
+            );
+        }
+    }
+    groups
 }
 
 type XlsPrintGroups<'a> = BTreeMap<&'a Path, Vec<&'a PrintTask>>;
@@ -931,7 +911,8 @@ def copy_block(src_ws, dst_ws, bounds, dst_start_row, mode, value_ws, hide_zero,
             src_cell = src_ws.cell(src_r, src_c)
             dst_cell = dst_ws.cell(dst_r, dst_c)
             raw = value_ws.cell(src_r, src_c).value if value_ws is not None else src_cell.value
-            dst_cell.value = None if (hide_zero and is_zero_like(raw)) else raw
+            dst_cell.value = None if ((raw == '' and src_cell.data_type == 'f') or
+                                      (hide_zero and is_zero_like(raw))) else raw
             if mode in (1, 2):
                 if src_cell.has_style:
                     dst_cell.font = copy.copy(src_cell.font)
@@ -1046,6 +1027,10 @@ for t in plan['tasks']:
             record_event('failed', 'read_source', t.get('row_no'), str(src_path), '源工作簿不存在', (time.perf_counter() - task_t0) * 1000)
             issues.append(f"第 {t['row_no']} 行：[文件] 源工作簿不存在：{src_path}")
             continue
+        stage = '校验配置'
+        mode = int(t['mode'])
+        if mode not in (1, 2, 3):
+            raise ValueError('打印模式须为 1、2 或 3，留空按 1')
         key = str(src_path)
         if key not in cache:
             stage = f'openpyxl 读取源工作簿 {src_path}'
@@ -1086,7 +1071,6 @@ for t in plan['tasks']:
         max_cols = 1
         issues_before_copy = len(issues)
         stage = f'复制工作表 {t["source_ws"]!r} 到 {name!r}'
-        mode = int(t.get('mode', 1))
         for rg in ranges:
             rows, cols = copy_block(src_ws, ws, rg, out_row, mode, src_val_ws,
                                     bool(t.get('hide_zero')), bool(t.get('drop_comments')), t['row_no'])
@@ -1396,26 +1380,18 @@ fn run_com_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
     use crate::file_commit::sha256_file;
 
     ensure!(cfg!(windows), "打印 COM 版式路径仅支持 Windows");
-    let mut groups = BTreeMap::<&Path, Vec<&PrintTask>>::new();
-    for task in tasks.iter().filter(|task| task.enabled) {
-        let source = task.source_wb.as_deref().context("打印源工作簿为空")?;
-        let target = task.target_wb.as_deref().context("打印目标工作簿为空")?;
-        ensure!(
-            is_xls_print_source(source)
-                && target
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx")),
-            "打印配置第 {} 行：COM 版式仅支持 XLS 源 → 新 XLSX 目标",
-            task.row_no
-        );
-        groups.entry(target).or_default().push(task);
+    ensure!(
+        tasks.iter().any(|task| task.enabled),
+        "未找到启用的打印任务"
+    );
+    let mut run = StaticPrintRun::default();
+    let groups = group_new_xlsx_print_tasks(tasks, "Excel/WPS COM", &mut run);
+    if groups.is_empty() {
+        return Ok(run);
     }
-    ensure!(!groups.is_empty(), "未找到启用的打印任务");
-
     let scratch = TempDirGuard(unique_temp_dir(&std::env::temp_dir())?);
     let mut runtime = ConversionRuntime::default();
     let mut layouts = HashMap::<PathBuf, (PathBuf, String)>::new();
-    let mut run = StaticPrintRun::default();
     for (target, group) in groups {
         let started = Instant::now();
         let execution = (|| -> Result<StaticPrintExecution> {
@@ -1426,14 +1402,30 @@ fn run_com_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
             );
             let mut group_layouts = HashMap::new();
             for task in &group {
-                let source = task.source_wb.as_ref().context("打印源工作簿为空")?;
+                let source = task
+                    .source_wb
+                    .as_ref()
+                    .with_context(|| format!("打印配置第 {} 行：源工作簿为空", task.row_no))?;
                 if !layouts.contains_key(source) {
+                    ensure!(
+                        is_xls_print_source(source) || is_ooxml_print_source(source),
+                        "打印配置第 {} 行：COM 不支持此源格式，请使用 XLS、XLSX 或 XLSM：{}",
+                        task.row_no,
+                        source.display()
+                    );
+                    ensure!(
+                        source.is_file(),
+                        "打印配置第 {} 行：COM 源工作簿不存在：{}",
+                        task.row_no,
+                        source.display()
+                    );
                     let job = TempDirGuard(unique_temp_dir(&scratch.0)?);
-                    let staged_input = job.0.join("source.xls");
+                    let mut staged_input = job.0.join("source");
+                    staged_input.set_extension(source.extension().context("打印源缺少扩展名")?);
                     let staged_layout = job.0.join("layout.xlsx");
                     let digest = sha256_file(source)?;
                     fs::copy(source, &staged_input)
-                        .with_context(|| format!("备份 XLS 打印源 {}", source.display()))?;
+                        .with_context(|| format!("备份打印源 {}", source.display()))?;
                     ensure!(
                         sha256_file(&staged_input)? == digest,
                         "打印源已变化：{}",
@@ -1441,12 +1433,19 @@ fn run_com_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                     );
                     let detail = runtime
                         .extract_static_print_layout(&staged_input, &staged_layout)
-                        .with_context(|| format!("COM 读取 XLS 版式失败：{}", source.display()))?;
+                        .with_context(|| {
+                            format!(
+                                "打印配置第 {} 行：COM 读取版式失败：{}",
+                                task.row_no,
+                                source.display()
+                            )
+                        })?;
                     let layout = scratch.0.join(format!("layout-{}.xlsx", layouts.len()));
                     fs::rename(&staged_layout, &layout)?;
                     layouts.insert(source.clone(), (layout, digest));
                     run.events.push(
                         DiagEvent::new("Excel/WPS COM", DiagStage::ReadSource, DiagOutcome::Ok)
+                            .with_row(task.row_no)
                             .with_file(source.to_string_lossy().into_owned())
                             .with_message("已从隔离副本提取版式；静态值读取原始保存缓存")
                             .with_details(detail),
@@ -1460,7 +1459,7 @@ fn run_com_print_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                 );
                 group_layouts.insert(source.clone(), layout.clone());
             }
-            write_xls_static_print_group_with_layouts(target, &group, group_layouts)
+            write_static_print_group_with_layouts(target, &group, group_layouts)
         })();
         match execution {
             Ok(execution) => record_rust_print_output(&mut run, execution, group.len(), started),
@@ -1631,12 +1630,10 @@ fn run_aspose_print_engine_impl(tasks: &[PrintTask], rust: bool) -> Result<Stati
                     let source =
                         fs::canonicalize(task.source_wb.as_ref().context("源工作簿为空")?)?;
                     ensure!(
-                        source
-                            .extension()
-                            .is_some_and(|e| {
-                                e.eq_ignore_ascii_case("xlsx")
-                                    || (rust && e.eq_ignore_ascii_case("xlsm"))
-                            }),
+                        source.extension().is_some_and(|e| {
+                            e.eq_ignore_ascii_case("xlsx")
+                                || (rust && e.eq_ignore_ascii_case("xlsm"))
+                        }),
                         "当前打印引擎不支持此输入格式"
                     );
                     if !snapshots.contains_key(&source) {
@@ -1850,11 +1847,19 @@ fn run_aspose_print_engine_impl(tasks: &[PrintTask], rust: bool) -> Result<Stati
                 .iter()
                 .next()
                 .map(|(source, hash)| crate::review_output::ReviewOriginScope::enter(source, hash));
-            crate::inplace_edit::execute_candidate(&plan, engine)?;
+            let execution = crate::inplace_edit::execute_candidate(&plan, engine)?;
             for (path, hash) in snapshots {
                 crate::file_commit::verify_planning_snapshot(&path, Some(&hash))?;
             }
-            crate::file_commit::create_target_from_candidate(&plan.output, &target)?;
+            if let Some(hash) = execution.validated_output_sha256() {
+                crate::file_commit::create_target_from_validated_candidate(
+                    &plan.output,
+                    &target,
+                    hash,
+                )?;
+            } else {
+                crate::file_commit::create_target_from_candidate(&plan.output, &target)?;
+            }
             Ok(())
         })();
         match result {

@@ -59,6 +59,7 @@ mod xls_validation_conversion;
 mod xls_validation_formula;
 mod xls_xfext_conversion;
 pub use biff_records::{BiffWorkbookLayout, SheetLayoutEntry, SheetPrintLayout};
+pub use xls_3d_formula::read_qualified_criteria_formulas;
 pub use xls_conversion::{convert_xls_to_xlsx, XlsConversionSummary};
 
 /// Convert inside a host that owns standard error and structured logging.

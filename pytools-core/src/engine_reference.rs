@@ -94,7 +94,7 @@ fn lookup(references: &References, context: &str, engine: &str) -> String {
 
 pub fn menu_timing(context: &str, engine: &str) -> String {
     if !cfg!(windows) {
-        return "本平台耗时待测".into();
+        return String::new();
     }
     let measured = data()
         .cases
@@ -108,11 +108,11 @@ pub fn menu_timing(context: &str, engine: &str) -> String {
             ))
         });
     match measured {
-        Some((true, _)) => "1× 基准".into(),
-        Some((false, ratio)) if ratio < 0.995 => format!("{ratio:.2}× 快"),
-        Some((false, ratio)) if ratio >= 1.005 => format!("{ratio:.2}× 慢"),
-        Some(_) => "约 1.00×".into(),
-        None => format!("耗时{}", lookup(data(), context, engine)),
+        Some((true, _)) => "（1× 基准）".into(),
+        Some((false, ratio)) if ratio < 0.995 => format!("（{ratio:.2}× 快）"),
+        Some((false, ratio)) if ratio >= 1.005 => format!("（{ratio:.2}× 慢）"),
+        Some(_) => "（约 1.00×）".into(),
+        None => String::new(),
     }
 }
 
@@ -244,7 +244,7 @@ pub fn default_conversion_hint(operation: &str) -> &'static str {
     match (operation, cfg!(windows), cfg!(target_os = "linux")) {
         ("files.excel_open_repair", true, _) => "XLSX：OOXML 修复；XLS：Excel/WPS COM 转换后修复",
         ("files.excel_open_repair", _, true) => {
-            "XLSX/XLSM：OOXML 修复；XLS 先用 4-4 的纯 Rust 转换"
+            "XLSX/XLSM：OOXML 修复；XLS 先用 4-4 的自动路由或 ASPOSE RUST 转换"
         }
         ("files.excel_open_repair", _, _) => "XLSX：OOXML 修复；XLS 转换不可用",
         ("files.office_conversion.excel", true, _) => {

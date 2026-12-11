@@ -205,6 +205,99 @@ fn summary_comments_cli_logs_actual_stages_and_preserves_output_across_views() -
 }
 
 #[test]
+fn summary_comments_cli_explains_unmatched_sheets_and_incomplete_annotations() -> Result<()> {
+    use rust_xlsxwriter::{Note, Workbook};
+
+    let root = unique_test_dir();
+    fs::create_dir_all(&root)?;
+    let template = root.join("comment_template.xlsx");
+    let mut workbook = Workbook::new();
+    let valid = workbook.add_worksheet().set_name("Branch_A")?;
+    valid.write_string(0, 1, "模板表头")?;
+    valid.insert_note(0, 1, &Note::new("列区域1"))?;
+    valid.insert_note(0, 2, &Note::new("列区域#1"))?;
+    valid.insert_note(1, 0, &Note::new("行区域1"))?;
+    valid.insert_note(3, 0, &Note::new("行区域#1"))?;
+    let incomplete = workbook.add_worksheet().set_name("Incomplete")?;
+    incomplete.insert_note(0, 1, &Note::new("列区域1"))?;
+    incomplete.insert_note(0, 2, &Note::new("列区域#1"))?;
+    incomplete.insert_note(1, 0, &Note::new("行区域2"))?;
+    workbook.save(&template)?;
+
+    let no_match = root.join("no_match.xlsx");
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet().set_name("Incomplete")?;
+    sheet.write_number(1, 1, 99)?;
+    workbook.save(&no_match)?;
+    let matched = root.join("matched.xlsx");
+    create_source_workbook(&matched)?;
+
+    let output = run_cli(&template, &[&no_match, &matched], &root, None)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for message in [
+        "comment_template.xlsx",
+        "行区域2 缺少结束批注 行区域#2（起点 A2）",
+        "no_match.xlsx",
+        "「Incomplete」没有成对的行区域批注",
+        "没有名为「模板」的兜底工作表",
+    ] {
+        assert!(stderr.contains(message), "{message} missing: {stderr}");
+    }
+
+    let report = parse_stdout(&output)?;
+    assert_eq!(report["rows"], 3);
+    let history = read_history(&report)?;
+    assert_eq!(history["completed_files"], 1);
+    assert_eq!(history["failed_files"], 0);
+    let events = history["events"].as_array().context("missing events")?;
+    assert!(events.iter().any(|event| {
+        event["file_name"] == "no_match.xlsx"
+            && event["phase"] == "row_extract"
+            && event["status"] == "skipped"
+            && event["error_type"] == "no_matching_comment_sheet"
+            && event["progress"]["current_sheet"] == "Incomplete"
+            && event["progress"]["sheets_skipped"] == 1
+    }));
+    assert!(!events.iter().any(|event| {
+        event["file_name"] == "no_match.xlsx"
+            && event["phase"] == "row_extract"
+            && event["status"] == "succeeded"
+    }));
+
+    let summary_path = report["run_summary_path"]
+        .as_str()
+        .context("missing unified summary path")?;
+    let summary: Value = serde_json::from_slice(&fs::read(summary_path)?)?;
+    assert_eq!(summary["input_stats"]["succeeded"], 1);
+    assert_eq!(summary["input_stats"]["skipped"], 1);
+    assert_eq!(summary["sheet_stats"]["skipped"], 1);
+    let diagnostic_path = summary["diagnostic_log_path"]
+        .as_str()
+        .context("missing diagnostic log path")?;
+    let diagnostic_path = root.join("logs").join(diagnostic_path);
+    let diagnostic = fs::read_to_string(diagnostic_path)?;
+    assert!(diagnostic.contains("NO_MATCHING_COMMENT_SHEET"));
+    assert!(diagnostic.contains("INCOMPLETE_COMMENT_REGION"));
+    assert!(diagnostic.contains("「Incomplete」没有成对的行区域批注"));
+
+    let dump = read_workbook(&output_workbook(&report)?)?;
+    let sheet = &dump.sheets[0];
+    assert_eq!(sheet.values["C1"]["value"], "模板表头");
+    assert_eq!(sheet.values["C2"]["value"], 10.5);
+
+    let skipped = run_cli(&template, &[&no_match], &root.join("all-skipped"), None)?;
+    assert!(skipped.status.success());
+    let skipped_report = parse_stdout(&skipped)?;
+    assert_eq!(skipped_report["saved"], false);
+    let skipped_history = read_history(&skipped_report)?;
+    assert_eq!(skipped_history["status"], "skipped");
+    assert_eq!(skipped_history["completed_files"], 0);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn summary_comments_cli_uses_merge_anchor_for_non_anchor_cells() -> Result<()> {
     let template = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/summary_comments/comment_template.xlsx");

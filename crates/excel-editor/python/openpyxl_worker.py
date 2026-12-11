@@ -19,7 +19,7 @@ import sys
 import time
 import traceback
 import zipfile
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from copy import copy
 from decimal import Decimal
 from pathlib import Path
@@ -249,6 +249,16 @@ def _formula_cache_destination(
 def _cache_destination_for_plan(
     operations: List[Dict[str, Any]],
 ) -> Callable[[str, str], Optional[Tuple[str, str]]]:
+    deletion = _descending_row_deletion_map(operations)
+    if deletion is not None:
+        target, map_row = deletion
+        def destination(sheet: str, address: str) -> Optional[Tuple[str, str]]:
+            row, column = _parse_cell_address(address)
+            if sheet != target:
+                return sheet, _format_cell_address(row, column)
+            saved = map_row(row)
+            return None if saved is None else (sheet, _format_cell_address(saved, column))
+        return destination
     if not all(op.get("operation") in ("create_sheet", "create_sheet_at", "set_cell_value", "set_formula_text")
                for op in operations):
         return lambda sheet, address: _formula_cache_destination(sheet, address, operations)
@@ -522,6 +532,60 @@ def _row_deletions_only(operations: List[Dict[str, Any]]) -> bool:
     )
 
 
+def _descending_row_deletion_map(
+    operations: List[Dict[str, Any]],
+) -> Optional[Tuple[str, Callable[[int], Optional[int]]]]:
+    if len(operations) < 2 or not _row_deletions_only(operations):
+        return None
+    sheet = operations[0]["sheet"]
+    starts = []
+    ends = []
+    removed = []
+    total = 0
+    # For descending, disjoint edits the coordinates still refer to the
+    # original worksheet. Earlier operations have only touched higher rows.
+    for operation in reversed(operations):
+        first = int(operation["first_row"])
+        count = int(operation["count"])
+        if (operation["sheet"] != sheet or first < 1 or count < 1
+                or first + count - 1 > 1048576 or ends and first < ends[-1]):
+            return None
+        total += count
+        starts.append(first)
+        ends.append(first + count)
+        removed.append(total)
+
+    def map_row(row: int) -> Optional[int]:
+        index = bisect_right(starts, row) - 1
+        if index < 0:
+            return row
+        return None if row < ends[index] else row - removed[index]
+
+    return sheet, map_row
+
+
+def _delete_plain_rows(worksheet: Any, map_row: Callable[[int], Optional[int]]) -> None:
+    # Move the stored cells once instead of materializing and shifting the
+    # rectangular tail of the worksheet once per deletion.
+    moved_cells = {}
+    row_positions = {row: map_row(row) for row in {row for row, _ in worksheet._cells}}
+    for (row, column), cell in worksheet._cells.items():
+        saved = row_positions[row]
+        if saved is not None:
+            if saved != row:
+                cell.row = saved
+            moved_cells[saved, column] = cell
+    worksheet._cells = moved_cells
+    worksheet._current_row = max((row for row, _ in moved_cells), default=0)
+    dimensions = list(worksheet.row_dimensions.items())
+    worksheet.row_dimensions.clear()
+    for row, dimension in dimensions:
+        saved = map_row(row)
+        if saved is not None:
+            dimension.index = saved
+            worksheet.row_dimensions[saved] = dimension
+
+
 def _shift_deleted_rows(reference: str, first: int, count: int) -> Optional[str]:
     """Return a shifted A1 operand, or None when this is not a supported A1 operand."""
     from openpyxl.utils.cell import range_boundaries
@@ -617,7 +681,9 @@ def _rewrite_row_delete_expression(
     return ("=" if has_equals else "") + "".join(token.value for token in tokens), depends_on_target
 
 
-def _prepare_openpyxl_row_deletion(workbook: Any, operation: Dict[str, Any]) -> bool:
+def _prepare_openpyxl_row_deletion(
+    workbook: Any, operation: Dict[str, Any], *, has_formula_cells: bool = True,
+) -> bool:
     """Rewrite workbook references before Openpyxl relocates the cells."""
     worksheet = workbook[operation["sheet"]]
     first, count = int(operation["first_row"]), int(operation["count"])
@@ -652,7 +718,7 @@ def _prepare_openpyxl_row_deletion(workbook: Any, operation: Dict[str, Any]) -> 
                 )
                 invalidate_caches |= related
     has_array_or_data_table = False
-    for sheet in workbook.worksheets:
+    for sheet in workbook.worksheets if has_formula_cells else ():
         owner = sheet.title.casefold()
         for cell in sheet._cells.values():
             if cell.data_type != "f":
@@ -1118,7 +1184,8 @@ def _replace_header_text_in_fragment(
 
 
 def _restore_worksheet_layout(
-    input_path: Path, output_path: Path, operations: List[Dict[str, Any]]
+    input_path: Path, output_path: Path, operations: List[Dict[str, Any]],
+    *, plain_append: bool = False,
 ) -> None:
     """Restore column and header/footer markup in one candidate archive rewrite."""
     with zipfile.ZipFile(str(input_path), "r") as original, zipfile.ZipFile(
@@ -1128,10 +1195,15 @@ def _restore_worksheet_layout(
         candidate_parts = _worksheet_parts_by_title(candidate)
         candidate_members = set(candidate.namelist())
         updates: Dict[str, bytes] = {}
+        processed = set()
         for source_sheet, source_part in original_parts.items():
-            column_sheet, widths_modified = _column_dimensions_modified(source_sheet, operations)
-            restore_columns = column_sheet is not None and not widths_modified
-            header_sheet, replacements = _header_footer_target(source_sheet, operations)
+            if plain_append:
+                column_sheet = header_sheet = source_sheet
+                restore_columns, replacements = True, []
+            else:
+                column_sheet, widths_modified = _column_dimensions_modified(source_sheet, operations)
+                restore_columns = column_sheet is not None and not widths_modified
+                header_sheet, replacements = _header_footer_target(source_sheet, operations)
             output_sheet = column_sheet if restore_columns else header_sheet
             if output_sheet is None:
                 continue
@@ -1144,6 +1216,9 @@ def _restore_worksheet_layout(
             source_xml = original.read(source_part)
             output_xml = candidate.read(output_part)
             restored_xml = output_xml
+            if plain_append and _has_spreadsheet_text_part(output_part):
+                processed.add(output_part)
+                restored_xml = _preserve_xml_text_whitespace(restored_xml)
             if restore_columns:
                 restored_xml = _restore_column_dimension_fragment(source_xml, restored_xml, output_sheet)
             if header_sheet is not None:
@@ -1154,6 +1229,13 @@ def _restore_worksheet_layout(
                 restored_xml = _replace_header_footer_fragment(restored_xml, expected, output_sheet)
             if restored_xml != output_xml:
                 updates[output_part] = restored_xml
+        if plain_append:
+            for item in candidate.infolist():
+                if item.filename not in processed and _has_spreadsheet_text_part(item.filename):
+                    data = candidate.read(item)
+                    updated = _preserve_xml_text_whitespace(data)
+                    if updated is not data:
+                        updates[item.filename] = updated
 
     if not updates:
         return
@@ -1354,41 +1436,85 @@ def _restore_calculation_chain(
         raise WorkerError("save_failed", "could not restore calculation chain: " + str(error))
 
 
+_MAIN_CELL_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def _empty_shared_strings(package: zipfile.ZipFile) -> Set[int]:
+    if "xl/sharedStrings.xml" not in package.namelist():
+        return set()
+    return {
+        index for index, item in enumerate(ElementTree.fromstring(package.read("xl/sharedStrings.xml")))
+        if all(not node.text for node in item.iter(_MAIN_CELL_NS + "t"))
+    }
+
+
+def _cell_is_empty_string(cell: Any, empty_shared_strings: Set[int]) -> bool:
+    kind = cell.get("t")
+    if kind not in ("s", "inlineStr", "str") or cell.find(_MAIN_CELL_NS + "f") is not None:
+        return False
+    if kind == "inlineStr":
+        text = list(cell.iter(_MAIN_CELL_NS + "t"))
+        return bool(text) and all(not node.text for node in text)
+    value = cell.find(_MAIN_CELL_NS + "v")
+    if kind == "s":
+        return value is not None and value.text is not None and int(value.text) in empty_shared_strings
+    return value is not None and not value.text
+
+
 def _explicit_empty_strings(path: Path) -> Set[Tuple[str, str]]:
     """Read literal empty text, never a formula's empty cached result."""
-    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     result: Set[Tuple[str, str]] = set()
     with zipfile.ZipFile(str(path)) as package:
-        strings = []
-        if "xl/sharedStrings.xml" in package.namelist():
-            strings = ["".join(t.text or "" for t in si.iter(ns + "t"))
-                       for si in ElementTree.fromstring(package.read("xl/sharedStrings.xml"))]
+        empty_shared_strings = _empty_shared_strings(package)
         for sheet, part in _worksheet_parts_by_title(package).items():
-            for cell in ElementTree.fromstring(package.read(part)).iter(ns + "c"):
-                if cell.find(ns + "f") is not None:
-                    continue
-                kind, value = cell.get("t"), cell.find(ns + "v")
-                empty = False
-                if kind == "s" and value is not None and value.text is not None:
-                    empty = strings[int(value.text)] == ""
-                elif kind == "inlineStr":
-                    text_nodes = list(cell.iter(ns + "t"))
-                    empty = bool(text_nodes) and all((t.text or "") == "" for t in text_nodes)
-                elif kind == "str" and value is not None:
-                    empty = (value.text or "") == ""
-                if empty:
+            for cell in ElementTree.fromstring(package.read(part)).iter(_MAIN_CELL_NS + "c"):
+                if _cell_is_empty_string(cell, empty_shared_strings):
                     result.add((sheet, cell.get("r", "").replace("$", "").upper()))
     return result
 
 
+def _write_append_empty_strings(
+    workbook: Any, input_path: Path, operations: List[Dict[str, Any]],
+) -> Tuple[Set[Tuple[str, str]], Set[Tuple[str, str]]]:
+    from openpyxl.cell.cell import MergedCell
+    from openpyxl.cell.rich_text import CellRichText
+
+    # A pure append never moves existing cells. Preserve explicit empty text
+    # while saving, using the inline rich-text writer's empty text run.
+    targets = _explicit_empty_strings(input_path)
+    for operation in operations:
+        kind = operation["operation"]
+        if kind == "create_sheet":
+            continue
+        key = (operation["sheet"], operation["cell"].replace("$", "").upper())
+        value = operation.get("value", {})
+        if kind == "set_cell_value" and value.get("type") == "text" and value.get("value") == "":
+            targets.add(key)
+        else:
+            targets.discard(key)
+    empty_text = CellRichText([""])
+    deferred = set()
+    sheets = {sheet.title: sheet for sheet in workbook.worksheets}
+    for sheet, address in targets:
+        cell = sheets[sheet][address]
+        if isinstance(cell, MergedCell) or cell.value not in (None, ""):
+            # Keep the existing package repair for unusual cells, such as
+            # explicitly stored empty text inside a merged range.
+            deferred.add((sheet, address))
+        else:
+            cell.value = empty_text
+    return targets - deferred, deferred
+
+
 def _restore_unmodified_empty_strings(input_path: Path, output_path: Path,
-                                     operations: List[Dict[str, Any]]) -> None:
+                                     operations: List[Dict[str, Any]],
+                                     source_cells: Optional[Set[Tuple[str, str]]] = None) -> None:
     """Restore type markers that distinguish empty text from a blank.
 
     Only proven-unmodified coordinates are restored. An unexpected nonempty
     output or formula is logged and left intact.
     """
-    targets = set()
+    targets: Dict[str, Set[str]] = {}
     # The copy verifier owns the entire value/formula destination rectangle.
     # Do not restore a source literal into it, even when blank source cells
     # may be skipped by the engine. Style-only copies do not own values.
@@ -1400,30 +1526,36 @@ def _restore_unmodified_empty_strings(input_path: Path, output_path: Path,
     destination_for = _cache_destination_for_plan(mapping_operations)
     column_moves = any(op.get("operation") in ("insert_columns", "delete_columns")
                        for op in operations)
-    for sheet, address in _explicit_empty_strings(input_path):
+    if source_cells is None:
+        source_cells = _explicit_empty_strings(input_path)
+    for sheet, address in source_cells:
         if column_moves:
             raise WorkerError("unsupported_empty_string_mapping", "column movement with literal empty text is not validated", unsupported=True)
         destination = destination_for(sheet, address)
         if destination is not None:
-            targets.add(destination)
+            targets.setdefault(destination[0], set()).add(destination[1])
     if not targets:
         return
-    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    output_empty = _explicit_empty_strings(output_path)
-    skipped: Set[Tuple[str, str]] = set()
+    ns = _MAIN_CELL_NS
+    repairs: Set[Tuple[str, str]] = set()
     missing: Dict[str, Set[str]] = {}
     with zipfile.ZipFile(str(output_path)) as package:
         parts = _worksheet_parts_by_title(package)
-        by_sheet: Dict[str, Dict[str, Any]] = {}
-        for sheet, address in targets:
-            if sheet not in by_sheet:
-                if sheet not in parts:
-                    raise WorkerError("empty_string_restore_failed", "surviving worksheet missing: " + sheet)
-                by_sheet[sheet] = {c.get("r"): c for c in ElementTree.fromstring(package.read(parts[sheet])).iter(ns + "c")}
-            cell = by_sheet[sheet].get(address)
-            if cell is None:
-                missing.setdefault(sheet, set()).add(address)
-            elif (sheet, address) not in output_empty:
+        empty_shared_strings = _empty_shared_strings(package)
+        for sheet, addresses in targets.items():
+            if sheet not in parts:
+                raise WorkerError("empty_string_restore_failed", "surviving worksheet missing: " + sheet)
+            cells = {cell.get("r"): cell
+                     for cell in ElementTree.fromstring(package.read(parts[sheet])).iter(ns + "c")
+                     if cell.get("r") in addresses}
+            for address in addresses:
+                cell = cells.get(address)
+                if cell is None:
+                    missing.setdefault(sheet, set()).add(address)
+                    repairs.add((sheet, address))
+                    continue
+                if _cell_is_empty_string(cell, empty_shared_strings):
+                    continue
                 blank = (cell.find(ns + "f") is None
                          and cell.get("t", "n") in ("n", "str", "inlineStr")
                          and all((node.text or "") == "" for node in cell.iter(ns + "v"))
@@ -1432,14 +1564,16 @@ def _restore_unmodified_empty_strings(input_path: Path, output_path: Path,
                     logging.getLogger(__name__).warning(
                         "跳过空文本恢复：%s!%s 的保存结果已有非空内容或公式", sheet, address
                     )
-                    skipped.add((sheet, address))
+                else:
+                    repairs.add((sheet, address))
     if missing:
         _materialize_tracked_cells(output_path, missing)
-    _restore_planned_empty_strings(output_path, [
-        {"operation": "set_cell_value", "sheet": sheet, "cell": address,
-         "value": {"type": "text", "value": ""}}
-        for sheet, address in sorted(targets - skipped)
-    ])
+    if repairs:
+        _restore_planned_empty_strings(output_path, [
+            {"operation": "set_cell_value", "sheet": sheet, "cell": address,
+             "value": {"type": "text", "value": ""}}
+            for sheet, address in sorted(repairs)
+        ])
 
 
 def _restore_planned_empty_strings(
@@ -1495,30 +1629,7 @@ def _restore_planned_empty_strings(
     if not targets:
         return
 
-    def set_empty_inline_string(xml_data: bytes, address: str) -> bytes:
-        coordinate = re.escape(address.encode("ascii"))
-        pattern = re.compile(
-            rb"<(?:[A-Za-z_][\w.-]*:)?c\b(?=[^>]*\br=(?:\""
-            + coordinate
-            + rb"\"|'"
-            + coordinate
-            + rb"'))[^>]*?(?:/>|>.*?</(?:[A-Za-z_][\w.-]*:)?c>)",
-            re.DOTALL,
-        )
-        matches = list(pattern.finditer(xml_data))
-        if len(matches) != 1:
-            raise WorkerError(
-                "empty_string_restore_failed",
-                "could not uniquely locate empty-text cell " + address,
-            )
-        match = matches[0]
-        element = match.group(0)
-        opening_end = element.find(b">") + 1
-        if opening_end == 0:
-            raise WorkerError(
-                "empty_string_restore_failed", "invalid cell XML at " + address
-            )
-        opening = element[:opening_end]
+    def set_empty_inline_string(opening: bytes, content: bytes, address: str) -> bytes:
         self_closing = opening.rstrip().endswith(b"/>")
         if self_closing:
             opening = opening.rstrip()[:-2] + b">"
@@ -1532,15 +1643,7 @@ def _restore_planned_empty_strings(
                 "empty_string_restore_failed", "invalid cell element at " + address
             )
         closing_tag = b"</" + tag_match.group("tag") + b">"
-        content = b"" if self_closing else element[opening_end:]
-        if not self_closing:
-            closing_start = content.rfind(closing_tag)
-            if closing_start < 0:
-                raise WorkerError(
-                    "empty_string_restore_failed",
-                    "cell closing tag is missing at " + address,
-                )
-            content = content[:closing_start]
+        if content:
             content = re.sub(
                 rb"<(?:[A-Za-z_][\w.-]*:)?(?:is|v)\b[^>]*/>|"
                 rb"<(?:[A-Za-z_][\w.-]*:)?(?:is|v)\b[^>]*>.*?</(?:[A-Za-z_][\w.-]*:)?(?:is|v)\s*>",
@@ -1549,8 +1652,7 @@ def _restore_planned_empty_strings(
                 flags=re.DOTALL,
             )
         prefix = tag_match.group("tag").rsplit(b":", 1)[0] + b":" if b":" in tag_match.group("tag") else b""
-        replacement = opening + b"<" + prefix + b"is><" + prefix + b"t></" + prefix + b"t></" + prefix + b"is>" + content + closing_tag
-        return xml_data[:match.start()] + replacement + xml_data[match.end():]
+        return opening + b"<" + prefix + b"is><" + prefix + b"t></" + prefix + b"t></" + prefix + b"is>" + content + closing_tag
 
     def set_empty_inline_strings(xml_data: bytes, addresses: Set[str]) -> bytes:
         # One namespace-aware pass per worksheet. Applying the single-cell
@@ -1587,7 +1689,9 @@ def _restore_planned_empty_strings(
             nonlocal active
             if name == main_cell and active is not None:
                 address, begin, opening_end, self_closing = active
-                spans.append((begin, opening_end if self_closing else tag_end(parser.CurrentByteIndex), address))
+                closing_start = opening_end if self_closing else parser.CurrentByteIndex
+                end_index = opening_end if self_closing else tag_end(closing_start)
+                spans.append((begin, opening_end, closing_start, end_index, address))
                 active = None
 
         parser.StartElementHandler = start
@@ -1596,8 +1700,11 @@ def _restore_planned_empty_strings(
         if seen != addresses: raise WorkerError("empty_string_restore_failed", "empty-text cell missing after save")
         chunks = []
         previous = 0
-        for begin, end_index, address in spans:
-            chunks.extend((xml_data[previous:begin], set_empty_inline_string(xml_data[begin:end_index], address)))
+        for begin, opening_end, closing_start, end_index, address in spans:
+            chunks.append(xml_data[previous:begin])
+            chunks.append(set_empty_inline_string(
+                xml_data[begin:opening_end], xml_data[opening_end:closing_start], address
+            ))
             previous = end_index
         chunks.append(xml_data[previous:])
         return b"".join(chunks)
@@ -1622,7 +1729,8 @@ def _restore_planned_empty_strings(
             str(replacement), "w"
         ) as target:
             for item in source.infolist():
-                target.writestr(item, updates.get(item.filename, source.read(item.filename)))
+                data = updates.get(item.filename)
+                target.writestr(item, source.read(item.filename) if data is None else data)
         _replace_workbook_candidate(replacement, output_path)
     except WorkerError:
         raise
@@ -1917,6 +2025,39 @@ def _restore_cell_metadata_package_parts(
         raise WorkerError("save_failed", "could not preserve cell metadata: " + str(error))
 
 
+def _preflight_row_delete_objects(path: Path, features: Iterable[str]) -> None:
+    # These ordinary worksheet records trigger the same workbook-wide
+    # restriction after loading. Detect them before allocating all the cells.
+    tags = {
+        ("conditionalFormatting", "cfRule"): ("conditional_formatting", "条件格式"),
+        ("dataValidations", "dataValidation"): ("data_validations", "数据验证"),
+    }
+    features = set(features)
+    if not any(feature in features for feature, _ in tags.values()):
+        return
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(path) as archive:
+        for sheet, part in _worksheet_parts_by_title(archive).items():
+            elements = []
+            parser = expat.ParserCreate(namespace_separator="}")
+            def start(name: str, _attributes: Dict[str, str]) -> None:
+                if len(elements) == 2 and elements[0] == namespace + "worksheet":
+                    parent = elements[1]
+                    if parent.startswith(namespace) and name.startswith(namespace):
+                        rule = tags.get((parent.removeprefix(namespace), name.removeprefix(namespace)))
+                        if rule is not None and rule[0] in features:
+                            raise WorkerError(
+                                "unsupported_row_delete_objects",
+                                f"无法安全调整工作表「{sheet}」的{rule[1]}引用，已停止删除",
+                                unsupported=True,
+                            )
+                elements.append(name)
+            parser.StartElementHandler = start
+            parser.EndElementHandler = lambda _name: elements.pop()
+            with archive.open(part) as xml:
+                parser.ParseFile(xml)
+
+
 def _preflight(request: Dict[str, Any]) -> Tuple[Path, Path, List[Dict[str, Any]]]:
     if request.get("schema_version") != SCHEMA_VERSION:
         raise WorkerError("protocol_version", "unsupported request schema", unsupported=True)
@@ -1982,6 +2123,8 @@ def _preflight(request: Dict[str, Any]) -> Tuple[Path, Path, List[Dict[str, Any]
     workbook = plan.get("workbook") or {}
     if not workbook.get("inventory_complete", False):
         raise WorkerError("unknown_package_parts", "OOXML inventory is incomplete", unsupported=True)
+    if _row_deletions_only(operations):
+        _preflight_row_delete_objects(input_path, workbook.get("features_present", ()))
     formula_cache_conflict = (
         _formula_cache_write_conflict(input_path, operations, request_id)
         if _preserve_existing_formula_caches(request, operations)
@@ -2236,6 +2379,75 @@ def _rewrite_sheet_references_before_rename(workbook: Any, operations: List[Dict
                 )
 
 
+def _has_spreadsheet_text_part(name: str) -> bool:
+    return name.startswith("xl/worksheets/") or name == "xl/sharedStrings.xml"
+
+
+def _preserve_xml_text_whitespace(data: bytes) -> bytes:
+    xml_space = "http://www.w3.org/XML/1998/namespace}space"
+    main_text = "http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
+    parser = expat.ParserCreate(namespace_separator="}")
+    patches = []
+    active_text = []
+
+    def start_element(name: str, attributes: Dict[str, str]) -> None:
+        if name == main_text:
+            active_text.append((parser.CurrentByteIndex, attributes, []))
+
+    def character_data(value: str) -> None:
+        if active_text:
+            active_text[-1][2].append(value)
+
+    def end_element(name: str) -> None:
+        if name != main_text:
+            return
+        start, attributes, chunks = active_text.pop()
+        value = "".join(chunks)
+        if not value or (value[0] not in " \t\r\n" and value[-1] not in " \t\r\n"):
+            return
+        existing = attributes.get(xml_space)
+        if existing == "preserve":
+            return
+        if existing is not None:
+            raise WorkerError(
+                "unsupported_whitespace_semantics",
+                "cannot safely change a non-preserve xml:space attribute",
+                unsupported=True,
+            )
+        quote = 0
+        end = None
+        for index in range(start, len(data)):
+            byte = data[index]
+            if quote:
+                if byte == quote:
+                    quote = 0
+            elif byte in (ord('"'), ord("'")):
+                quote = byte
+            elif byte == ord(">"):
+                end = index
+                break
+        if end is None:
+            raise WorkerError("invalid_xml", "could not locate OOXML text element end")
+        patches.append((end, b' xml:space="preserve"'))
+
+    parser.StartElementHandler = start_element
+    parser.CharacterDataHandler = character_data
+    parser.EndElementHandler = end_element
+    parser.Parse(data, True)
+    if not patches:
+        return data
+    # Expat reports text elements in document order. Copy each unchanged
+    # span once instead of rebuilding the worksheet for every insertion.
+    pieces = []
+    start = 0
+    for position, insertion in patches:
+        pieces.append(data[start:position])
+        pieces.append(insertion)
+        start = position
+    pieces.append(data[start:])
+    return b"".join(pieces)
+
+
 def _preserve_significant_string_whitespace(path: Path) -> None:
     """Restore OOXML's xml:space marker after openpyxl serializes string cells.
 
@@ -2244,90 +2456,26 @@ def _preserve_significant_string_whitespace(path: Path) -> None:
     whitespace semantics and can make Rust readers observe a different value.
     Re-serialize only worksheet/shared-string XML parts that contain such text.
     """
-    xml_space = "http://www.w3.org/XML/1998/namespace}space"
-    main_text = "http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
     replacement = path.with_name(path.name + ".whitespace.tmp")
     if replacement.exists():
         raise WorkerError("save_failed", "whitespace-preservation temporary output already exists")
-
-    def with_namespaces(data: bytes) -> bytes:
-        parser = expat.ParserCreate(namespace_separator="}")
-        patches = []
-        active_text = []
-
-        def start_element(name: str, attributes: Dict[str, str]) -> None:
-            if name == main_text:
-                active_text.append((parser.CurrentByteIndex, attributes, []))
-
-        def character_data(value: str) -> None:
-            if active_text:
-                active_text[-1][2].append(value)
-
-        def end_element(name: str) -> None:
-            if name != main_text:
-                return
-            start, attributes, chunks = active_text.pop()
-            value = "".join(chunks)
-            if not value or (value[0] not in " \t\r\n" and value[-1] not in " \t\r\n"):
-                return
-            existing = attributes.get(xml_space)
-            if existing == "preserve":
-                return
-            if existing is not None:
-                raise WorkerError(
-                    "unsupported_whitespace_semantics",
-                    "cannot safely change a non-preserve xml:space attribute",
-                    unsupported=True,
-                )
-            quote = 0
-            end = None
-            for index in range(start, len(data)):
-                byte = data[index]
-                if quote:
-                    if byte == quote:
-                        quote = 0
-                elif byte in (ord('"'), ord("'")):
-                    quote = byte
-                elif byte == ord(">"):
-                    end = index
-                    break
-            if end is None:
-                raise WorkerError("invalid_xml", "could not locate OOXML text element end")
-            patches.append((end, b' xml:space="preserve"'))
-
-        parser.StartElementHandler = start_element
-        parser.CharacterDataHandler = character_data
-        parser.EndElementHandler = end_element
-        parser.Parse(data, True)
-        if not patches:
-            return data
-        result = data
-        for position, insertion in reversed(patches):
-            result = result[:position] + insertion + result[position:]
-        return result
-
     try:
-        changed_parts = set()
+        updates = {}
         with zipfile.ZipFile(str(path), "r") as source:
             for item in source.infolist():
-                if not (
-                    item.filename.startswith("xl/worksheets/")
-                    or item.filename == "xl/sharedStrings.xml"
-                ):
-                    continue
-                data = source.read(item.filename)
-                if with_namespaces(data) != data:
-                    changed_parts.add(item.filename)
-        if not changed_parts:
+                if _has_spreadsheet_text_part(item.filename):
+                    data = source.read(item)
+                    updated = _preserve_xml_text_whitespace(data)
+                    if updated is not data:
+                        updates[item.filename] = updated
+        if not updates:
             return
         with zipfile.ZipFile(str(path), "r") as source, zipfile.ZipFile(
             str(replacement), "w"
         ) as target:
             for item in source.infolist():
-                data = source.read(item.filename)
-                if item.filename in changed_parts:
-                    data = with_namespaces(data)
-                target.writestr(item, data)
+                updated = updates.get(item.filename)
+                target.writestr(item, source.read(item.filename) if updated is None else updated)
         _replace_workbook_candidate(replacement, path)
     except Exception as error:
         try:
@@ -3001,6 +3149,8 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
             workbook.close()
         raise WorkerError("workbook_open_failed", str(error))
     import_sources: Dict[str, Any] = {}
+    saved_empty_strings = None
+    deferred_empty_strings = set()
     try:
         initial_sheet_names = list(workbook.sheetnames)
         _rewrite_sheet_references_before_rename(workbook, operations)
@@ -3018,15 +3168,26 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
         materialized_by_sheet: Dict[int, Set[str]] = {}
         rewrite_deleted_rows = _row_deletions_only(operations)
         invalidate_delete_caches = False
+        deletion = _descending_row_deletion_map(operations)
+        batch_plain_deletion = deletion is not None and not (
+            any(cell.data_type == "f" for sheet in workbook.worksheets for cell in sheet._cells.values())
+            or any(cell.hyperlink for cell in workbook[deletion[0]]._cells.values())
+        )
         for operation in operations:
             try:
                 if rewrite_deleted_rows:
-                    invalidate_delete_caches |= _prepare_openpyxl_row_deletion(workbook, operation)
-                _apply_operation(workbook, cached_workbook, operation, materialized_by_sheet, import_sources)
+                    invalidate_delete_caches |= _prepare_openpyxl_row_deletion(
+                        workbook, operation, has_formula_cells=not batch_plain_deletion
+                    )
+                if not batch_plain_deletion:
+                    _apply_operation(workbook, cached_workbook, operation, materialized_by_sheet, import_sources)
             except WorkerError:
                 raise
             except Exception as error:
                 raise WorkerError("operation_failed", "{}: {}".format(operation.get("operation"), error))
+        if batch_plain_deletion:
+            sheet, map_row = deletion
+            _delete_plain_rows(workbook[sheet], map_row)
         if not workbook.worksheets:
             raise WorkerError("invalid_output", "workbook must retain at least one worksheet")
         # 就地修改计划：把 id 键控的具体化坐标转换为最终工作表标题键控
@@ -3040,6 +3201,13 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
             workbook.calculation.fullCalcOnLoad = True
             workbook.calculation.forceFullCalc = True
         try:
+            if request.get("preserve_formula_caches") is False and all(
+                operation["operation"] in ("create_sheet", "set_cell_value", "set_formula_text")
+                for operation in operations
+            ):
+                saved_empty_strings, deferred_empty_strings = _write_append_empty_strings(
+                    workbook, input_path, operations
+                )
             workbook.save(str(output_path))
         except Exception as error:
             raise WorkerError("save_failed", str(error))
@@ -3054,20 +3222,30 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
         "verify_sheet_names", request.get("verify_content", True)
     ) is not False
     expected = _final_sheet_names(initial_sheet_names, operations) if verify_sheet_names else ()
+    normalize_styles = request.get("normalize_default_cell_styles", True) is not False
+    # These value/formula-only append plans have no layout edits or tracked
+    # copy ranges. Repair whitespace and layout together on the saved XML.
+    combine_append_repairs = saved_empty_strings is not None and not normalize_styles and not tracked_cells
     try:
-        _preserve_significant_string_whitespace(output_path)
+        if not combine_append_repairs:
+            _preserve_significant_string_whitespace(output_path)
         _materialize_tracked_cells(output_path, tracked_cells)
-        if request.get("normalize_default_cell_styles", True) is not False:
+        if normalize_styles:
             _materialize_explicit_style_attributes(output_path)
         # An adjusted reference may invalidate other sheets through indirect
         # dependencies. Restore the old caches only if the whole plan is independent.
         if preserve_formula_caches and not invalidate_delete_caches:
             _preserve_formula_caches(input_path, output_path, operations, original_cache_values)
         _restore_cell_metadata_package_parts(input_path, output_path, operations)
-        _restore_worksheet_layout(input_path, output_path, operations)
+        _restore_worksheet_layout(input_path, output_path, operations, plain_append=combine_append_repairs)
         _restore_calculation_chain(input_path, output_path, operations)
-        _restore_unmodified_empty_strings(input_path, output_path, operations)
-        _restore_planned_empty_strings(output_path, operations)
+        if saved_empty_strings is None:
+            _restore_unmodified_empty_strings(input_path, output_path, operations)
+            _restore_planned_empty_strings(output_path, operations)
+        elif deferred_empty_strings:
+            _restore_unmodified_empty_strings(
+                input_path, output_path, operations, deferred_empty_strings
+            )
     except Exception:
         # A missing or broken part may be noticed during restoration first.
         valid, issue = _validate_saved_workbook(output_path, expected)
@@ -3077,7 +3255,7 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
     after_hash = _sha256(input_path)
     if after_hash != before_hash:
         raise WorkerError("source_changed", "worker input changed while applying the edit plan")
-    valid, issue = _validate_saved_workbook(output_path, expected)
+    valid, issue = _validate_saved_workbook(output_path, expected, saved_empty_strings)
     if not valid:
         raise WorkerError("saved_output_validation_failed", issue)
     return {
@@ -3098,23 +3276,32 @@ def _apply(request: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _validate_saved_workbook(
-    file_path: Path, expected_sheet_names: Iterable[str]
+    file_path: Path, expected_sheet_names: Iterable[str],
+    expected_empty_strings: Optional[Set[Tuple[str, str]]] = None,
 ) -> Tuple[bool, Optional[str]]:
     import openpyxl
 
     try:
+        # The append path supplies its exact empty-text coordinates, even when
+        # the set is empty. Stream the saved sheets instead of creating a second
+        # editable workbook with a Python Cell for every saved cell.
+        append_readback = expected_empty_strings is not None
         with file_path.open("rb") as saved:
-            workbook = openpyxl.load_workbook(saved)
-        try:
-            missing = sorted(set(expected_sheet_names).difference(workbook.sheetnames))
-            if not workbook.worksheets:
-                issue = "结果文件没有工作表"
-            elif missing:
-                issue = "结果缺少工作表：" + "、".join(missing)
-            else:
-                return True, None
-        finally:
-            workbook.close()
+            workbook = openpyxl.load_workbook(saved, read_only=append_readback)
+            try:
+                missing = sorted(set(expected_sheet_names).difference(workbook.sheetnames))
+                if not workbook.worksheets:
+                    issue = "结果文件没有工作表"
+                elif missing:
+                    issue = "结果缺少工作表：" + "、".join(missing)
+                elif expected_empty_strings is not None:
+                    issue = _validate_saved_append_sheets(saved, workbook, expected_empty_strings)
+                    if issue is None:
+                        return True, None
+                else:
+                    return True, None
+            finally:
+                workbook.close()
     except Exception as error:
         issue = f"保存后的工作簿无法重新打开（{type(error).__name__}）：{error}"
 
@@ -3122,6 +3309,46 @@ def _validate_saved_workbook(
         "轻度校验未通过，已保存文件保留在 %s：%s", file_path, issue
     )
     return False, issue
+
+
+def _validate_saved_append_sheets(saved: Any, workbook: Any,
+                                  expected_empty_strings: Set[Tuple[str, str]]) -> Optional[str]:
+    remaining: Dict[str, Set[str]] = {}
+    for sheet, address in expected_empty_strings:
+        remaining.setdefault(sheet, set()).add(address)
+    style_count = len(workbook._cell_styles)
+    ns = _MAIN_CELL_NS
+    cell_tag, row_tag, column_tag = ns + "c", ns + "row", ns + "col"
+    with zipfile.ZipFile(saved) as package:
+        parts = _worksheet_parts_by_title(package)
+        empty_shared_strings = _empty_shared_strings(package) if remaining else set()
+        for sheet in workbook.worksheets:
+            addresses = remaining.get(sheet.title, set())
+            with package.open(parts[sheet.title]) as stream:
+                elements = ElementTree.iterparse(stream)
+                for _, element in elements:
+                    if element.tag == cell_tag:
+                        address = element.get("r")
+                        style = element.get("s")
+                        if address in addresses and _cell_is_empty_string(element, empty_shared_strings):
+                            addresses.remove(address)
+                    elif element.tag == row_tag:
+                        address = element.get("r")
+                        style = element.get("s")
+                    elif element.tag == column_tag:
+                        address = element.get("min")
+                        style = element.get("style")
+                    else:
+                        continue
+                    if style is not None and not 0 <= int(style) < style_count:
+                        raise ValueError(f"{sheet.title}!{address} 的样式索引无效：{style}")
+                    element.clear()
+                if elements.root.tag != ns + "worksheet":
+                    raise ValueError(f"{sheet.title} 的工作表 XML 无效")
+    for sheet, addresses in remaining.items():
+        if addresses:
+            return f"结果丢失显式空文本：{sheet}!{min(addresses)}"
+    return None
 
 
 def _final_sheet_names(initial_names: List[str], operations: List[Dict[str, Any]]) -> List[str]:

@@ -483,6 +483,15 @@ pub(crate) fn execute_in_place_with_route_config(
     plan: &ExcelEditPlan,
     route_config: &RouteConfig,
 ) -> Result<crate::inplace_edit::InPlaceOutcome> {
+    let expected_hash = crate::file_commit::sha256_file(&plan.input)?;
+    execute_in_place_with_route_config_at_snapshot(plan, route_config, &expected_hash)
+}
+
+pub(crate) fn execute_in_place_with_route_config_at_snapshot(
+    plan: &ExcelEditPlan,
+    route_config: &RouteConfig,
+    expected_hash: &str,
+) -> Result<crate::inplace_edit::InPlaceOutcome> {
     let selection = route_plan(plan, route_config)?;
     let engines = selection.engines();
     let execution_plan = execution_plan_for(plan, route_config, selection.engine);
@@ -491,7 +500,9 @@ pub(crate) fn execute_in_place_with_route_config(
         .map(|engine| capability_for(&execution_plan, InPlaceEngine::from_engine(*engine)))
         .collect::<Vec<_>>();
     let (execution, commit) =
-        crate::edit_plan::apply_plan_in_place(&execution_plan, &capabilities, &platform_id())?;
+        crate::edit_plan::apply_plan_in_place_at_snapshot(
+            &execution_plan, &capabilities, &platform_id(), expected_hash,
+        )?;
     let outcome = crate::inplace_edit::InPlaceOutcome {
         target: commit.target.clone(),
         execution,

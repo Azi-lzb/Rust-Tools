@@ -135,8 +135,17 @@ impl AsposeConversionSession {
             crate::review_output::ReviewDestinationScope::enter_if_unset(output);
         (|| -> Result<()> {
             let mut saved = excel_reader::read_workbook(&candidate)?;
-            let completed_shared_formulas =
-                !has_vba && complete_shared_formula_inventory(&input, &candidate, &mut source)?;
+            if !has_vba && is_biff8(&input)? {
+                let mut comments = excel_xls_simple::read_biff8_comments(&input)?;
+                for sheet in &mut source.sheets {
+                    sheet.comments = comments.remove(&sheet.name)
+                        .with_context(|| format!("missing BIFF8 comment inventory: {}", sheet.name))?;
+                }
+                ensure!(comments.is_empty(), "unexpected BIFF8 comment inventory worksheets");
+            }
+            let has_source_arrays = !has_vba && has_biff8_array_formulas(&input)?;
+            let completed_shared_formulas = !has_vba && !has_source_arrays
+                && complete_shared_formula_inventory(&input, &candidate, &mut source)?;
             if completed_shared_formulas {
                 for sheet in &mut source.sheets {
                     for formula in sheet.formulas.values_mut() {
@@ -151,7 +160,9 @@ impl AsposeConversionSession {
                     }
                 }
             }
-            let array_results = if input
+            let array_results = if has_source_arrays {
+                validate_biff8_formula_inventory(&input, &candidate, &mut source, &mut saved)?
+            } else if input
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
             {
@@ -164,11 +175,15 @@ impl AsposeConversionSession {
             } else {
                 excel_editor::ArrayFormulaResults::default()
             };
-            crate::aspose_integration::validate_recalculated_workbook_with_arrays(
-                &source,
-                &saved,
-                &array_results,
-            )?;
+            let validate = crate::aspose_integration::validate_recalculated_workbook_with_arrays;
+            if let Err(original_error) = validate(&source, &saved, &array_results) {
+                if has_vba || has_source_arrays || !is_biff8(&input)? {
+                    return Err(original_error);
+                }
+                let arrays = validate_biff8_formula_inventory(&input, &candidate, &mut source, &mut saved)
+                    .with_context(|| format!("{original_error:#}; independent BIFF8 formula validation failed"))?;
+                validate(&source, &saved, &arrays)?;
+            }
             if input
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"))
@@ -221,6 +236,48 @@ impl AsposeConversionSession {
         writeln!(log, "{report}")?;
         Ok(serde_json::to_string(&report)?)
     }
+}
+
+fn is_biff8(input: &Path) -> Result<bool> {
+    let stream = aspose_rea_biff::biff_records::read_workbook_stream(input)?;
+    Ok(stream.get(4..6) == Some(&0x0600_u16.to_le_bytes()))
+}
+
+fn has_biff8_array_formulas(input: &Path) -> Result<bool> {
+    use aspose_rea_biff::biff_records::{list_worksheet_root_records, read_workbook_stream};
+    let stream = read_workbook_stream(input)?;
+    if stream.get(4..6) != Some(&0x0600_u16.to_le_bytes()) {
+        return Ok(false);
+    }
+    Ok(list_worksheet_root_records(&stream)?.iter().skip(1).any(|(_, records)| {
+        records.iter().any(|(id, _, _)| *id == 0x0221)
+    }))
+}
+
+fn validate_biff8_formula_inventory(
+    input: &Path,
+    candidate: &Path,
+    source: &mut excel_reader::WorkbookDump,
+    saved: &mut excel_reader::WorkbookDump,
+) -> Result<excel_editor::ArrayFormulaResults> {
+    let formulas = aspose_rea_biff::read_qualified_criteria_formulas(input)?;
+    let mut inventory = excel_xls_simple::read_biff8_formula_validation_with_source_formulas(input, candidate, &formulas)?;
+    let arrays = excel_editor::ArrayFormulaResults::from_references(inventory.array_ranges)?;
+    ensure!(
+        arrays == excel_editor::ArrayFormulaResults::read(candidate)?,
+        "Aspose 转换改变数组公式结果范围"
+    );
+    for sheet in &mut source.sheets {
+        sheet.formulas = inventory.formulas.remove(&sheet.name)
+            .with_context(|| format!("missing BIFF8 formula inventory: {}", sheet.name))?;
+    }
+    ensure!(inventory.formulas.is_empty(), "unexpected BIFF8 formula inventory worksheets");
+    for sheet in source.sheets.iter_mut().chain(&mut saved.sheets) {
+        for formula in sheet.formulas.values_mut() {
+            *formula = legacy_formula_spacing(formula);
+        }
+    }
+    Ok(arrays)
 }
 
 fn complete_shared_formula_inventory(

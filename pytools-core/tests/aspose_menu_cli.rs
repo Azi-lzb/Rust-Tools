@@ -160,12 +160,20 @@ fn calc_choice_is_before_template_and_cancel_keeps_configuration() -> Result<()>
     assert_ok(&out);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("选择本次计算模式"), "{text}");
+    let auto = text.find("1 自动路由（").context("missing automatic mode")?;
+    let betteroffice = text.find("2 BetterOffice").context("missing BetterOffice mode")?;
+    let rea = text.find("3 ASPOSE RUST").context("missing ASPOSE RUST mode")?;
+    assert!(auto < betteroffice && betteroffice < rea, "{text}");
     if cfg!(windows) {
-        assert!(text.contains("2 Excel/WPS COM（1× 基准）"), "{text}");
-        assert!(text.contains("3 BetterOffice（0.04× 快）"), "{text}");
+        let com = text.find("4 Excel/WPS COM（1× 基准）").context("missing COM mode")?;
+        assert!(rea < com, "{text}");
+        for (option, engine) in [("2 BetterOffice", "betteroffice"), ("3 ASPOSE RUST", "aspose-rust")] {
+            let timing = pytools_core::engine_reference::menu_timing("1-5", engine);
+            assert!(!timing.is_empty(), "missing validation benchmark for {engine}");
+            assert!(text.contains(&format!("{option}{timing}")), "{text}");
+        }
     } else {
-        assert!(text.contains("3 BetterOffice（本平台耗时待测）"), "{text}");
-        assert!(!text.contains("2 Excel/WPS COM"), "{text}");
+        assert!(!text.contains("4 Excel/WPS COM"), "{text}");
     }
     assert!(!text.contains("选择按模板校验区域提取校验的模板工作簿"), "{text}");
     assert!(!r.join("output").exists());

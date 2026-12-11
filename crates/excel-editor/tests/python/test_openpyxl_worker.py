@@ -90,6 +90,23 @@ class OpenpyxlWorkerTests(unittest.TestCase):
         imported.save(self.import_source)
         self._add_formula_cache(self.import_source, "xl/worksheets/sheet1.xml", "C1", "2")
 
+    def test_whitespace_repair_preserves_multiple_text_nodes_in_order(self):
+        worker = load_worker()
+        part = "xl/sharedStrings.xml"
+        candidate = self.root / "candidate.xlsx"
+        ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        space = "{http://www.w3.org/XML/1998/namespace}space"
+        texts = '<si><t> x</t></si><si><t>y </t></si><si><t xml:space="preserve"> z </t></si><si><t>plain</t></si>'
+        with zipfile.ZipFile(candidate, "w") as archive:
+            archive.writestr(part, f'<sst xmlns="{ns}">{texts * 512}</sst>')
+
+        worker._preserve_significant_string_whitespace(candidate)
+        with zipfile.ZipFile(candidate) as archive:
+            strings = ET.fromstring(archive.read(part))
+        actual = [(element.text, element.get(space)) for element in strings.iter(f"{{{ns}}}t")]
+        expected = [(" x", "preserve"), ("y ", "preserve"), (" z ", "preserve"), ("plain", None)]
+        self.assertEqual(actual, expected * 512)
+
     def test_import_operations_reuse_source_views_within_request(self):
         import importlib.util
         from unittest.mock import patch
@@ -587,6 +604,57 @@ class OpenpyxlWorkerTests(unittest.TestCase):
         self.assertIn("DeleteMe", saved.sheetnames)
         self.assertIsNone(saved["DeleteMe"]["A1"].value)
         saved.close()
+
+    def test_descending_deletions_move_sparse_cells_comments_and_row_dimensions(self):
+        worker = load_worker()
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = "Data"
+        sheet["A1"] = "header"
+        sheet["A3"] = "delete lower"
+        sheet["A7"] = "delete higher"
+        sheet["E10"] = "retain"
+        sheet["E10"].comment = openpyxl.comments.Comment("note", "tester")
+        sheet["E10"].number_format = "0.00"
+        sheet.row_dimensions[10].height = 24
+        workbook.save(self.source)
+        workbook.close()
+        output = self.root / "batch-delete.xlsx"
+        plan = self.base_plan(output, [
+            operation("delete_rows", sheet="Data", first_row=7, count=1),
+            operation("delete_rows", sheet="Data", first_row=3, count=1),
+        ])
+        with patch.object(worker, "_delete_plain_rows", wraps=worker._delete_plain_rows) as batch:
+            self.assertEqual(worker._apply(worker_request(plan, output))["status"], "applied")
+            batch.assert_called_once()
+        result = openpyxl.load_workbook(output)
+        try:
+            self.assertEqual(result["Data"]["A1"].value, "header")
+            self.assertIsNone(result["Data"]["A3"].value)
+            self.assertIsNone(result["Data"]["A6"].value)
+            self.assertEqual(result["Data"]["E8"].value, "retain")
+            self.assertEqual(result["Data"]["E8"].comment.text, "note")
+            self.assertEqual(result["Data"]["E8"].number_format, "0.00")
+            self.assertEqual(result["Data"].row_dimensions[8].height, 24)
+        finally:
+            result.close()
+
+    def test_delete_rows_detects_conditional_formatting_before_loading_cells(self):
+        from openpyxl.formatting.rule import FormulaRule
+
+        worker = load_worker()
+        workbook = openpyxl.load_workbook(self.source)
+        workbook["Notes"].conditional_formatting.add("A1:A3", FormulaRule(formula=["A1>0"]))
+        workbook.save(self.source)
+        workbook.close()
+        output = self.root / "blocked-delete.xlsx"
+        plan = self.base_plan(output, [operation("delete_rows", sheet="Data", first_row=3, count=1)])
+        plan["workbook"]["features_present"] = ["conditional_formatting"]
+        with patch.object(openpyxl, "load_workbook") as load:
+            with self.assertRaisesRegex(worker.WorkerError, "Notes.*条件格式"):
+                worker._apply(worker_request(plan, output))
+            load.assert_not_called()
+        self.assertFalse(output.exists())
 
     def test_delete_rows_rewrites_formulas_and_names_in_sequential_coordinates(self):
         from openpyxl.workbook.defined_name import DefinedName
@@ -1134,6 +1202,57 @@ class OpenpyxlWorkerTests(unittest.TestCase):
         self.assertEqual(response["error"]["kind"], "operation_failed")
         self.assertFalse(output.exists())
 
+    def test_append_saves_literal_empty_text_without_package_repair(self):
+        from openpyxl.cell.rich_text import CellRichText
+
+        worker = load_worker()
+        workbook = openpyxl.load_workbook(self.source)
+        workbook["Data"]["A4"] = CellRichText([""])
+        workbook["Data"]["B4"] = CellRichText([""])
+        workbook["Data"]["C4"] = '=""'
+        workbook["Notes"]["B1"] = CellRichText([""])
+        workbook["Data"].column_dimensions["B"].width = 24
+        workbook["Data"].oddHeader.center.text = "Append report"
+        workbook.save(self.source)
+        workbook.close()
+        source_sha = digest(self.source)
+        output = self.root / "append-empty-text.xlsx"
+        plan = self.base_plan(output, [
+            operation("set_cell_value", sheet="Data", cell="B4",
+                      value={"type": "blank"}),
+            operation("set_cell_value", sheet="Data", cell="A5",
+                      value={"type": "text", "value": ""}),
+            operation("set_cell_value", sheet="Data", cell="B5",
+                      value={"type": "text", "value": " added "}),
+        ])
+        request = worker_request(plan, output)
+        request["preserve_formula_caches"] = False
+        request["normalize_default_cell_styles"] = False
+        with (patch.object(worker, "_restore_unmodified_empty_strings") as restore_existing,
+              patch.object(worker, "_restore_planned_empty_strings") as restore_new,
+              patch.object(worker, "_preserve_significant_string_whitespace") as separate_whitespace):
+            self.assertEqual(worker._apply(request)["status"], "applied")
+            restore_existing.assert_not_called()
+            restore_new.assert_not_called()
+            separate_whitespace.assert_not_called()
+        self.assertEqual(worker._explicit_empty_strings(output), {
+            ("Data", "A4"), ("Data", "A5"), ("Notes", "B1"),
+        })
+        for address in ("B4", "C4"):
+            with self.subTest(address=address), self.assertLogs(level="WARNING"):
+                valid, issue = worker._validate_saved_workbook(output, ["Data"], {("Data", address)})
+                self.assertFalse(valid)
+                self.assertIn(f"Data!{address}", issue)
+        with output.open("rb") as saved:
+            workbook = openpyxl.load_workbook(saved)
+            self.assertIsNone(workbook["Data"]["B4"].value)
+            self.assertEqual(workbook["Data"]["C4"].value, '=""')
+            self.assertEqual(workbook["Data"]["B5"].value, " added ")
+            self.assertEqual(workbook["Data"].column_dimensions["B"].width, 24)
+            self.assertEqual(workbook["Data"].oddHeader.center.text, "Append report")
+            workbook.close()
+        self.assertEqual(digest(self.source), source_sha)
+
     def test_append_does_not_scan_existing_formula_caches_or_force_recalculation(self):
         worker = load_worker()
         workbook = openpyxl.load_workbook(self.source)
@@ -1393,6 +1512,9 @@ class SavedWorkbookStructureTest(unittest.TestCase):
         )
         valid, _ = self.validate(target, ["Data"])
         self.assertFalse(valid)
+        valid, issue = self.validate(target, ["Data"], set())
+        self.assertFalse(valid)
+        self.assertIn("Data!A1", issue)
 
     def test_out_of_range_column_dimension_style_is_rejected(self):
         target = self.root / "column-style-oob.xlsx"
@@ -1410,6 +1532,25 @@ class SavedWorkbookStructureTest(unittest.TestCase):
         )
         valid, _ = self.validate(target, ["Data"])
         self.assertFalse(valid)
+        valid, issue = self.validate(target, ["Data"], set())
+        self.assertFalse(valid)
+        self.assertIn("Data!1", issue)
+
+    def test_append_readback_checks_sheet_xml_after_the_last_expected_cell(self):
+        target = self.root / "truncated.xlsx"
+        self._workbook_with_styles(
+            target,
+            cellxfs_body='<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>',
+            declared_count=1,
+            sheet_xml=(
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<dimension ref="A1"/><sheetData><row r="1"><c r="A1" t="inlineStr">'
+                '<is><t/></is></c></row></sheetData>'
+            ),
+        )
+        valid, issue = self.validate(target, ["Data"], {("Data", "A1")})
+        self.assertFalse(valid)
+        self.assertIn("ParseError", issue)
 
     def test_count_mismatch_passes_when_openpyxl_can_load(self):
         target = self.root / "mismatch.xlsx"

@@ -72,45 +72,227 @@ struct CacheUpdate {
     cache: FormulaCache,
 }
 
-/// Correct formula text only when the candidate contains the exact output of
-/// the old BIFF decoder for that same source sheet and cell.
+const LEGACY_FUTURE_FUNCTION_PREFIX: &str = "User(_xlfn.";
+const LEGACY_IFERROR_PREFIX: &str = "User(_xlfn.IFERROR,";
+
+fn has_unresolved_future_function(formula: &str) -> bool {
+    let mut quoted = false;
+    let mut previous_is_name_char = false;
+    for (offset, ch) in formula.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        if !quoted
+            && !previous_is_name_char
+            && formula[offset..].starts_with(LEGACY_FUTURE_FUNCTION_PREFIX)
+        {
+            return true;
+        }
+        previous_is_name_char = ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\');
+    }
+    false
+}
+
+fn verified_legacy_iferror<'a>(legacy: &str, decoded: &'a str) -> Option<&'a str> {
+    let arguments = legacy.strip_prefix(LEGACY_IFERROR_PREFIX)?;
+    (decoded.strip_prefix("IFERROR(") == Some(arguments)).then_some(decoded)
+}
+
+/// Check formula coverage against the source BIFF records independently of
+/// formula decoding. Array and data-table results may share a single anchor.
+pub(crate) fn verify_converted_formula_cells(source: &Path, candidate: &Path) -> Result<usize> {
+    use aspose_rea_biff::biff_records::{list_worksheet_root_records, read_workbook_stream};
+
+    let stream = read_workbook_stream(source)?;
+    let parts: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(candidate)?.into_iter().collect();
+    let mut archive = ZipArchive::new(File::open(candidate)?)?;
+    let mut checked = 0;
+    let mut loss = crate::conversion::FormulaLoss {
+        missing: 0,
+        cache_only: 0,
+        locations: Vec::new(),
+        review_copy: None,
+    };
+    for (sheet, records) in list_worksheet_root_records(&stream)?.into_iter().skip(1) {
+        let formula_records = records.into_iter().filter(|record| record.0 == 0x0006);
+        let mut formula_records = formula_records.peekable();
+        if formula_records.peek().is_none() {
+            continue;
+        }
+        let part = parts.get(&sheet).with_context(|| format!("公式校验缺少工作表「{sheet}」"))?;
+        let mut xml = String::new();
+        archive.by_name(part)?.read_to_string(&mut xml)?;
+        let doc = Document::parse(&xml)?;
+        let mut formulas = BTreeSet::new();
+        let mut shared_anchors = BTreeSet::new();
+        let mut shared_members = Vec::new();
+        let mut groups = Vec::new();
+        for formula in doc.descendants().filter(|node| node.has_tag_name((MAIN_NS, "f"))) {
+            let Some(cell) = formula.parent_element().filter(|cell| cell.has_tag_name((MAIN_NS, "c"))) else {
+                continue;
+            };
+            let address = cell.attribute("r").context("候选公式缺少单元格地址")?;
+            let has_text = formula.text().is_some_and(|text| !text.trim().is_empty());
+            let kind = formula.attribute("t");
+            if let Some(id) = formula.attribute("si").filter(|_| kind == Some("shared")) {
+                if has_text {
+                    shared_anchors.insert(id);
+                } else {
+                    shared_members.push((address, id));
+                }
+            }
+            if matches!(kind, Some("array" | "dataTable")) {
+                let reference = formula.attribute("ref").context("候选公式组缺少范围")?;
+                let anchor = reference.split(':').next().context("候选公式组缺少锚点")?;
+                ensure!(parse_a1_cell(anchor)? == parse_a1_cell(address)?,
+                    "候选公式组锚点和范围不一致：{sheet}!{address}");
+                if has_text || (kind == Some("dataTable") && formula.attribute("r1").is_some()) {
+                    groups.push(reference.to_owned());
+                    formulas.insert(address);
+                }
+            } else if has_text {
+                formulas.insert(address);
+            }
+        }
+        formulas.extend(shared_members.into_iter().filter_map(|(cell, id)| {
+            shared_anchors.contains(id).then_some(cell)
+        }));
+        let groups = excel_editor::ArrayFormulaResults::from_references(BTreeMap::from([
+            (sheet.clone(), groups),
+        ]))?;
+        let mut missing_cells = BTreeSet::new();
+        for (_, offset, len) in formula_records {
+            ensure!(len >= 4, "源 XLS 公式记录缺少坐标：{sheet}");
+            let row = u16::from_le_bytes([stream[offset + 4], stream[offset + 5]]);
+            let col = u16::from_le_bytes([stream[offset + 6], stream[offset + 7]]);
+            let address = row_col_to_cell(u32::from(row), u32::from(col));
+            checked += 1;
+            if !formulas.contains(address.as_str()) && !groups.contains(&sheet, &address)? {
+                if loss.locations.len() < 10 {
+                    loss.locations.push(format!("{sheet}!{address}"));
+                }
+                missing_cells.insert(address);
+            }
+        }
+        if !missing_cells.is_empty() {
+            loss.missing += missing_cells.len();
+            loss.cache_only += doc
+                .descendants()
+                .filter(|cell| {
+                    cell.has_tag_name((MAIN_NS, "c"))
+                        && cell.attribute("r").is_some_and(|r| missing_cells.contains(r))
+                        && cell.children().any(|value| {
+                            value.has_tag_name((MAIN_NS, "is"))
+                                || value.has_tag_name((MAIN_NS, "v"))
+                                    && (value.text().is_some() || cell.attribute("t") == Some("str"))
+                        })
+                })
+                .count();
+        }
+    }
+    if loss.missing != 0 {
+        return Err(loss.into());
+    }
+    Ok(checked)
+}
+
+/// Correct candidate formulas only when source BIFF8 decoding proves the
+/// corrected formula at the same sheet and cell.
 pub(crate) fn correct_converted_formulas(source: &Path, candidate: &Path) -> Result<usize> {
     let corrections = excel_xls_simple::legacy_formula_corrections(source)?;
-    if corrections.is_empty() {
-        return Ok(0);
-    }
     let original = fs::read(candidate)?;
-    let package = PackageView::parse(&original)?;
+    let mut archive = ZipArchive::new(Cursor::new(original.as_slice()))?;
+    let workbook = read_part(&mut archive, "xl/workbook.xml")?;
+    let relationships = read_part(&mut archive, "xl/_rels/workbook.xml.rels")?;
+    let sheets = workbook_sheets(&workbook, &relationships)?;
+    let mut decoded_formulas = None;
     let mut parts = BTreeMap::new();
     let mut count = 0;
-    for sheet in &package.sheets {
-        let Some(corrections) = corrections.get(&sheet.name) else {
+    for sheet in &sheets {
+        let sheet_corrections = corrections.get(&sheet.name);
+        let part = read_part(&mut archive, &sheet.part)?;
+        let xml = std::str::from_utf8(&part)?;
+        if sheet_corrections.is_none() && !xml.contains(LEGACY_FUTURE_FUNCTION_PREFIX) {
             continue;
-        };
-        let xml = std::str::from_utf8(&package.parts[&sheet.part])?;
+        }
         let document = Document::parse(xml)?;
+        let shared_iferror_ids = document
+            .descendants()
+            .filter(|node| node.has_tag_name((MAIN_NS, "f")))
+            .filter(|node| node.attribute("t") == Some("shared"))
+            .filter(|node| node.text().is_some_and(|text| text.starts_with(LEGACY_IFERROR_PREFIX)))
+            .filter_map(|node| node.attribute("si"))
+            .collect::<BTreeSet<_>>();
         let mut edits = Vec::new();
         for cell in document.descendants().filter(|node| node.has_tag_name((MAIN_NS, "c"))) {
-            let Some((legacy, corrected)) = cell.attribute("r").and_then(|r| corrections.get(r))
-            else {
+            let Some(address) = cell.attribute("r") else {
                 continue;
             };
-            let Some(formula) = cell.children().find(|node| node.has_tag_name((MAIN_NS, "f")))
-            else {
+            let Some(formula) = cell.children().find(|node| node.has_tag_name((MAIN_NS, "f"))) else {
                 continue;
             };
-            if !matches!(formula.attribute("t"), None | Some("normal"))
-                || formula.text() != Some(legacy)
-            {
-                continue;
-            }
-            let text = formula.first_child().filter(|node| node.is_text())
+            let text = formula.text();
+            let ordinary = matches!(formula.attribute("t"), None | Some("normal"));
+            let shared_iferror = formula.attribute("t") == Some("shared")
+                && formula.attribute("si").is_some_and(|id| shared_iferror_ids.contains(id));
+            let corrected = if shared_iferror || text.is_some_and(|text| text.starts_with(LEGACY_IFERROR_PREFIX)) {
+                ensure!(
+                    ordinary || shared_iferror,
+                    "旧版 IFERROR 公式类型无法核验：{}!{address}",
+                    sheet.name
+                );
+                if decoded_formulas.is_none() {
+                    decoded_formulas = Some((
+                        excel_xls_simple::read_biff8_formulas(source, candidate)?,
+                        excel_reader::read_workbook(candidate)?,
+                    ));
+                }
+                let (inventory, saved) = decoded_formulas.as_ref().expect("formula inventory initialized");
+                let expanded = saved.sheets.iter()
+                    .find(|saved_sheet| saved_sheet.name == sheet.name)
+                    .and_then(|saved_sheet| saved_sheet.formulas.get(address))
+                    .with_context(|| format!("转换候选缺少已展开的 IFERROR 公式：{}!{address}", sheet.name))?;
+                let decoded = inventory.get(&sheet.name)
+                    .and_then(|formulas| formulas.get(address))
+                    .and_then(|decoded| verified_legacy_iferror(expanded, decoded))
+                    .with_context(|| format!("转换候选的 IFERROR 无法与原公式核对：{}!{address}", sheet.name))?;
+                if shared_iferror && text.is_none() {
+                    // Shared members change when the anchor is rewritten.
+                    count += 1;
+                    continue;
+                }
+                ensure!(
+                    text == Some(expanded.as_str()) && (!shared_iferror || formula.attribute("ref").is_some()),
+                    "转换候选的 IFERROR 公式锚点不一致：{}!{address}",
+                    sheet.name
+                );
+                decoded
+            } else {
+                ensure!(
+                    !text.is_some_and(has_unresolved_future_function),
+                    "转换候选包含未解析的 BIFF8 扩展函数：{}!{address}",
+                    sheet.name
+                );
+                let Some((legacy, corrected)) = sheet_corrections.and_then(|entries| entries.get(address)) else {
+                    continue;
+                };
+                if !ordinary || text != Some(legacy.as_str()) {
+                    continue;
+                }
+                corrected.as_str()
+            };
+            ensure!(
+                !has_unresolved_future_function(corrected),
+                "转换候选包含未解析的 BIFF8 扩展函数：{}!{address}",
+                sheet.name
+            );
+            let node = formula.first_child().filter(|node| node.is_text())
                 .context("转换候选公式缺少文本节点")?;
-            ensure!(text.next_sibling().is_none(), "转换候选公式文本结构不受支持");
-            edits.push((text.range(), escape_xml_text(corrected)));
+            ensure!(node.next_sibling().is_none(), "转换候选公式文本结构不受支持");
+            edits.push((node.range(), escape_xml_text(corrected)));
+            count += 1;
         }
         if !edits.is_empty() {
-            count += edits.len();
             let mut patched = xml.to_owned();
             for (range, replacement) in edits.into_iter().rev() {
                 patched.replace_range(range, &replacement);
@@ -162,14 +344,16 @@ pub(crate) fn recalculate_converted_formula_caches(path: &Path) -> Result<Conver
             .descendants()
             .filter(|node| node.has_tag_name((MAIN_NS, "f")))
         {
-            ensure!(
-                matches!(node.attribute("t"), None | Some("normal" | "shared")),
-                "包含数组公式或模拟运算表，保留原缓存"
-            );
             let reference = node
                 .parent()
                 .and_then(|cell| cell.attribute("r"))
                 .context("公式单元格缺少地址")?;
+            ensure!(
+                matches!(node.attribute("t"), None | Some("normal" | "shared")),
+                "{}!{} 包含数组公式或模拟运算表，保留原缓存",
+                sheet.name,
+                node.attribute("ref").unwrap_or(reference)
+            );
             ensure!(
                 entries
                     .insert(reference.to_owned(), node.text().unwrap_or_default().to_owned())
@@ -394,10 +578,7 @@ pub fn recalculate_external_formula_caches(path: &Path) -> Result<ExternalFormul
     let original =
         fs::read(path).with_context(|| format!("read XLSX candidate {}", path.display()))?;
     let package = PackageView::parse(&original)?;
-    if package.external_links.is_empty() {
-        return Ok(ExternalFormulaRecalcReport::default());
-    }
-
+    let has_external_links = !package.external_links.is_empty();
     let mut report = ExternalFormulaRecalcReport::default();
     let mut formula_cells = Vec::new();
     for (sheet_index, sheet) in package.sheets.iter().enumerate() {
@@ -405,7 +586,11 @@ pub fn recalculate_external_formula_caches(path: &Path) -> Result<ExternalFormul
             .parts
             .get(&sheet.part)
             .with_context(|| format!("missing worksheet part {}", sheet.part))?;
-        let document = Document::parse(std::str::from_utf8(xml)?)?;
+        let xml = std::str::from_utf8(xml)?;
+        if !has_external_links && !xml.contains("array") && !xml.contains("dataTable") {
+            continue;
+        }
+        let document = Document::parse(xml)?;
         for cell in document
             .descendants()
             .filter(|node| node.has_tag_name((MAIN_NS, "c")))
@@ -416,8 +601,17 @@ pub fn recalculate_external_formula_caches(path: &Path) -> Result<ExternalFormul
             else {
                 continue;
             };
+            if let Some(kind @ ("array" | "dataTable")) = formula_node.attribute("t") {
+                let kind = if kind == "array" { "数组公式" } else { "模拟运算表" };
+                let address = formula_node.attribute("ref").or_else(|| cell.attribute("r")).unwrap_or("?");
+                report.skipped.push(format!(
+                    "{}!{address} 的{kind}保留原缓存",
+                    sheet.name,
+                ));
+                continue;
+            }
             let formula = formula_node.text().unwrap_or_default().trim().to_owned();
-            if !formula.contains('[') {
+            if !has_external_links || !formula.contains('[') {
                 continue;
             }
             if formula_node
@@ -1320,6 +1514,81 @@ mod tests {
     };
     use anyhow::Context;
     use std::collections::HashMap;
+
+    #[test]
+    fn formula_coverage_rejects_a_saved_number_in_place_of_a_formula() -> anyhow::Result<()> {
+        use super::verify_converted_formula_cells;
+        use crate::conversion_engine::{TempDirGuard, unique_temp_dir};
+        use rust_xlsxwriter::{Formula, Workbook};
+        use std::{fs, path::Path};
+
+        let scratch = TempDirGuard(unique_temp_dir(&std::env::temp_dir().canonicalize()?)?);
+        let source = scratch.0.join("source.xls");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sheet_rename/com_input.xls"),
+            &source,
+        )?;
+        let candidate = scratch.0.join("result.xlsx");
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet().set_name("人民币")?;
+        let sheet = workbook.add_worksheet().set_name("外币")?;
+        sheet.write_number(0, 0, 2)?;
+        sheet.write_formula(1, 0, Formula::new("1+1").set_result("2"))?;
+        workbook.save(&candidate)?;
+        let error = verify_converted_formula_cells(&source, &candidate).unwrap_err();
+        assert!(error.to_string().contains("外币!A1"), "{error:#}");
+        let loss = crate::conversion::FormulaLoss::from_error(&error).context("missing formula loss details")?;
+        assert_eq!((loss.missing, loss.cache_only), (1, 1));
+
+        workbook
+            .worksheet_from_name("外币")?
+            .write_formula(0, 0, Formula::new("1+1").set_result("2"))?;
+        workbook.save(&candidate)?;
+        assert_eq!(verify_converted_formula_cells(&source, &candidate)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pure_rust_reports_group_cache_without_external_links() -> anyhow::Result<()> {
+        use crate::conversion_engine::{TempDirGuard, unique_temp_dir};
+        use rust_xlsxwriter::{Formula, Workbook};
+
+        let scratch = TempDirGuard(unique_temp_dir(&std::env::temp_dir().canonicalize()?)?);
+        let candidate = scratch.0.join("array.xlsx");
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet().write_array_formula(
+            1, 1, 3, 1, Formula::new("A2:A4*2").set_result("0"),
+        )?;
+        workbook.save(&candidate)?;
+        let report = recalculate_external_formula_caches(&candidate)?;
+        assert!(report.recalculated.is_empty());
+        assert_eq!(report.skipped, ["Sheet1!B2:B4 的数组公式保留原缓存"]);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_iferror_requires_the_same_source_arguments() {
+        use super::verified_legacy_iferror;
+
+        let legacy = r#"User(_xlfn.IFERROR,(C5-B5)/B5,"")"#;
+        let decoded = r#"IFERROR((C5-B5)/B5,"")"#;
+        assert_eq!(verified_legacy_iferror(legacy, decoded), Some(decoded));
+        assert_eq!(
+            verified_legacy_iferror(legacy, r#"IFERROR((C6-B6)/B6,"")"#),
+            None
+        );
+        assert_eq!(verified_legacy_iferror("User(Custom,A1,0)", "IFERROR(A1,0)"), None);
+    }
+
+    #[test]
+    fn refuses_unresolved_future_calls_without_treating_literals_as_calls() {
+        use super::has_unresolved_future_function;
+
+        assert!(has_unresolved_future_function("User(_xlfn.IFNA,A1,0)"));
+        assert!(has_unresolved_future_function("IFERROR(User(_xlfn.XLOOKUP,A1),0)"));
+        assert!(!has_unresolved_future_function(r#"IF(A1,"""User(_xlfn.IFNA,A1,0)""",_xlfn.IFNA(A1,0))"#));
+        assert!(!has_unresolved_future_function("MyUser(_xlfn.IFNA,A1,0)"));
+    }
 
     #[test]
     fn converted_formula_caches_prefer_aspose_and_fall_back_without_losing_the_candidate()

@@ -20,7 +20,7 @@ use crate::{
 #[derive(Clone, Debug)]
 struct SharedFormula {
     formula: String,
-    range: Dimensions,
+    anchor: (u32, u32),
 }
 
 /// Workbook-level context used when reading cell values.
@@ -347,7 +347,8 @@ where
                         }
                         formulas[shared_index] = Some(SharedFormula {
                             formula: formula.clone(),
-                            range,
+                            // The declared range can start before the cell carrying the formula.
+                            anchor: pos,
                         });
                     }
                     Ok(Some(FormulaMetadata::Shared {
@@ -362,7 +363,7 @@ where
                             .get(shared_index)
                             .and_then(|template| template.as_ref())
                             .map(|template| {
-                                expand_shared_formula(&template.formula, template.range.start, pos)
+                                expand_shared_formula(&template.formula, template.anchor, pos)
                             })
                             .transpose()?
                     } else {

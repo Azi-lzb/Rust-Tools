@@ -13,9 +13,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use crate::betteroffice_edit::BetterOfficeAdapter;
+
+// Appending even a few rows saves and verifies the entire target workbook.
+const OPENPYXL_APPEND_TIMEOUT: Duration = Duration::from_secs(300);
 
 thread_local! {
     static APPEND_ONLY: Cell<bool> = const { Cell::new(false) };
@@ -197,7 +201,9 @@ pub(crate) fn apply_plan(
                 )
                 .with_default_cell_style_normalization(crate::result_validation::check_content());
                 let backend = if APPEND_ONLY.with(Cell::get) {
-                    backend.without_formula_cache_preservation()
+                    backend
+                        .without_formula_cache_preservation()
+                        .with_apply_timeout(OPENPYXL_APPEND_TIMEOUT)?
                 } else {
                     backend
                 };

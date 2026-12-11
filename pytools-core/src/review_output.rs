@@ -19,6 +19,47 @@ thread_local! {
     static DESTINATION: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static DEFERRED_NOTICES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Report rejected candidates only if automatic conversion could not publish a result.
+pub(crate) struct ReviewNoticeScope(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl ReviewNoticeScope {
+    pub(crate) fn defer() -> Self {
+        DEFERRED_NOTICES.with(|notices| {
+            debug_assert!(notices.borrow().is_none());
+            notices.replace(Some(Vec::new()));
+        });
+        Self(std::marker::PhantomData)
+    }
+
+    pub(crate) fn conversion_succeeded(&self) {
+        DEFERRED_NOTICES.with(|notices| notices.borrow_mut().take());
+    }
+}
+
+impl Drop for ReviewNoticeScope {
+    fn drop(&mut self) {
+        if let Some(notices) = DEFERRED_NOTICES.with(|notices| notices.borrow_mut().take()) {
+            for notice in notices {
+                eprintln!("{notice}");
+            }
+        }
+    }
+}
+
+fn emit_review_notice(notice: String) {
+    DEFERRED_NOTICES.with(|deferred| {
+        if let Some(notices) = deferred.borrow_mut().as_mut() {
+            notices.push(notice);
+        } else {
+            eprintln!("{notice}");
+        }
+    });
+}
+
 /// Keep review artifacts beside the user-facing output, never a private seed.
 pub(crate) struct ReviewDestinationScope(
     Option<PathBuf>,
@@ -259,10 +300,10 @@ pub fn preserve_failed_candidate(
                 None
             }
         };
-        eprintln!(
+        emit_review_notice(format!(
             "业务校验与预期不符，原文件未覆盖；待核对副本已保存：{}。此副本未通过业务校验，请自行核对。",
             output.display()
-        );
+        ));
         return Ok(Some(ValidationReviewOutput {
             path: output,
             validation_issue: issue.clone(),
@@ -289,6 +330,10 @@ pub fn preserve_failed_candidate_at(
 
 #[derive(Debug)]
 pub(crate) struct ReviewSaved(ValidationReviewOutput);
+pub(crate) fn review_copy_path(error: &anyhow::Error) -> Option<&Path> {
+    error.downcast_ref::<ReviewSaved>().map(|review| review.0.path.as_path())
+}
+
 impl std::fmt::Display for ReviewSaved {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

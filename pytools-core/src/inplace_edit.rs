@@ -286,6 +286,21 @@ fn execute_in_place_with_engine(
     })
 }
 
+pub fn execute_in_place_at_snapshot(
+    plan: &ExcelEditPlan,
+    expected_hash: &str,
+) -> Result<InPlaceOutcome> {
+    use crate::excel_edit_router::{execute_in_place_with_route_config_at_snapshot, RouteConfig, ROUTE_ENV};
+    if let Some(config) = crate::aspose_edit::route_override() {
+        return execute_in_place_with_route_config_at_snapshot(plan, &config, expected_hash);
+    }
+    if std::env::var_os(ROUTE_ENV).is_some() {
+        let config = RouteConfig::from_environment()?;
+        return execute_in_place_with_route_config_at_snapshot(plan, &config, expected_hash);
+    }
+    execute_openpyxl_at_snapshot(plan, expected_hash)
+}
+
 /// Use the menu's Openpyxl selection and the workbook hash from planning.
 pub fn execute_openpyxl_at_snapshot(
     plan: &ExcelEditPlan,

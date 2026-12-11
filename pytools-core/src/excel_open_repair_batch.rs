@@ -9,7 +9,7 @@
 //! - **无嫌疑不发布**：预检未发现问题的文件不产出副本（字节不变语义），
 //!   在报告中记为 unchanged 并给出原因。
 //! - **.xls 旧格式**：Windows 可经 Excel/WPS COM 另存为 .xlsx 后再修复。
-//!   Linux 跳过并提示先用 4-4 的纯 Rust 转换。
+//!   Linux 跳过并提示先用 4-4 的自动路由或 ASPOSE RUST 转换。
 
 use anyhow::{Context, Result};
 use ooxml_patch::repair_excel_com_open_issues;
@@ -229,7 +229,7 @@ fn run_excel_open_repair_batch_inner(
                 }
             }
             let hint = if is_legacy_excel && cfg!(target_os = "linux") {
-                "Linux 4-7 修复需要 XLSX/XLSM；请先用 4-4 的纯 Rust 转换"
+                "Linux 4-7 修复需要 XLSX/XLSM；请先用 4-4 的自动路由或 ASPOSE RUST 转换"
             } else if is_legacy_excel {
                 ".xls 需要先另存为 .xlsx 后才能修复；请使用 4-4 转换"
             } else {
@@ -561,7 +561,7 @@ fn convert_legacy_excel(input: &Path, target: &Path, engine: LegacyConversionEng
                 }
             }
             LegacyConversionEngine::LinuxLibreOffice => {
-                anyhow::bail!("请先用 4-4 的纯 Rust 转换");
+                anyhow::bail!("请先用 4-4 的自动路由或 ASPOSE RUST 转换");
             }
         }
         if !staging.is_file() || fs::metadata(&staging)?.len() == 0 {

@@ -1,6 +1,7 @@
 //! Source-qualified custom and print names; scope is not the referenced sheet.
 //! Lbl/reference geometry and output order are separate from formula caches.
 use super::{render_reference, sheet_scope, word, Links, Token};
+use crate::xls_shared_conversion::future_function_name;
 use anyhow::{ensure, Context, Result};
 use roxmltree::Document;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,7 +76,17 @@ fn parse_builtin_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entr
             && raw.len() == 16 + usize::from(word(raw, 4)),
         "UNKNOWN: builtin name flags/string/continued/trailing metadata"
     );
-    let itab = usize::from(word(raw, 8));
+    parse_builtin_name(raw[15], word(raw, 8), &raw[16..], links, ordinal)
+}
+
+fn parse_builtin_name(
+    kind: u8,
+    itab: u16,
+    expr: &[u8],
+    links: &Links,
+    ordinal: usize,
+) -> Result<Entry> {
+    let itab = usize::from(itab);
     let scope = itab
         .checked_sub(1)
         .context("UNKNOWN: workbook-scoped builtin name")?;
@@ -87,8 +98,7 @@ fn parse_builtin_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entr
         sheet.sheet_type == 0,
         "UNKNOWN: builtin name scope is not a worksheet"
     );
-    let expr = &raw[16..];
-    let (name, formula, print, native_formula) = match raw[15] {
+    let (name, formula, print, native_formula) = match kind {
         6 => {
             let (source_scope, [top, bottom, left, right]) = print_operand(expr, links, scope)?;
             let all_rows = top == 0 && bottom == u16::MAX;
@@ -221,11 +231,11 @@ fn parse_builtin_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entr
         source_ordinal: ordinal,
         name: name.to_owned(),
         scope: Some((scope, sheet.name.clone())),
-        hidden: filter_database,
+        hidden: kind == 13,
         formula,
         native_formula,
         print,
-        output: if filter_database {
+        output: if kind == 13 {
             NameOutput::FilterDatabase
         } else {
             NameOutput::Native
@@ -233,7 +243,17 @@ fn parse_builtin_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entr
     })
 }
 
+#[cfg(test)]
 fn parse_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entry> {
+    parse_workbook_label(raw, links, ordinal, false)
+}
+
+fn parse_workbook_label(
+    raw: &[u8],
+    links: &Links,
+    ordinal: usize,
+    wps_selector: bool,
+) -> Result<Entry> {
     ensure!(raw.len() >= 15, "truncated custom Lbl header");
     let flags = word(raw, 0);
     if flags & 0x20 != 0 {
@@ -283,6 +303,24 @@ fn parse_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entry> {
         }
     };
     let expr = &raw[end..];
+    if wps_selector && flags == 0 && scope.is_some() && raw[6..8] == [0; 2] && raw[10..14] == [0; 4]
+    {
+        // These WPS print names are written as local custom Lbl records.
+        // Excel SaveAs interprets their qualified axis geometry as print settings.
+        match (name.as_str(), expr) {
+            ("Print_Area", [0x3b, ..]) if expr.len() == 11 => {
+                return parse_builtin_name(6, word(raw, 8), expr, links, ordinal);
+            }
+            ("Print_Titles", [0x3b, ..]) if expr.len() == 11 => {
+                return parse_builtin_name(7, word(raw, 8), expr, links, ordinal);
+            }
+            ("Print_Titles", [0x3b, .., 0x10]) if expr.len() == 23 && expr[11] == 0x3b => {
+                let expr = [&[0x29, 23, 0], expr].concat();
+                return parse_builtin_name(7, word(raw, 8), &expr, links, ordinal);
+            }
+            _ => {}
+        }
+    }
     // Preserve source slots for BIFF formula and object references. The fixed
     // net48 writer omits these bodyless definitions from its XLSX name table.
     let exported = !(expr.is_empty()
@@ -293,6 +331,9 @@ fn parse_label(raw: &[u8], links: &Links, ordinal: usize) -> Result<Entry> {
         (false, _, _) => String::new(),
         (true, 0x0001 | 0x000b, [0x1c, 0x1d]) => "#NAME?".to_owned(),
         (true, 0x0001 | 0x000b, [0x1c, 0x2a]) => "#N/A".to_owned(),
+        // WPS stores IFERROR as a hidden global selector with the User Defined
+        // function category. Keep its ordinal and match the .NET name table.
+        (true, 0x038b, [0x1c, 0x1d]) if future_function_name(raw).is_some() => "#NAME?".to_owned(),
         (true, 0 | 1, _) => render_custom_reference(expr, links)?,
         _ => {
             anyhow::bail!("UNKNOWN: custom name flags/macro metadata require separate preservation")
@@ -365,7 +406,7 @@ impl Names {
         let mut entries = Vec::new();
         let mut identities = BTreeSet::new();
         let mut filter_sheets = BTreeSet::new();
-        let mut ordinal = 0;
+        let mut labels = Vec::new();
         let mut previous_name = false;
         let mut closed = false;
         for record in crate::biff_records::RecordCursor::new(stream) {
@@ -376,20 +417,8 @@ impl Names {
             );
             previous_name = false;
             if record.id == 0x18 {
-                ordinal += 1;
                 ensure!(record.data.len() >= 15, "truncated Lbl header");
-                let entry = parse_label(record.data, links, ordinal)
-                    .with_context(|| format!("source Lbl#{ordinal}"))?;
-                ensure!(
-                    identities
-                        .insert((entry.name.to_lowercase(), entry.scope.as_ref().map(|s| s.0))),
-                    "UNKNOWN: duplicate name identity in the same source scope"
-                );
-                if entry.output == NameOutput::FilterDatabase {
-                    let (_, sheet) = entry.scope.as_ref().context("filter name scope missing")?;
-                    filter_sheets.insert(sheet.clone());
-                }
-                entries.push(entry);
+                labels.push(record.data);
                 previous_name = true;
             }
             if record.id == 10 {
@@ -398,6 +427,23 @@ impl Names {
             }
         }
         ensure!(closed, "custom-name globals lack EOF");
+        let wps_selector = labels
+            .iter()
+            .any(|raw| word(raw, 0) == 0x038b && future_function_name(raw).is_some());
+        for (index, raw) in labels.into_iter().enumerate() {
+            let ordinal = index + 1;
+            let entry = parse_workbook_label(raw, links, ordinal, wps_selector)
+                .with_context(|| format!("source Lbl#{ordinal}"))?;
+            ensure!(
+                identities.insert((entry.name.to_lowercase(), entry.scope.as_ref().map(|s| s.0))),
+                "UNKNOWN: duplicate name identity in the same source scope"
+            );
+            if entry.output == NameOutput::FilterDatabase {
+                let (_, sheet) = entry.scope.as_ref().context("filter name scope missing")?;
+                filter_sheets.insert(sheet.clone());
+            }
+            entries.push(entry);
+        }
         // A name can remain after its filter has been removed. The observed
         // net48 output retains the name without creating filter criteria.
         if !filter_sheets.is_empty() {
@@ -598,7 +644,7 @@ impl Names {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_label, NameOutput};
+    use super::{parse_label, parse_workbook_label, NameOutput};
     use crate::xls_3d_formula::{BoundSheet, Links, Xti};
 
     #[test]
@@ -616,6 +662,7 @@ mod tests {
                 last: 0,
             }],
             external: Default::default(),
+            future_selectors: Default::default(),
         };
         let label = |flags: u16, scope: u16, name: &[u8], expr: &[u8]| {
             let mut raw = vec![0; 15];
@@ -631,6 +678,11 @@ mod tests {
             parse_label(&label(0x0b, 0, b"_xlfn.SINGLE", &[0x1c, 0x2a]), &links, 1).unwrap();
         assert!(error.output == NameOutput::Native && error.hidden);
         assert_eq!(error.formula, "#N/A");
+        let selector = parse_label(&label(0x038b, 0, b"_xlfn.IFERROR", &[0x1c, 0x1d]), &links, 1).unwrap();
+        assert!(selector.output == NameOutput::Native && selector.hidden);
+        assert_eq!(selector.formula, "#NAME?");
+        assert!(parse_label(&label(0x038b, 1, b"_xlfn.IFERROR", &[0x1c, 0x1d]), &links, 1).is_err());
+        assert!(parse_label(&label(0x038b, 0, b"_xlfn.UNKNOWN", &[0x1c, 0x1d]), &links, 1).is_err());
         let procedure = parse_label(&label(0x038c, 0, b"Run", &[]), &links, 2).unwrap();
         assert!(procedure.output == NameOutput::Omitted);
         assert_eq!(procedure.source_ordinal, 2);
@@ -652,6 +704,18 @@ mod tests {
             filter_database.formula,
             "'List of Organisations'!$A$1:$D$242"
         );
+        let raw = label(0, 1, b"Print_Area", &area);
+        assert_eq!(parse_label(&raw, &links, 5).unwrap().name, "Print_Area");
+        let area = parse_workbook_label(&raw, &links, 5, true).unwrap();
+        assert_eq!(area.name, "_xlnm.Print_Area");
+        assert_eq!(area.formula, "'List of Organisations'!$A$1:$D$242");
+
+        let titles = [0x3b, 0, 0, 2, 0, 3, 0, 0, 0, 255, 0, 0x3b, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0x10];
+        let raw = label(0, 1, b"Print_Titles", &titles);
+        assert!(parse_label(&raw, &links, 6).is_err());
+        let titles = parse_workbook_label(&raw, &links, 6, true).unwrap();
+        assert_eq!(titles.name, "_xlnm.Print_Titles");
+        assert_eq!(titles.formula, "'List of Organisations'!$3:$4,'List of Organisations'!$A:$A");
     }
 
     #[test]
@@ -669,6 +733,7 @@ mod tests {
                 last: 0,
             }],
             external: Default::default(),
+            future_selectors: Default::default(),
         };
         let mut record = vec![0x20, 0, 0, 1, 26, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7];
         record.extend_from_slice(&[
@@ -726,6 +791,7 @@ mod tests {
                 last: 0,
             }],
             external: Default::default(),
+            future_selectors: Default::default(),
         };
         let mut record = vec![
             0, 0, 0, 1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'N', 0x3a, 0, 0, 0, 0, 0, 0,

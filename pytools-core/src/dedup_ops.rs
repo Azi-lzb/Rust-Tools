@@ -1,18 +1,18 @@
 //! Duplicate detection and edit-plan construction for menu 2.
 
 use crate::config::DedupTask;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use excel_aspose::{
     AsposeWorkerBackend, CandidateWorkbook, ModifyEngine, ModifyRequest, WorkbookOperation,
     WorkbookRequest,
 };
 use excel_editor::{
-    CellValue, EditExecutionReport, EditOperation, EngineId, ExcelEditPlan, OutputValidator,
-    PreservationRequirement, WorkbookFeature, WorkbookFormat, inspect_xlsx_profile,
+    inspect_xlsx_profile, CellValue, EditExecutionReport, EditOperation, EngineId, ExcelEditPlan,
+    OutputValidator, PreservationRequirement, WorkbookFeature, WorkbookFormat,
 };
 use excel_reader::{
-    read_defined_names, read_ooxml_comments, read_selected_workbook_cells,
-    read_value_columns_with_iso_dates, read_workbook, read_xlsx_effective_cell_number_formats,
+    read_defined_names, read_ooxml_comments, read_selected_workbook_cells, read_sheet_names,
+    read_value_columns_with_iso_dates, read_workbook, read_workbook_sheets, read_xlsx_effective_cell_number_formats,
     CellNumberFormatRequest, CellValue as ReaderCellValue, DefinedNameParseStatus,
     DefinedNameRecord, SelectedWorkbookCells, SheetDump, WorkbookDump,
 };
@@ -1035,7 +1035,6 @@ pub fn build_append_by_config_plans(
     }
 
     let mut reports = Vec::new();
-    let mut last_source: Option<(&Path, &str, SelectedWorkbookCells)> = None;
     for (target, target_tasks) in grouped {
         let target_ext = target
             .extension()
@@ -1100,7 +1099,21 @@ pub fn build_append_by_config_plans(
             xls_operations: None,
         };
 
-        for (task, duplicate_of) in target_tasks {
+        let mut source_sheets = BTreeMap::<&Path, (BTreeSet<&str>, usize)>::new();
+        for (index, &(task, duplicate_of)) in target_tasks.iter().enumerate() {
+            if duplicate_of.is_some() || task.target_ws.trim().is_empty() {
+                continue;
+            }
+            if let Some(path) = task.source_wb.as_deref() {
+                let (sheets, last_use) = source_sheets.entry(path).or_default();
+                sheets.insert(&task.source_ws);
+                *last_use = index;
+            }
+        }
+        let mut loaded_sources = BTreeMap::new();
+        // Keep the original task order: the first accepted version of a key
+        // wins. Release each loaded workbook after its last task for this target.
+        for (index, (task, duplicate_of)) in target_tasks.into_iter().enumerate() {
             let task_started = Instant::now();
             if let Some(original_row) = duplicate_of {
                 report.record_config(
@@ -1136,24 +1149,38 @@ pub fn build_append_by_config_plans(
                 continue;
             }
             let source_name = task.source_ws.as_str();
-            if last_source
-                .as_ref()
-                .is_none_or(|(path, name, _)| *path != source_path || *name != source_name)
-            {
-                match read_selected_workbook_cells(source_path, &BTreeSet::from([source_name])) {
-                    Ok(cells) => last_source = Some((source_path, source_name, cells)),
-                    Err(error) => {
-                        report.skip_config(
-                            task,
-                            task_started,
-                            "源工作簿无法读取",
-                            format!("source read failed: {error:#}"),
-                        );
-                        continue;
-                    }
+            let (names, last_use) = &source_sheets[source_path.as_path()];
+            let owned;
+            let batch = if index == *last_use {
+                owned = loaded_sources
+                    .remove(source_path.as_path())
+                    .unwrap_or_else(|| read_selected_workbook_cells(source_path, names));
+                &owned
+            } else {
+                loaded_sources
+                    .entry(source_path.as_path())
+                    .or_insert_with(|| read_selected_workbook_cells(source_path, names))
+            };
+            // A bad worksheet must not cause other tasks from the same book to skip.
+            let retry;
+            let result = if names.len() > 1 && batch.is_err() {
+                retry = read_selected_workbook_cells(source_path, &BTreeSet::from([source_name]));
+                retry.as_ref()
+            } else {
+                batch.as_ref()
+            };
+            let source = match result {
+                Ok(source) => source,
+                Err(error) => {
+                    report.skip_config(
+                        task,
+                        task_started,
+                        "源工作簿无法读取",
+                        format!("source read failed: {error:#}"),
+                    );
+                    continue;
                 }
-            }
-            let (_, _, source) = last_source.as_ref().expect("selected source was read");
+            };
             let Some(source_sheet) = source
                 .sheets
                 .iter()
@@ -1493,6 +1520,7 @@ pub fn write_existing_append_candidate_with_execution(
                     .preserve
                     .contains(&PreservationRequirement::Styles),
                 None,
+                None,
             )?;
         }
         validate_append_preservation(edit_plan, snapshot.path(), &plan.candidate, &before, false)?;
@@ -1545,7 +1573,10 @@ fn prepare_existing_xlsx_append(
     );
     edit_plan.validate().context("校验目标追加操作失败")?;
     anyhow::ensure!(
-        matches!(edit_plan.format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm),
+        matches!(
+            edit_plan.format,
+            WorkbookFormat::Xlsx | WorkbookFormat::Xlsm
+        ),
         "直接追加要求已有 .xlsx 或 .xlsm 目标工作簿"
     );
     // 结构清单必须完整：未知部件无法确认保真，任何引擎都不应改写。
@@ -1652,7 +1683,8 @@ impl AsposeRustAppendPilot {
                             op,
                             EditOperation::SetCellValue { .. }
                                 | EditOperation::SetFormulaText { .. }
-                        ) || (edit.format == WorkbookFormat::Xlsx && matches!(op, EditOperation::CreateSheet { .. }))
+                        ) || (edit.format == WorkbookFormat::Xlsx
+                            && matches!(op, EditOperation::CreateSheet { .. }))
                     })
             })
     }
@@ -1674,9 +1706,14 @@ impl AsposeRustAppendPilot {
                             | AutoFilter
                             | CellMetadata
                             | CalcChain
+                            | ConditionalFormatting
                             | Macros
                     )
-                })
+                }) && (!edit
+                    .workbook
+                    .features_present
+                    .contains(&ConditionalFormatting)
+                    || append_leaves_conditional_formatting_sheets_untouched(edit).unwrap_or(false))
             })
     }
 
@@ -1723,7 +1760,9 @@ impl AsposeRustAppendPilot {
         let scratch = parent.join(format!(".rea-append-{}-{stamp}", std::process::id()));
         fs::create_dir(&scratch).context("创建 ASPOSE RUST 隔离候选目录失败")?;
         let _scratch_guard = crate::conversion_engine::TempDirGuard(scratch.clone());
-        let candidate = scratch.join("candidate").with_extension(edit_plan.format.extension());
+        let candidate = scratch
+            .join("candidate")
+            .with_extension(edit_plan.format.extension());
         let operations = edit_plan
             .operations
             .iter()
@@ -1753,9 +1792,44 @@ impl AsposeRustAppendPilot {
                     && outcome.source_active_index == outcome.output_active_index,
                 "ASPOSE RUST 候选的评估标记或活动工作表异常"
             );
-            let before = read_workbook(snapshot.path()).context("读回追加前快照失败")?;
-            let after = read_workbook(&candidate).context("读回 ASPOSE RUST 候选失败")?;
-            let array_results = excel_editor::ArrayFormulaResults::read(snapshot.path())?;
+            let adds_formulas = edit_plan
+                .operations
+                .iter()
+                .any(|op| matches!(op, EditOperation::SetFormulaText { .. }));
+            let edited_parts = validate_rea_append_package(
+                snapshot.path(),
+                &candidate,
+                &edit_plan.operations,
+                adds_formulas,
+                edit_plan
+                    .workbook
+                    .features_present
+                    .contains(&WorkbookFeature::ConditionalFormatting),
+            )?;
+            let sheets = edit_plan
+                .operations
+                .iter()
+                .map(|op| match op {
+                    EditOperation::SetCellValue { sheet, .. } => Some(sheet.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<BTreeSet<_>>>();
+            let scope = sheets.as_ref().filter(|_| edited_parts.is_some());
+            let roster = scope
+                .map(|_| read_sheet_names(snapshot.path()))
+                .transpose()?;
+            let read = |path: &Path| match scope {
+                Some(sheets) => read_workbook_sheets(path, sheets),
+                None => read_workbook(path),
+            };
+            let before = read(snapshot.path()).context("读回追加前快照失败")?;
+            let after = read(&candidate).context("读回 ASPOSE RUST 候选失败")?;
+            let array_results = match scope {
+                Some(sheets) => {
+                    excel_editor::ArrayFormulaResults::read_sheets(snapshot.path(), sheets)?
+                }
+                None => excel_editor::ArrayFormulaResults::read(snapshot.path())?,
+            };
             validate_append_candidate(
                 &edit_plan.operations,
                 &before,
@@ -1763,27 +1837,36 @@ impl AsposeRustAppendPilot {
                 &array_results,
                 true,
                 None,
+                roster.as_deref(),
             )?;
-            // Adding formulas invalidates the old calculation chain.
-            let adds_formulas = edit_plan
-                .operations
-                .iter()
-                .any(|op| matches!(op, EditOperation::SetFormulaText { .. }));
-            validate_append_preservation(
-                edit_plan,
-                snapshot.path(),
-                &candidate,
-                &before,
-                adds_formulas,
-            )?;
+            let scoped_inventory_matches = if let (Some(_), Some(parts)) = (scope, &edited_parts) {
+                // The package comparison proves that names, comment parts,
+                // relationships and every unedited worksheet are unchanged.
+                let inventory = |path| {
+                    excel_editor::inspect_ooxml_workbook_profile_for_parts(
+                        path,
+                        edit_plan.format,
+                        parts,
+                    )
+                };
+                let original = inventory(snapshot.path())?;
+                let saved = inventory(&candidate)?;
+                saved.inventory_complete
+                    && original.features_present.is_subset(&saved.features_present)
+            } else {
+                false
+            };
+            if !scoped_inventory_matches {
+                validate_append_preservation(
+                    edit_plan,
+                    snapshot.path(),
+                    &candidate,
+                    &before,
+                    adds_formulas,
+                )?;
+            }
             validate_rea_append_date_formats(&candidate, &edit_plan.operations)?;
             validate_rea_original_formula_caches(&before, &after)?;
-            validate_rea_append_package(
-                snapshot.path(),
-                &candidate,
-                &edit_plan.operations,
-                adds_formulas,
-            )?;
             crate::file_commit::verify_planning_snapshot(&candidate, Some(&candidate_hash))
                 .context("ASPOSE RUST 候选在校验期间发生变化")?;
             Ok(())
@@ -1800,6 +1883,40 @@ impl AsposeRustAppendPilot {
         outcome.path = plan.candidate.clone();
         Ok((outcome, candidate_hash))
     }
+}
+
+fn append_leaves_conditional_formatting_sheets_untouched(edit: &ExcelEditPlan) -> Result<bool> {
+    use std::io::Read;
+
+    let edited_sheets: HashSet<_> = edit
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            EditOperation::SetCellValue { sheet, .. }
+            | EditOperation::SetFormulaText { sheet, .. } => Some(sheet.as_str()),
+            _ => None,
+        })
+        .collect();
+    let parts = ooxml_patch::strict_sheet_parts(&edit.input)?;
+    let mut package = zip::ZipArchive::new(fs::File::open(&edit.input)?)?;
+    for (_, part) in parts
+        .iter()
+        .filter(|(sheet, _)| edited_sheets.contains(sheet.as_str()))
+    {
+        let mut xml = String::new();
+        package.by_name(part)?.read_to_string(&mut xml)?;
+        let sheet = roxmltree::Document::parse(&xml)?;
+        if sheet.descendants().any(|node| {
+            node.is_element()
+                && matches!(
+                    node.tag_name().name(),
+                    "conditionalFormatting" | "conditionalFormattings"
+                )
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn validate_rea_original_formula_caches(before: &WorkbookDump, after: &WorkbookDump) -> Result<()> {
@@ -1823,7 +1940,8 @@ fn validate_rea_append_package(
     output: &Path,
     edits: &[EditOperation],
     adds_formulas: bool,
-) -> Result<()> {
+    has_conditional_formatting: bool,
+) -> Result<Option<BTreeSet<String>>> {
     use std::io::Read;
 
     let edited_sheets: HashSet<_> = edits
@@ -1834,20 +1952,36 @@ fn validate_rea_append_package(
             _ => None,
         })
         .collect();
-    let new_sheets: HashSet<_> = edits.iter().filter_map(|op| match op {
-        EditOperation::CreateSheet { name } => Some(name.as_str()),
-        _ => None,
-    }).collect();
-    let before_sheets: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(input)?.into_iter().collect();
-    let after_sheets: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(output)?.into_iter().collect();
+    let new_sheets: HashSet<_> = edits
+        .iter()
+        .filter_map(|op| match op {
+            EditOperation::CreateSheet { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let before_sheets: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(input)?
+        .into_iter()
+        .collect();
+    let after_sheets: BTreeMap<_, _> = ooxml_patch::strict_sheet_parts(output)?
+        .into_iter()
+        .collect();
     ensure!(
-        before_sheets.iter().all(|(sheet, part)| after_sheets.get(sheet) == Some(part))
+        before_sheets
+            .iter()
+            .all(|(sheet, part)| after_sheets.get(sheet) == Some(part))
             && after_sheets.len() == before_sheets.len() + new_sheets.len()
-            && new_sheets.iter().all(|name| after_sheets.contains_key(*name)),
+            && new_sheets
+                .iter()
+                .all(|name| after_sheets.contains_key(*name)),
         "ASPOSE RUST 候选的工作表部件映射超出追加范围"
     );
-    let editable_parts: HashSet<_> = before_sheets.iter()
-        .filter_map(|(sheet, part)| edited_sheets.contains(sheet.as_str()).then_some(part.as_str()))
+    let editable_parts: HashSet<_> = before_sheets
+        .iter()
+        .filter_map(|(sheet, part)| {
+            edited_sheets
+                .contains(sheet.as_str())
+                .then_some(part.as_str())
+        })
         .collect();
     let expected_additions: BTreeSet<_> = new_sheets
         .iter()
@@ -1871,7 +2005,9 @@ fn validate_rea_append_package(
     ensure!(
         before_parts.len() == before.len()
             && after_parts.len() == after.len()
-            && after_parts.difference(&before_parts).eq(expected_additions.iter())
+            && after_parts
+                .difference(&before_parts)
+                .eq(expected_additions.iter())
             && before_parts
                 .difference(&after_parts)
                 .all(|part| removed_chain && part == "xl/calcChain.xml")
@@ -1881,14 +2017,30 @@ fn validate_rea_append_package(
 
     let mut left_bytes = vec![0; 64 * 1024];
     let mut right_bytes = vec![0; 64 * 1024];
+    let mut preserves_existing_styles = true;
     for part in after_parts {
+        if has_dates && part == "xl/styles.xml" {
+            let mut source = String::new();
+            let mut candidate = String::new();
+            before.by_name(&part)?.read_to_string(&mut source)?;
+            after.by_name(&part)?.read_to_string(&mut candidate)?;
+            preserves_existing_styles = excel_editor::style_tables_have_original_prefix(
+                &source, &candidate, &["numFmts", "cellXfs"],
+            ).unwrap_or(false);
+            if has_conditional_formatting {
+                validate_append_date_style_tables(&source, &candidate)?;
+            }
+            continue;
+        }
         if expected_additions.contains(&part)
             || editable_parts.contains(part.as_str())
-            || (has_dates && part == "xl/styles.xml")
             || (!new_sheets.is_empty()
                 && matches!(
                     part.as_str(),
-                    "xl/workbook.xml" | "docProps/app.xml" | "[Content_Types].xml" | "xl/_rels/workbook.xml.rels"
+                    "xl/workbook.xml"
+                        | "docProps/app.xml"
+                        | "[Content_Types].xml"
+                        | "xl/_rels/workbook.xml.rels"
                 ))
             || (removed_chain
                 && matches!(
@@ -1915,6 +2067,51 @@ fn validate_rea_append_package(
             );
             remaining -= bytes as u64;
         }
+    }
+    Ok(preserves_existing_styles.then(|| editable_parts.into_iter().map(str::to_owned).collect()))
+}
+
+fn validate_append_date_style_tables(source: &str, candidate: &str) -> Result<()> {
+    let source_doc = roxmltree::Document::parse(source)?;
+    let candidate_doc = roxmltree::Document::parse(candidate)?;
+    let source_root = source_doc.root_element();
+    let candidate_root = candidate_doc.root_element();
+    let can_extend = |name: &str| matches!(name, "numFmts" | "cellXfs");
+    let unchanged =
+        |node: &roxmltree::Node<'_, '_>| node.is_element() && !can_extend(node.tag_name().name());
+    ensure!(
+        source_root
+            .children()
+            .filter(unchanged)
+            .map(|node| &source[node.range()])
+            .eq(candidate_root
+                .children()
+                .filter(unchanged)
+                .map(|node| &candidate[node.range()])),
+        "ASPOSE RUST 日期追加改动了原有样式部件（含条件格式差异样式）"
+    );
+    for table in ["numFmts", "cellXfs"] {
+        let Some(source_table) = source_root.children().find(|node| node.has_tag_name(table))
+        else {
+            continue;
+        };
+        let candidate_table = candidate_root
+            .children()
+            .find(|node| node.has_tag_name(table))
+            .with_context(|| format!("ASPOSE RUST 日期追加候选缺少原样式表 {table}"))?;
+        let source_entries = source_table.children().filter(roxmltree::Node::is_element);
+        let candidate_entries = candidate_table
+            .children()
+            .filter(roxmltree::Node::is_element);
+        ensure!(
+            source_entries
+                .clone()
+                .map(|node| &source[node.range()])
+                .eq(candidate_entries
+                    .take(source_entries.count())
+                    .map(|node| &candidate[node.range()])),
+            "ASPOSE RUST 日期追加改动了原样式表 {table} 的既有条目"
+        );
     }
     Ok(())
 }
@@ -2038,6 +2235,7 @@ pub fn write_existing_xls_append_candidate(
             &Default::default(),
             false,
             Some(&original_formula_sites),
+            None,
         )?;
         for operation in &operations {
             if let EditOperation::SetCellValue {
@@ -2269,6 +2467,7 @@ fn validate_append_candidate(
     array_results: &excel_editor::ArrayFormulaResults,
     preserve_styles: bool,
     com_formula_sites: Option<&BTreeMap<String, HashSet<String>>>,
+    formula_sheet_names: Option<&[String]>,
 ) -> Result<()> {
     let mut expected_sheets = before
         .sheets
@@ -2289,7 +2488,12 @@ fn validate_append_candidate(
         expected_sheets == actual_sheets,
         "目标工作表名称或顺序发生变化"
     );
-    let names: Vec<_> = actual_sheets.iter().map(String::as_str).collect();
+    let names: Vec<_> = formula_sheet_names.unwrap_or(&actual_sheets).iter().map(String::as_str).collect();
+    let saved_sheets: HashMap<_, _> = after
+        .sheets
+        .iter()
+        .map(|sheet| (sheet.name.as_str(), sheet))
+        .collect();
 
     let touched = operations
         .iter()
@@ -2301,12 +2505,7 @@ fn validate_append_candidate(
             _ => None,
         })
         .collect::<HashSet<_>>();
-    for original in &before.sheets {
-        let saved = after
-            .sheets
-            .iter()
-            .find(|sheet| sheet.name == original.name)
-            .with_context(|| format!("目标工作表 {:?} 未保留", original.name))?;
+    for (original, saved) in before.sheets.iter().zip(&after.sheets) {
         if com_formula_sites.is_none() {
             anyhow::ensure!(
                 original.formula_status == "read_by_calamine"
@@ -2358,8 +2557,11 @@ fn validate_append_candidate(
             for (cell, formula) in &original.formulas {
                 anyhow::ensure!(
                     saved.formulas.get(cell).is_some_and(|actual| {
-                        excel_reader::canonicalize_formula_for_same_format(actual, &names)
-                            == excel_reader::canonicalize_formula_for_same_format(formula, &names)
+                        actual == formula
+                            || excel_reader::canonicalize_formula_for_same_format(actual, &names)
+                                == excel_reader::canonicalize_formula_for_same_format(
+                                    formula, &names,
+                                )
                     }),
                     "原有公式 {:?}!{cell} 发生变化",
                     original.name
@@ -2387,10 +2589,8 @@ fn validate_append_candidate(
     for operation in operations {
         match operation {
             EditOperation::SetCellValue { sheet, cell, value } => {
-                let saved = after
-                    .sheets
-                    .iter()
-                    .find(|item| item.name == *sheet)
+                let saved = saved_sheets
+                    .get(sheet.as_str())
                     .with_context(|| format!("目标工作表 {sheet:?} 不存在"))?;
                 anyhow::ensure!(
                     (com_formula_sites.is_some() || !saved.formulas.contains_key(cell))
@@ -2406,10 +2606,8 @@ fn validate_append_candidate(
                 if com_formula_sites.is_some() {
                     continue; // The same COM host verified the saved R1C1 formula.
                 }
-                let saved = after
-                    .sheets
-                    .iter()
-                    .find(|item| item.name == *sheet)
+                let saved = saved_sheets
+                    .get(sheet.as_str())
                     .with_context(|| format!("目标工作表 {sheet:?} 不存在"))?;
                 anyhow::ensure!(
                     saved.formulas.get(cell).is_some_and(|actual| {
@@ -2426,7 +2624,10 @@ fn validate_append_candidate(
     Ok(())
 }
 
-pub(crate) fn appended_value_matches(expected: &CellValue, actual: Option<&serde_json::Value>) -> bool {
+pub(crate) fn appended_value_matches(
+    expected: &CellValue,
+    actual: Option<&serde_json::Value>,
+) -> bool {
     match expected {
         CellValue::Blank => actual.is_none_or(probe_value_is_blank),
         CellValue::Text(text) if text.is_empty() => actual.is_none_or(probe_value_is_blank),
@@ -2516,6 +2717,7 @@ pub fn write_append_workbook_payload(
         .set_align(excel_writer::FormatAlign::Top);
     let basic_header_format = excel_writer::Format::new().set_bold();
     let data_date_format = excel_writer::Format::new().set_num_format("yyyy/m/d");
+    let mut number_formats = HashMap::new();
     let mut workbook = excel_writer::Workbook::new();
     for planned_sheet in &workbook_plan.sheets {
         if planned_sheet.style_header_row {
@@ -2622,16 +2824,20 @@ pub fn write_append_workbook_payload(
                     } => {
                         let number = serial.parse::<f64>().context("parse numeric serial")?;
                         anyhow::ensure!(number.is_finite(), "numeric serial must be finite");
-                        let format = excel_writer::Format::new().set_num_format(if is_data_date {
-                            "yyyy/m/d"
+                        let format = if is_data_date {
+                            &data_date_format
                         } else {
-                            number_format
-                        });
+                            number_formats
+                                .entry(number_format.as_str())
+                                .or_insert_with(|| {
+                                    excel_writer::Format::new().set_num_format(number_format)
+                                })
+                        };
                         worksheet.write_number_with_format(
                             row_index,
                             column_index,
                             number,
-                            &format,
+                            format,
                         )?;
                     }
                     AppendCell::DateTime {
@@ -2644,11 +2850,15 @@ pub fn write_append_workbook_payload(
                     }) => {
                         let serial = serial.parse::<f64>().context("parse date/time serial")?;
                         anyhow::ensure!(serial.is_finite(), "date/time serial must be finite");
-                        let format = excel_writer::Format::new().set_num_format(if is_data_date {
-                            "yyyy/m/d"
+                        let format = if is_data_date {
+                            &data_date_format
                         } else {
-                            number_format
-                        });
+                            number_formats
+                                .entry(number_format.as_str())
+                                .or_insert_with(|| {
+                                    excel_writer::Format::new().set_num_format(number_format)
+                                })
+                        };
                         if serial < 0.0 {
                             // Keep pre-1900 values as their stored Excel serial. Python/openpyxl
                             // preserves these numbers with a date number format, while
@@ -2657,7 +2867,7 @@ pub fn write_append_workbook_payload(
                                 row_index,
                                 column_index,
                                 serial,
-                                &format,
+                                format,
                             )?;
                         } else {
                             let datetime =
@@ -2666,7 +2876,7 @@ pub fn write_append_workbook_payload(
                                 row_index,
                                 column_index,
                                 &datetime,
-                                &format,
+                                format,
                             )?;
                         }
                     }
@@ -2719,12 +2929,12 @@ pub fn write_append_workbook_payload(
                     AppendCell::Value(_) => true,
                 })
                 .count();
-            let actual_count = actual
-                .values
-                .keys()
-                .chain(actual.formulas.keys())
-                .collect::<BTreeSet<_>>()
-                .len();
+            let actual_count = actual.values.len()
+                + actual
+                    .formulas
+                    .keys()
+                    .filter(|address| !actual.values.contains_key(*address))
+                    .count();
             anyhow::ensure!(
                 expected == actual_count,
                 "append workbook non-empty cell count differs in {:?}: expected {expected}, found {actual_count}",
@@ -2786,7 +2996,9 @@ fn append_candidate_path(target: &Path, output_dir: &Path) -> PathBuf {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     target.hash(&mut hasher);
     let path_key = hasher.finish();
-    let extension = target.extension().and_then(|ext| ext.to_str())
+    let extension = target
+        .extension()
+        .and_then(|ext| ext.to_str())
         .filter(|ext| ext.eq_ignore_ascii_case("xls") || ext.eq_ignore_ascii_case("xlsm"))
         .unwrap_or("xlsx");
     let mut candidate = output_dir.join(format!(
@@ -3392,8 +3604,8 @@ mod tests {
     }
 
     #[test]
-    fn append_validation_ignores_formula_results_but_keeps_literal_values_and_formulas()
-    -> anyhow::Result<()> {
+    fn append_validation_ignores_formula_results_but_keeps_literal_values_and_formulas(
+    ) -> anyhow::Result<()> {
         use super::*;
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = std::env::temp_dir().join(format!(
@@ -3443,13 +3655,13 @@ mod tests {
             .collect(),
             drop_allowed: BTreeMap::new(),
         };
-        validate_append_candidate(&plan.operations, &before, &after, &index, false, None)?;
+        validate_append_candidate(&plan.operations, &before, &after, &index, false, None, None)?;
         after.sheets[0].values.insert(
             "A1".into(),
             serde_json::json!({"type":"string","value":"7"}),
         );
         assert!(
-            validate_append_candidate(&plan.operations, &before, &after, &index, false, None)
+            validate_append_candidate(&plan.operations, &before, &after, &index, false, None, None)
                 .is_err()
         );
         after.sheets[0]
@@ -3457,7 +3669,7 @@ mod tests {
             .insert("A1".into(), before.sheets[0].values["A1"].clone());
         after.sheets[0].formulas.insert("D9".into(), "A1+2".into());
         assert!(
-            validate_append_candidate(&plan.operations, &before, &after, &index, false, None)
+            validate_append_candidate(&plan.operations, &before, &after, &index, false, None, None)
                 .is_err()
         );
         assert_eq!(fs::read(&path)?, original);
@@ -3767,7 +3979,10 @@ where
                 });
             }
             task_duplicate_rows.push((
-                task.row_no, sheet.name.clone(), duplicate_count, task_started.elapsed(),
+                task.row_no,
+                sheet.name.clone(),
+                duplicate_count,
+                task_started.elapsed(),
             ));
         }
 
@@ -3792,7 +4007,8 @@ where
                         .with_file(path.to_string_lossy().into_owned())
                         .with_message(format!("准备去重写入失败：{error:#}")),
                     );
-                    run.issues.push(format!("{}：准备去重写入失败：{error:#}", path.display()));
+                    run.issues
+                        .push(format!("{}：准备去重写入失败：{error:#}", path.display()));
                     continue;
                 }
             };
@@ -4034,7 +4250,10 @@ fn handle_legacy_xls_duplicate_delete(
             keep
         });
         task_duplicate_rows.push((
-            task.row_no, sheet.name.clone(), duplicate_positions.len(), task_started.elapsed(),
+            task.row_no,
+            sheet.name.clone(),
+            duplicate_positions.len(),
+            task_started.elapsed(),
         ));
     }
     let deletions: Vec<(String, u32, u32)> = operations
@@ -4056,8 +4275,10 @@ fn handle_legacy_xls_duplicate_delete(
             Ok(hash) => hash,
             Err(error) => {
                 run.task_failed += task_duplicate_rows.len() + task_failures;
-                run.issues
-                    .push(format!("{}：读取源工作簿快照失败：{error:#}", path.display()));
+                run.issues.push(format!(
+                    "{}：读取源工作簿快照失败：{error:#}",
+                    path.display()
+                ));
                 return;
             }
         };
@@ -4252,8 +4473,10 @@ fn handle_legacy_xls_duplicate_mark(
             Ok(hash) => hash,
             Err(error) => {
                 run.task_failed += task_duplicate_rows.len() + task_failures;
-                run.issues
-                    .push(format!("{}：读取源工作簿快照失败：{error:#}", path.display()));
+                run.issues.push(format!(
+                    "{}：读取源工作簿快照失败：{error:#}",
+                    path.display()
+                ));
                 return;
             }
         };
@@ -4473,7 +4696,9 @@ impl AsposeRustFillPilot {
         let scratch = parent.join(format!(".rea-fill-{}-{stamp}", std::process::id()));
         fs::create_dir(&scratch).context("创建 ASPOSE RUST 填色候选目录失败")?;
         let _scratch = crate::conversion_engine::TempDirGuard(scratch.clone());
-        let candidate = scratch.join("candidate").with_extension(plan.format.extension());
+        let candidate = scratch
+            .join("candidate")
+            .with_extension(plan.format.extension());
         let request = ModifyRequest {
             workbook: WorkbookRequest {
                 run_id,
@@ -4494,19 +4719,11 @@ impl AsposeRustFillPilot {
             );
             let mut readback_plan = plan.clone();
             readback_plan.input = snapshot.path().to_owned();
-            excel_editor::OpenpyxlXlsxValidator.validate(&readback_plan, &candidate)?;
-            let before = read_workbook(snapshot.path())?;
-            let after = read_workbook(&candidate)?;
-            ensure!(
-                before.sheets.len() == sheet_count
-                    && after.sheets.len() == sheet_count
-                    && before
-                        .sheets
-                        .iter()
-                        .zip(&after.sheets)
-                        .all(|(source, saved)| source.values == saved.values),
-                "填色候选的单元格值或公式缓存发生变化"
-            );
+            excel_editor::OpenpyxlXlsxValidator.validate_fill_with_cached_values(
+                &readback_plan,
+                &candidate,
+                sheet_count,
+            )?;
             crate::file_commit::verify_planning_snapshot(
                 &candidate,
                 Some(&receipt.candidate_sha256.to_ascii_lowercase()),
@@ -4817,7 +5034,8 @@ where
             let rust_result = fill_worker.as_deref_mut().and_then(|worker| {
                 match worker.execute(&plan, &original_hash) {
                     Err(error)
-                        if worker.allow_fallback && plan.format == WorkbookFormat::Xlsx
+                        if worker.allow_fallback
+                            && plan.format == WorkbookFormat::Xlsx
                             && crate::rea_overwrite::can_fallback(&error) =>
                     {
                         run.events.push(

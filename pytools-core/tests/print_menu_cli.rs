@@ -72,23 +72,39 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
         "comment print entries are removed"
     );
 
-    // 3-1 保留原菜单编号，实际使用 openpyxl，直接执行且无 y 确认。
-    let print_run = run_menu(&config, "3\n1\n1\n0\n0\n")?;
+    let removed_mode = run_menu(&config, "3\n1\n4\n0\n0\n0\n")?;
+    assert!(removed_mode.status.success());
+    let removed_stdout = String::from_utf8_lossy(&removed_mode.stdout);
+    assert!(removed_stdout.contains("请选择列表中的打印模式"), "{removed_stdout}");
+    assert!(!removed_stdout.lines().any(|line| line.trim_start().starts_with("2 Rust")));
+    assert!(!target.exists());
+
+    // 3-1 选择 Openpyxl 后直接执行。
+    let print_run = run_menu(&config, "3\n1\n3\n0\n0\n")?;
     assert!(
         print_run.status.success(),
         "openpyxl print failed: {}",
         String::from_utf8_lossy(&print_run.stderr)
     );
     let print_stdout = String::from_utf8_lossy(&print_run.stdout);
-    assert!(print_stdout.contains("目标组内有 XLS 源时，整组自动由 Rust 生成 XLSX"));
+    assert!(!print_stdout.contains("目标组内有 XLS 源时，整组自动由 Rust 生成 XLSX"));
     if cfg!(windows) {
-        assert!(print_stdout.contains("1 Openpyxl（1× 基准）"));
-        assert!(print_stdout.contains("2 Rust（XLSX 1.18× 慢；XLS 1× 基准）"));
-        assert!(print_stdout.contains("3 Excel/WPS COM 补版式（XLS 19.71× 慢）"));
-        assert!(print_stdout.contains("50 文件批次单轮，打印 mode 1"));
+        let rea = print_stdout.find("1 ASPOSE RUST").context("missing ASPOSE RUST mode")?;
+        let com = print_stdout.find("2 Excel/WPS COM（1× 基准）").context("missing COM mode")?;
+        let openpyxl = print_stdout.find("3 Openpyxl").context("missing Openpyxl mode")?;
+        assert!(rea < com && com < openpyxl, "{print_stdout}");
+        for (option, engine) in [
+            ("3 Openpyxl", "openpyxl"),
+            ("1 ASPOSE RUST", "aspose-rust"),
+        ] {
+            let timing = pytools_core::engine_reference::menu_timing("3-1", engine);
+            assert!(!timing.is_empty(), "missing print benchmark for {engine}");
+            assert!(print_stdout.contains(&format!("{option}{timing}")), "{print_stdout}");
+        }
+        assert!(!print_stdout.contains("实测参考"));
     } else {
-        assert!(print_stdout.contains("1 Openpyxl（本平台耗时待测）"));
-        assert!(!print_stdout.contains("3 Excel/WPS COM 补版式"));
+        assert!(print_stdout.contains("3 Openpyxl"));
+        assert!(!print_stdout.contains("2 Excel/WPS COM"));
     }
     assert!(!print_stdout.contains("输入 y/yes/是"), "{print_stdout}");
     assert!(
@@ -167,7 +183,7 @@ fn unified_worker_builds_static_print_candidate_without_seed_sheet() -> Result<(
         create_print_config_with_settings(root.path(), &source, &target, "1", "B2:D4", "是", 1)?;
     create_print_source(&source)?;
     let source_before = fs::read(&source)?;
-    let output = run_menu(&config, "3\n1\n4\n0\n0\n")?;
+    let output = run_menu(&config, "3\n1\n1\n0\n0\n")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && target.is_file(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
     let workbook = read_workbook(&target)?;
@@ -177,7 +193,7 @@ fn unified_worker_builds_static_print_candidate_without_seed_sheet() -> Result<(
     assert!(!workbook.sheets[0].values.is_empty());
     assert_eq!(fs::read(&source)?, source_before);
     let committed = fs::read(&target)?;
-    let repeated = run_menu(&config, "3\n1\n4\n0\n0\n")?;
+    let repeated = run_menu(&config, "3\n1\n1\n0\n0\n")?;
     assert!(String::from_utf8_lossy(&repeated.stdout).contains("执行失败"));
     assert_eq!(fs::read(&target)?, committed);
     Ok(())
@@ -196,7 +212,7 @@ fn linked_menu_prints_read_only_xlsm_through_aspose_rust() -> Result<()> {
     create_print_source_with_vba(&source, Some(&project))?;
     let original = fs::read(&source)?;
     let config = create_print_config(root.path(), &source, &target)?;
-    let output = run_menu(&config, "3\n1\n4\n0\n0\n")?;
+    let output = run_menu(&config, "3\n1\n1\n0\n0\n")?;
     assert!(output.status.success() && target.is_file(), "{}\n{}",
         String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     let book = read_workbook(&target)?;
@@ -220,7 +236,7 @@ fn configured_static_print_failure_shows_reason_and_returns_to_menu() -> Result<
     create_print_source(&source)?;
     let source_before = fs::read(&source)?;
 
-    let output = run_menu(&config, "3\n1\n1\n0\n0\n")?;
+    let output = run_menu(&config, "3\n1\n3\n0\n0\n")?;
     assert!(
         output.status.success(),
         "menu must stay usable after a failure"
@@ -259,7 +275,7 @@ fn interactive_static_print_executes_without_confirmation() -> Result<()> {
     create_print_source(&source)?;
     let source_before = fs::read(&source)?;
 
-    let execution = run_menu(&config, "3\n1\n1\n0\n0\n")?;
+    let execution = run_menu(&config, "3\n1\n3\n0\n0\n")?;
     assert!(
         execution.status.success(),
         "static print failed: {}",
@@ -448,7 +464,7 @@ fn rust_print_entry_writes_configured_output_without_overwriting() -> Result<()>
         "source must stay unchanged after close"
     );
     let output_before = fs::read(&target)?;
-    let repeated = run_menu(&config, "3\n1\n1\n0\n0\n")?;
+    let repeated = run_menu(&config, "3\n1\n3\n0\n0\n")?;
     assert!(repeated.status.success());
     let stdout = String::from_utf8_lossy(&repeated.stdout);
     assert!(stdout.contains("目标路径已存在，拒绝写入"), "{stdout}");
@@ -458,21 +474,43 @@ fn rust_print_entry_writes_configured_output_without_overwriting() -> Result<()>
 
 #[test]
 #[cfg(windows)]
-fn com_print_menu_rejects_xlsx_source_with_visible_reason() -> Result<()> {
+fn com_print_menu_rejects_unsupported_source_with_visible_reason() -> Result<()> {
     let root = TestDirectory::new()?;
-    let source = root.path().join("source.xlsx");
+    let source = root.path().join("source.xlsb");
     let target = root.path().join("printed.xlsx");
     let config = create_print_config(root.path(), &source, &target)?;
     create_print_source(&source)?;
     let source_before = fs::read(&source)?;
 
     for view in ["user", "developer"] {
-        let output = run_menu_with_view(&config, "3\n1\n3\n0\n0\n", view)?;
+        let output = run_menu_with_view(&config, "3\n1\n2\n0\n0\n", view)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{output:?}");
-        assert!(stdout.contains("COM 版式仅支持 XLS 源 → 新 XLSX 目标"), "{stdout}");
+        assert!(stdout.contains("COM 不支持此源格式"), "{stdout}");
         assert!(!target.exists());
     }
+    assert_eq!(fs::read(&source)?, source_before);
+    Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "requires a working Windows Excel/WPS COM host"]
+fn com_print_menu_accepts_xlsx_and_uses_saved_formula_cache() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let source = root.path().join("source.xlsx");
+    let target = root.path().join("printed.xlsx");
+    let config = create_print_config_with_settings(root.path(), &source, &target, "", "B2:D4", "", 1)?;
+    create_print_source(&source)?;
+    let source_before = fs::read(&source)?;
+
+    let output = run_menu_with_view(&config, "3\n1\n2\n0\n0\n", "developer")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && target.is_file(), "{stdout}");
+    let printed = read_workbook(&target)?;
+    assert_eq!(printed.sheets[0].name, "Printed");
+    assert_eq!(printed.sheets[0].values["A3"]["value"], 3.0);
+    assert!(printed.sheets[0].formulas.is_empty());
     assert_eq!(fs::read(&source)?, source_before);
     Ok(())
 }

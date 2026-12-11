@@ -49,27 +49,29 @@
     {
       "context": "1-5",
       "baseline": "com",
+      "reference_date": "2026-12-11",
+      "rounds": 3,
       "routes": [
         {
           "engine": "com",
           "status": "PASS",
           "files": 5,
           "verified_outputs": 5,
-          "total_e2e_ms": 7206.1684
+          "total_e2e_ms": 8711.66
         },
         {
           "engine": "betteroffice",
           "status": "PASS",
           "files": 5,
           "verified_outputs": 5,
-          "total_e2e_ms": 270.3693
+          "total_e2e_ms": 245.01
         },
         {
-          "engine": "aspose",
+          "engine": "aspose-rust",
           "status": "PASS",
           "files": 5,
           "verified_outputs": 5,
-          "total_e2e_ms": 2873.8521
+          "total_e2e_ms": 862.62
         }
       ]
     },
@@ -192,28 +194,36 @@
     },
     {
       "context": "3-1",
-      "baseline": "openpyxl",
+      "baseline": "com",
+      "reference_date": "2026-12-11",
       "routes": [
         {
           "engine": "openpyxl",
           "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 2304.3951
+          "files": 7,
+          "verified_outputs": 7,
+          "total_e2e_ms": 39171
         },
         {
           "engine": "rust",
           "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 2714.3011
+          "files": 7,
+          "verified_outputs": 7,
+          "total_e2e_ms": 15412
         },
         {
-          "engine": "aspose",
+          "engine": "com",
           "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 21365.8896
+          "files": 7,
+          "verified_outputs": 7,
+          "total_e2e_ms": 31673
+        },
+        {
+          "engine": "aspose-rust",
+          "status": "PASS",
+          "files": 7,
+          "verified_outputs": 7,
+          "total_e2e_ms": 6456.5
         }
       ]
     },
@@ -262,36 +272,29 @@
     {
       "context": "4-4-xls",
       "baseline": "com",
-      "reference_date": "2026-11-24",
+      "reference_date": "2026-12-11",
       "rounds": 3,
       "routes": [
         {
+          "engine": "xls-linked",
+          "status": "PASS",
+          "files": 9,
+          "verified_outputs": 9,
+          "total_e2e_ms": 1055.94
+        },
+        {
           "engine": "aspose",
           "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 7013.8799
+          "files": 9,
+          "verified_outputs": 9,
+          "total_e2e_ms": 4562.43
         },
         {
           "engine": "com",
           "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 30694.6246
-        },
-        {
-          "engine": "xls-simple-full",
-          "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 521.9587
-        },
-        {
-          "engine": "xls-simple",
-          "status": "PASS",
-          "files": 50,
-          "verified_outputs": 50,
-          "total_e2e_ms": 244.3458
+          "files": 9,
+          "verified_outputs": 9,
+          "total_e2e_ms": 11806.9
         }
       ]
     },

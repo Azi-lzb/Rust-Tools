@@ -187,9 +187,18 @@ fn interactive_v2_data_menu_routes_compare_wide_summary_and_precheck() -> Result
     let precheck_stdout = String::from_utf8_lossy(&precheck.stdout);
     assert!(precheck_stdout.contains("7  时序配置预校验"));
     assert!(precheck_stdout.contains("预校验完成：错误 0 项，警告 0 项"));
-    assert!(precheck_stdout.contains("读取 files_selected=1"), "{precheck_stdout}");
-    assert!(precheck_stdout.contains("技术路径 Calamine"), "{precheck_stdout}");
-    assert!(precheck_stdout.contains("结果 总耗时="), "{precheck_stdout}");
+    assert!(
+        precheck_stdout.contains("读取 files_selected=1"),
+        "{precheck_stdout}"
+    );
+    assert!(
+        precheck_stdout.contains("技术路径 Calamine"),
+        "{precheck_stdout}"
+    );
+    assert!(
+        precheck_stdout.contains("结果 总耗时="),
+        "{precheck_stdout}"
+    );
     assert!(precheck_stdout.contains("时序配置预校验通过。"));
     assert!(precheck_stdout.contains("再见。"));
     assert!(!precheck_stdout.contains(r#""errors""#));
@@ -210,7 +219,10 @@ fn wide_summary_menu_current_folder_mode_excludes_nested_sources() -> Result<()>
     let current_source_before = fs::read(&current_source)?;
     let nested_source_before = fs::read(&nested_source)?;
 
-    let output = run_menu(&config, &format!("1\n1\n3\n2\n{}\n0\n", source_dir.display()))?;
+    let output = run_menu(
+        &config,
+        &format!("1\n1\n3\n2\n{}\n0\n", source_dir.display()),
+    )?;
     assert!(
         output.status.success(),
         "current-folder wide summary menu failed: {}",
@@ -409,6 +421,68 @@ fn wide_summary_cli_preserves_excel_1900_leap_boundary_dates_in_both_row_modes()
             assert_eq!(fs::read(&source)?, source_before);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn wide_summary_formats_calendar_dates_and_ignores_unmatched_sheet_contents() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_timeline_config(root.path())?;
+    let seed = root.path().join("seed.xlsx");
+    let source = root.path().join("sample_20240131.xlsx");
+    create_wide_source_with_number_format_serial(
+        &seed,
+        "日期测试",
+        45322.5,
+        "yyyy-mm-dd hh:mm:ss",
+    )?;
+    // Add a workbook entry whose sheet part cannot be read. Only Report matches.
+    let mut input = zip::ZipArchive::new(fs::File::open(seed)?)?;
+    let mut out = zip::ZipWriter::new(fs::File::create(&source)?);
+    let options = zip::write::SimpleFileOptions::default();
+    for index in 0..input.len() {
+        let mut part = input.by_index(index)?;
+        let name = part.name().to_owned();
+        let mut data = Vec::new();
+        part.read_to_end(&mut data)?;
+        if name == "xl/workbook.xml" {
+            let text = String::from_utf8(data)?;
+            data = text
+                .replace(
+                    "</sheets>",
+                    r#"<sheet name="UnmatchedBroken" sheetId="99" r:id="rId99"/></sheets>"#,
+                )
+                .into_bytes();
+        } else if name == "xl/_rels/workbook.xml.rels" {
+            let text = String::from_utf8(data)?;
+            data = text.replace("</Relationships>", r#"<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet99.xml"/></Relationships>"#).into_bytes();
+        }
+        out.start_file(name, options)?;
+        out.write_all(&data)?;
+    }
+    out.finish()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_RustTools"))
+        .args(["wide-summary", "--config"])
+        .arg(config)
+        .args(["--log-view", "developer"])
+        .arg(&source)
+        .output()?;
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{diagnostics}");
+    assert!(!diagnostics.contains("UnmatchedBroken"), "{diagnostics}");
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let summary = report["output"].as_str().context("missing dated summary")?;
+    let dump = read_workbook(summary)?;
+    assert_eq!(dump.sheets[0].values["G2"]["value"].as_f64(), Some(45322.5));
+    let requests = ["C2", "G2"].map(|address| excel_reader::CellNumberFormatRequest {
+        sheet_name: "WideRule".to_owned(),
+        cell_reference: address.to_owned(),
+    });
+    let formats = excel_reader::read_xlsx_cell_number_formats(summary, &requests)?;
+    assert_eq!(formats.len(), 2);
+    assert!(formats
+        .iter()
+        .all(|format| format.format_code.as_deref() == Some("yyyy-mm-dd")));
     Ok(())
 }
 
@@ -1873,8 +1947,8 @@ fn wide_summary_matches_filenames_before_reading_and_reports_counts() -> Result<
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stderr.contains("所选 2 个，匹配 1 个，未匹配 1 个"));
-    assert!(stderr.contains("unrelated.xlsx") || stdout.contains("跳过：unrelated.xlsx"));
-    assert!(stdout.contains("跳过：unrelated.xlsx"), "{stdout}");
+    assert!(!stderr.contains("unrelated.xlsx"), "{stderr}");
+    assert!(!stdout.contains("unrelated.xlsx"), "{stdout}");
     assert!(stdout.contains("文件：1 个成功，1 个跳过"), "{stdout}");
     assert!(stdout.contains("宽表汇总：完成"));
     assert!(
@@ -1913,7 +1987,7 @@ fn wide_summary_matches_filenames_before_reading_and_reports_counts() -> Result<
     assert!(diagnostics
         .iter()
         .all(|event| event["run_id"] == history["run_id"]));
-    assert!(diagnostics
+    assert!(!diagnostics
         .iter()
         .any(|event| event["file_name"] == "unrelated.xlsx" && event["status"] == "skipped"));
     Ok(())
@@ -1924,7 +1998,12 @@ fn wide_summary_menu_logging_views_record_progress_and_respect_off() -> Result<(
     let root = TestDirectory::new()?;
     let config = create_timeline_config(root.path())?;
     let source = root.path().join("sample wide source.xlsx");
-    create_wide_source(&source, "宽表甲", 17.5)?;
+    let mut workbook = wide_source_workbook("宽表甲", 17.5)?;
+    workbook
+        .add_worksheet()
+        .set_name("UnmatchedTab")?
+        .write_string(0, 0, "ignored")?;
+    workbook.save(&source)?;
 
     let user = run_menu_with_view(
         &config,
@@ -1938,9 +2017,15 @@ fn wide_summary_menu_logging_views_record_progress_and_respect_off() -> Result<(
     );
     let user_stderr = String::from_utf8_lossy(&user.stderr);
     assert!(!user_stderr.contains("按启用规则的工作簿关键字筛选"));
-    assert!(!user_stderr.contains("sample wide source.xlsx"));
+    assert!(
+        user_stderr.contains("sample wide source.xlsx")
+            && user_stderr.contains("命中时序规则「WideRule」")
+    );
+    assert!(!user_stderr.contains("UnmatchedTab"));
     let user_stdout = String::from_utf8_lossy(&user.stdout);
     assert!(user_stdout.contains("宽表汇总：完成"));
+    assert!(user_stdout.contains("规则命中：1 表次"));
+    assert!(!user_stdout.contains("UnmatchedTab"));
     assert!(!user_stdout.contains("unknown"));
     assert!(!user_stdout.contains("null"));
     assert!(!user_stderr.contains("\"phase\""));
@@ -1968,6 +2053,9 @@ fn wide_summary_menu_logging_views_record_progress_and_respect_off() -> Result<(
         .as_array()
         .context("run history events must be an array")?;
     // 目标写入改为直接写后，阶段名为 target_write。
+    assert!(!events
+        .iter()
+        .any(|event| event["worksheet_name"] == "UnmatchedTab"));
     assert!(events
         .iter()
         .any(|event| event["phase"] == "target_write" && event["status"] == "skipped"));
@@ -2530,6 +2618,12 @@ fn create_multi_level_header_compare_source(path: &Path, third_column_header: &s
 }
 
 fn create_wide_source(path: &Path, organization: &str, amount: f64) -> Result<()> {
+    wide_source_workbook(organization, amount)?
+        .save(path)
+        .context("save timeline source workbook")
+}
+
+fn wide_source_workbook(organization: &str, amount: f64) -> Result<rust_xlsxwriter::Workbook> {
     let mut workbook = rust_xlsxwriter::Workbook::new();
     let sheet = workbook.add_worksheet();
     sheet.set_name("Report")?;
@@ -2546,7 +2640,7 @@ fn create_wide_source(path: &Path, organization: &str, amount: f64) -> Result<()
     sheet.write_number(4, 1, amount)?;
     sheet.write_number(4, 2, amount + 1.0)?;
     sheet.write_number(4, 3, amount + 2.0)?;
-    workbook.save(path).context("save timeline source workbook")
+    Ok(workbook)
 }
 
 fn create_header_compare_source_with_sheet(path: &Path, sheet_name: &str) -> Result<()> {

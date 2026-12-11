@@ -19,19 +19,37 @@ pub fn inspect_xlsx_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
             .is_some_and(|value| value.eq_ignore_ascii_case("xlsx")),
         "the current package inspector accepts .xlsx only"
     );
-    inspect_ooxml_profile(path, WorkbookFormat::Xlsx)
+    inspect_ooxml_profile(path, WorkbookFormat::Xlsx, |_| true)
 }
 
 /// Inventory an XLSX or XLSM workbook for an edit or a read-only range import.
 pub fn inspect_ooxml_workbook_profile(path: impl AsRef<Path>) -> Result<WorkbookProfile> {
     let path = path.as_ref();
     if path.extension().is_some_and(|value| value.eq_ignore_ascii_case("xlsm")) {
-        return inspect_ooxml_profile(path, WorkbookFormat::Xlsm);
+        return inspect_ooxml_profile(path, WorkbookFormat::Xlsm, |_| true);
     }
     inspect_xlsx_profile(path)
 }
 
-fn inspect_ooxml_profile(path: &Path, format: WorkbookFormat) -> Result<WorkbookProfile> {
+/// Inspect workbook-level parts and the exact worksheet parts supplied by a
+/// caller that has independently verified all other worksheet parts.
+pub fn inspect_ooxml_workbook_profile_for_parts(
+    path: &Path,
+    format: WorkbookFormat,
+    worksheet_parts: &BTreeSet<String>,
+) -> Result<WorkbookProfile> {
+    anyhow::ensure!(
+        matches!(format, WorkbookFormat::Xlsx | WorkbookFormat::Xlsm),
+        "worksheet part inspection requires XLSX or XLSM"
+    );
+    inspect_ooxml_profile(path, format, |name| worksheet_parts.contains(name))
+}
+
+fn inspect_ooxml_profile(
+    path: &Path,
+    format: WorkbookFormat,
+    scan_worksheet: impl Fn(&str) -> bool,
+) -> Result<WorkbookProfile> {
     let mut archive =
         ZipArchive::new(File::open(path).with_context(|| format!("open {}", path.display()))?)?;
     let mut names = Vec::with_capacity(archive.len());
@@ -106,6 +124,7 @@ fn inspect_ooxml_profile(path: &Path, format: WorkbookFormat) -> Result<Workbook
         if lower.starts_with("xl/worksheets/")
             && lower.ends_with(".xml")
             && !lower.contains("/_rels/")
+            && scan_worksheet(&name)
         {
             let mut xml = String::new();
             entry
