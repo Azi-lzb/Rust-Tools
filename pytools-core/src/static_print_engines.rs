@@ -47,6 +47,7 @@ pub struct StaticPrintRun {
     pub task_skipped: usize,
     pub task_failed: usize,
     pub outputs: Vec<PathBuf>,
+    pub worksheets_saved: usize,
     pub issues: Vec<String>,
     pub format_warnings: Vec<BusinessIssue>,
     /// 统一引擎诊断事件（含各自发生时刻）；由界面层汇总显示。
@@ -315,6 +316,7 @@ fn record_rust_print_output(
     task_count: usize,
     started: Instant,
 ) {
+    run.worksheets_saved += execution.worksheet_count;
     run.events.extend(execution.diagnostics);
     run.events.push(
         DiagEvent::new(
@@ -758,6 +760,7 @@ pub fn run_umya_engine(tasks: &[PrintTask]) -> Result<StaticPrintRun> {
                 .with_file(target.to_string_lossy().into_owned())
                 .with_elapsed_ms(save_started.elapsed().as_millis()),
         );
+        run.worksheets_saved += book.get_sheet_collection().len();
         run.outputs.push(target);
     }
     Ok(run)
@@ -848,6 +851,7 @@ processing_started = time.perf_counter_ns()
 plan = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
 task_ok = task_skip = task_failed = 0
 outputs, issues, events = [], [], []
+saved_sheet_counts = {}
 
 def record_event(outcome, stage_key, row_no, file_path, message, elapsed_ms):
     # 结构化诊断事件：随 JSON 回传给 Rust 侧统一显示，不单独打印日志。
@@ -1092,6 +1096,7 @@ for t in plan['tasks']:
             with tgt_path.open('xb') as target_stream:
                 tgt_wb.save(target_stream)
         outputs.append(str(tgt_path))
+        saved_sheet_counts[str(tgt_path)] = total_sheets
         if len(issues) > issues_before_copy:
             task_failed += 1
             record_event('failed', 'copy', t.get('row_no'), str(tgt_path), '部分区域复制时出现问题，详见 issues', (time.perf_counter() - task_t0) * 1000)
@@ -1104,7 +1109,7 @@ for t in plan['tasks']:
         issues.append(f"第 {t.get('row_no')} 行：[{stage}] 失败：{type(e).__name__}: {e}；源文件：{src_path}；目标文件：{tgt_path}")
 
 sys.stdout.reconfigure(encoding='utf-8')
-result = {'task_ok': task_ok, 'task_skipped': task_skip, 'task_failed': task_failed, 'outputs': outputs, 'issues': issues, 'events': events}
+result = {'task_ok': task_ok, 'task_skipped': task_skip, 'task_failed': task_failed, 'outputs': outputs, 'worksheets_saved': sum(saved_sheet_counts.values()), 'issues': issues, 'events': events}
 if bench_timing:
     result['benchmark_processing_ms'] = (time.perf_counter_ns() - processing_started) / 1e6
 print(json.dumps(result, ensure_ascii=True))
@@ -1165,6 +1170,7 @@ print(json.dumps(result, ensure_ascii=True))
         task_ok: report["task_ok"].as_u64().unwrap_or(0) as usize,
         task_skipped: report["task_skipped"].as_u64().unwrap_or(0) as usize,
         task_failed: report["task_failed"].as_u64().unwrap_or(0) as usize,
+        worksheets_saved: report["worksheets_saved"].as_u64().unwrap_or(0) as usize,
         outputs: report["outputs"]
             .as_array()
             .map(|items| {
@@ -1567,7 +1573,7 @@ fn run_aspose_print_engine_impl(tasks: &[PrintTask], rust: bool) -> Result<Stati
         let started = Instant::now();
         let mut rejected_tasks = 0usize;
         let mut accepted_tasks = 0usize;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<usize> {
             ensure!(
                 target
                     .extension()
@@ -1860,10 +1866,11 @@ fn run_aspose_print_engine_impl(tasks: &[PrintTask], rust: bool) -> Result<Stati
             } else {
                 crate::file_commit::create_target_from_candidate(&plan.output, &target)?;
             }
-            Ok(())
+            Ok(order.len())
         })();
         match result {
-            Ok(()) => {
+            Ok(sheet_count) => {
+                run.worksheets_saved += sheet_count;
                 run.task_ok += accepted_tasks;
                 run.outputs.push(target.clone());
                 run.events.push(

@@ -91,8 +91,8 @@ fn interactive_batch_menu_runs_region_sum_check_through_real_cli() -> Result<()>
     // user 视图：终端输出人类可读统一摘要，不再输出 JSON。
     assert!(
         terminal.contains("地区总分校验：部分完成")
-            && terminal.contains("4 个成功")
-            && terminal.contains("发现差异数：1"),
+            && terminal.contains("已读取并检查 4 份，读取失败 1 份")
+            && terminal.contains("发现数值差异，请打开核对结果查看位置（1 项）"),
         "{terminal}"
     );
     assert!(
@@ -202,7 +202,7 @@ fn interactive_batch_menu_summarizes_large_region_sum_selection() -> Result<()> 
     assert!(stderr.contains("broken.xlsx"), "{stderr}");
     assert!(!stderr.contains("Zip error"), "{stderr}");
     assert!(
-        terminal.contains("99 个成功") && terminal.contains("1 个失败"),
+        terminal.contains("已读取并检查 99 份，读取失败 1 份"),
         "{terminal}"
     );
     Ok(())
@@ -236,7 +236,7 @@ fn interactive_region_sum_menu_records_user_developer_and_off_views() -> Result<
         // user 视图输出人类可读汇总；developer/off 视图输出 JSON。
         if view == "user" {
             assert!(terminal.contains("地区总分校验：部分完成"));
-            assert!(terminal.contains("1 个成功") && terminal.contains("1 个失败"));
+            assert!(terminal.contains("已读取并检查 1 份，读取失败 1 份"), "{terminal}");
             assert!(
                 !terminal.contains("\"files\""),
                 "user view must not print JSON: {terminal}"
@@ -327,9 +327,8 @@ fn interactive_region_sum_menu_records_user_developer_and_off_views() -> Result<
             assert!(!stderr.contains("开始地区总分校验"));
             assert!(stderr.contains("工作簿内容损坏或格式无法识别"));
             assert!(!stderr.contains("calamine"));
-            assert!(stderr.lines().any(|line| {
-                line.contains("技术路径 ") && line.contains("rust_xlsxwriter")
-            }), "{stderr}");
+            assert_eq!(stderr.matches("工作簿内容损坏或格式无法识别").count(), 1, "{stderr}");
+            assert!(stderr.contains("诊断报告：") && !stderr.contains("技术路径 "), "{stderr}");
         } else {
             assert!(stderr.contains(r#""actual_engine":"calamine""#));
             assert!(stderr.contains(r#""actual_engine":"rust_xlsxwriter""#));

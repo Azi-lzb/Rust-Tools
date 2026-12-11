@@ -573,11 +573,12 @@ fn interactive_dedup_append_repeated_run_filters_existing_target_rows() -> Resul
     // 目标工作簿也必须保持字节不变。
     assert!(second_stdout.contains("过滤重复行数：3"), "{second_stdout}");
     assert!(
-        second_stdout.contains("ok row=2 appended=0 dedup_filtered=3"),
+        second_stdout.contains("3 行均已存在，无需追加"),
         "{second_stdout}"
     );
     assert!(
-        second_stdout.contains("去重追加总计 任务成功=1 跳过=0 失败=0 追加=0 去重过滤=3 耗时="),
+        second_stdout.contains("配置项：成功 1，跳过 0，失败 0")
+            && !second_stdout.contains("去重追加总计"),
         "{second_stdout}"
     );
     assert_eq!(fs::read(&target)?, target_after_first);
@@ -645,18 +646,18 @@ fn interactive_dedup_append_reports_each_config_row_once_for_a_shared_target() -
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     for expected in [
-        "ok row=2 appended=1 dedup_filtered=2",
-        "ok row=3 appended=0 dedup_filtered=3",
-        "merged row=4",
+        "追加 1 行，过滤重复 2 行",
+        "3 行均已存在，无需追加",
+        "配置第 4 行",
         "重复配置，已并入第 2 行",
         "追加行数：1",
         "过滤重复行数：5",
-        "去重追加总计 任务成功=2 跳过=1 失败=0 追加=1 去重过滤=5 耗时=",
+        "配置项：成功 2，跳过 1，失败 0",
     ] {
         assert!(stdout.contains(expected), "{stdout}");
     }
-    assert_eq!(stdout.matches("去重追加总计").count(), 1);
-    assert!(stdout.find("merged row=4") < stdout.find("去重追加总计"));
+    assert_eq!(stdout.matches("配置第 4 行").count(), 1);
+    assert!(!stdout.contains("去重追加总计"), "{stdout}");
     let history = menu_history_json(root.path(), "2-3_")?;
     assert_eq!(
         history["task_stats"],
@@ -1087,17 +1088,15 @@ fn interactive_dedup_append_continues_to_another_target_when_configured() -> Res
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("failed row=2 appended=0")
-            && stdout.contains("「异常」a-bad.xlsx / Append"),
+        stdout.contains("配置第 2 行 · 「异常」 a-bad.xlsx / Append：写入失败"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("ok row=3 appended=1 dedup_filtered=2")
-            && stdout.contains("「正常」z-good.xlsx / Append"),
+        stdout.contains("配置第 3 行 · 「正常」 z-good.xlsx / Append：追加 1 行，过滤重复 2 行"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("去重追加总计 任务成功=1 跳过=0 失败=1 追加=1 去重过滤=2 耗时="),
+        stdout.contains("配置项：成功 1，跳过 0，失败 1"),
         "{stdout}"
     );
     assert_eq!(fs::read(&bad)?, bad_before);
@@ -1225,19 +1224,17 @@ fn interactive_dedup_append_accepts_pytools_header_spacing_and_extra_target_colu
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("「DedupMenu」target.xlsx / Append"),
+        stdout.contains("「DedupMenu」 target.xlsx / Append"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("prepare_elapsed=") && stdout.contains("总耗时="),
+        !stdout.contains("prepare_elapsed=") && stdout.contains("（耗时 "),
         "{stdout}"
     );
     let locate = |line| stdout.find(line).with_context(|| format!("缺少 {line}：{stdout}"));
-    let reading = locate("读取 config_enabled=1")?;
-    let technology = locate("技术路径 ")?;
-    let result = locate("结果 总耗时=")?;
-    let row = locate("ok row=2 appended=2 dedup_filtered=1")?;
-    assert!(reading < technology && technology < result && result < row, "{stdout}");
+    let result = locate("按配置去重追加：执行成功")?;
+    let row = locate("配置第 2 行 · 「DedupMenu」 target.xlsx / Append：追加 2 行，过滤重复 1 行")?;
+    assert!(result < row, "{stdout}");
     let saved = read_workbook(&target)?;
     let values = &saved.sheets[0].values;
     assert_eq!(values["A1"]["value"], " 源数据");

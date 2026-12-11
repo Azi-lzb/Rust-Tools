@@ -83,7 +83,8 @@ fn missing_configuration_bootstraps_through_menu_and_can_be_viewed() -> Result<(
                 .find(|part| line.contains(&format!("] {part}")))
         })
         .collect::<Vec<_>>();
-    assert_eq!(sections, ["读取 ", "技术路径 ", "结果 总耗时="].repeat(3), "{stdout}");
+    assert_eq!(sections, ["读取 ", "技术路径 ", "结果 总耗时="], "{stdout}");
+    assert!(stdout.contains("重新加载配置：执行成功（耗时 "), "{stdout}");
 
     let workbook = read_workbook(&config)?;
     assert_eq!(workbook.sheets.len(), 12);

@@ -1735,9 +1735,10 @@ impl AsposeRustAppendPilot {
         CandidateWorkbook,
         crate::file_commit::TargetCommitReport,
         u128,
+        u128,
     )> {
         let started = Instant::now();
-        let (outcome, candidate_hash) = self
+        let (outcome, candidate_hash, validation_elapsed_ms) = self
             .write_candidate(plan)
             .context("stage=rea_append_candidate")?;
         let candidate_elapsed_ms = started.elapsed().as_millis();
@@ -1749,10 +1750,10 @@ impl AsposeRustAppendPilot {
             &candidate_hash,
         )
         .context("stage=target_commit")?;
-        Ok((outcome, commit, candidate_elapsed_ms))
+        Ok((outcome, commit, candidate_elapsed_ms, validation_elapsed_ms))
     }
 
-    fn write_candidate(&mut self, plan: &AppendTargetPlan) -> Result<(CandidateWorkbook, String)> {
+    fn write_candidate(&mut self, plan: &AppendTargetPlan) -> Result<(CandidateWorkbook, String, u128)> {
         ensure!(Self::supports(plan), "追加计划超出 ASPOSE RUST 试点范围");
         let (snapshot, edit_plan) = prepare_existing_xlsx_append(plan)?;
         let parent = fs::canonicalize(plan.candidate.parent().context("候选缺少父目录")?)?;
@@ -1785,6 +1786,7 @@ impl AsposeRustAppendPilot {
             .worker()?
             .modify(&request)
             .context("ASPOSE RUST 追加失败")?;
+        let validation_started = Instant::now();
         let candidate_hash = crate::file_commit::sha256_file(&candidate)?;
         let checked = (|| -> Result<()> {
             ensure!(
@@ -1879,9 +1881,10 @@ impl AsposeRustAppendPilot {
                 error,
             ));
         }
+        let validation_elapsed_ms = validation_started.elapsed().as_millis();
         fs::hard_link(&candidate, &plan.candidate).context("发布已校验的 ASPOSE RUST 候选失败")?;
         outcome.path = plan.candidate.clone();
-        Ok((outcome, candidate_hash))
+        Ok((outcome, candidate_hash, validation_elapsed_ms))
     }
 }
 

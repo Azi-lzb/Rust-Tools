@@ -1952,7 +1952,7 @@ fn wide_summary_matches_filenames_before_reading_and_reports_counts() -> Result<
     assert!(stdout.contains("文件：1 个成功，1 个跳过"), "{stdout}");
     assert!(stdout.contains("宽表汇总：完成"));
     assert!(
-        stdout.contains("宽表汇总总计 文件成功=1 跳过=1 失败=0"),
+        !stdout.contains("宽表汇总总计") && stdout.contains("宽表汇总：完成（耗时 "),
         "{stdout}"
     );
     assert!(!stdout.contains("null 个"));
@@ -2188,7 +2188,9 @@ fn wide_summary_continue_policy_explains_read_failure_without_leaking_input() ->
     assert!(user_output.contains("broken source.xlsx") && user_output.contains("读取失败"));
     assert!(user_output.contains("请确认文件存在、可读取且为受支持的工作簿格式"));
     assert!(user_output.contains("已按继续策略跳过"));
-    assert!(user_output.contains("没有匹配的宽表数据，未生成汇总工作簿"));
+    let summary = String::from_utf8_lossy(&completed.stdout);
+    assert!(summary.contains("未生成汇总工作簿"), "{summary}");
+    assert!(summary.contains("诊断报告："), "{summary}");
     assert_eq!(fs::read(&source)?, source_before);
     assert!(!root.path().join("app/output").exists());
 

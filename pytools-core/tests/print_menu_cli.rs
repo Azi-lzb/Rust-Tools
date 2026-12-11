@@ -109,7 +109,7 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
     assert!(!print_stdout.contains("输入 y/yes/是"), "{print_stdout}");
     assert!(
         print_stdout.contains("按配置生成静态打印文件：执行成功")
-            && print_stdout.contains("生成：工作簿 1 个"),
+            && print_stdout.contains("生成：工作簿 1 个，工作表 1 个"),
         "{print_stdout}"
     );
     assert!(!print_stdout.contains("开始按打印配置生成静态打印文件"));
@@ -119,7 +119,8 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
         .context("done line missing")?;
     assert!(starts_with_timestamp(done_line), "{done_line}");
     assert!(
-        print_stdout.contains("按配置生成静态打印文件总计 任务成功=1 跳过=0 失败=0 保存工作簿=1"),
+        print_stdout.contains("配置项：成功 1，跳过 0，失败 0")
+            && !print_stdout.contains("按配置生成静态打印文件总计"),
         "{print_stdout}"
     );
     let history_path = fs::read_dir(root.path().join("logs"))?
@@ -135,6 +136,7 @@ fn interactive_print_menu_uses_openpyxl_and_precheck() -> Result<()> {
     assert_eq!(history["overall_status"], "SUCCESS");
     assert_eq!(history["task_stats"]["succeeded"], 1);
     assert_eq!(history["task_stats"]["failed"], 0);
+    assert_eq!(history["output_stats"]["sheets_saved"], 1);
     assert_eq!(history["input_stats_available"], false);
     let events_path = root.path().join("logs").join(
         history["diagnostic_log_path"]
@@ -255,7 +257,9 @@ fn configured_static_print_failure_shows_reason_and_returns_to_menu() -> Result<
         starts_with_timestamp(failure_line),
         "failure line must carry a timestamp: {failure_line}"
     );
-    assert!(stdout.contains(".xlsx"), "{stdout}");
+    assert!(stdout.contains("打印配置第 2 行：打印目标只支持 .xlsx/.xlsm"), "{stdout}");
+    assert!(stdout.contains("请修改目标文件「printed.xls」的扩展名"), "{stdout}");
+    assert!(!stdout.contains("未定位"), "{stdout}");
     assert!(
         stdout.contains("======== rustTools 菜单 ========"),
         "{stdout}"

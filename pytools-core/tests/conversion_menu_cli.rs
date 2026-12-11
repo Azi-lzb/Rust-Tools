@@ -649,6 +649,15 @@ fn menu_4_4_linked_converter_runs_without_external_cli() -> Result<()> {
     assert_eq!(fs::read(&source)?, original);
     assert_eq!(fs::read(&invalid)?, original_invalid);
     assert_eq!(fs::read(&output)?, original_output);
+    let mut command = menu_command(&config);
+    command.args(["--log-view", "user"]);
+    let result = finish_menu(command, &format!("4\n4\n1\n2\n1\n{};{}\n0\n0\n", source.display(), invalid.display()))?;
+    assert!(result.status.success());
+    let panel = stderr(&result);
+    assert!(panel.contains("Excel 格式转换：部分完成") && panel.contains("诊断报告："), "{panel}");
+    assert_eq!(panel.matches("失败：无效 格式.xls").count(), 1, "{panel}");
+    assert!(panel.contains("并非有效的 XLS 工作簿"), "{panel}");
+    assert!(!panel.contains(invalid.to_string_lossy().as_ref()), "{panel}");
     Ok(())
 }
 
@@ -1972,7 +1981,11 @@ fn file_sort_menu_supports_user_developer_and_off_progress_views() -> Result<()>
     assert!(!user_stderr.contains("sort-user-payload"));
     assert!(user_stderr.contains("实际改名数：1"), "{user_stderr}");
     // user 视图同样保存统一运行记录（1 个 .run.json + 1 个 .jsonl 事件日志）。
-    assert_eq!(fs::read_dir(&log_dir)?.count(), 2);
+    assert_eq!(fs::read_dir(&log_dir)?.count(), 3);
+    let reports = fs::read_dir(log_dir.join("run-diagnostics"))?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(reports.len(), 1);
+    let shareable = fs::read_to_string(reports[0].path())?;
+    assert!(!shareable.contains("sort-user-payload"));
 
     let developer_source = sources.join("1_sort-developer-payload.txt");
     fs::write(&developer_source, b"developer view")?;

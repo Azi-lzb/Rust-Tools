@@ -3,6 +3,8 @@
 //! A file's final state is separate from shared output publication.  The
 //! tracker never infers success from a successful read or from a log message.
 use chrono::Local;
+pub use crate::diagnostic_report::diagnostic_code;
+use crate::diagnostic_report::DiagnosticReport;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -345,6 +347,47 @@ pub struct LogEvent {
     /// Business data must never be placed here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
+}
+
+impl LogEvent {
+    pub fn add_completion_details(&mut self, summary: &RunSummary, task_counts: Option<(usize, usize, usize)>) {
+        self.elapsed_ms = Some(summary.total_elapsed_ms);
+        let mut counts = if summary.input_stats_available && summary.input_stats.selected > 0 {
+            serde_json::to_value(&summary.input_stats).unwrap_or_else(|_| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
+        if let Some((ok, skipped, failed)) = task_counts {
+            counts["tasks_succeeded"] = serde_json::json!(ok);
+            counts["tasks_skipped"] = serde_json::json!(skipped);
+            counts["tasks_failed"] = serde_json::json!(failed);
+        }
+        if let Some(saved) = summary.output_stats.as_ref().and_then(|stats| stats.workbooks_saved) {
+            counts["saved_workbooks"] = serde_json::json!(saved);
+        }
+        if let Some(stats) = &summary.sheet_stats {
+            counts["sheets_succeeded"] = serde_json::json!(stats.succeeded);
+        }
+        if let Some(records) = &summary.record_stats {
+            if let Some(rows) = records.rows_written {
+                counts["rows_written"] = serde_json::json!(rows);
+            }
+        }
+        for (metric, key) in [("追加行数", "appended_rows"), ("过滤重复行数", "duplicate_rows"), ("写入目标数", "saved_workbooks"), ("已复制数", "archive_copied"), ("无效条目数", "archive_invalid")] {
+            if let Some(total) = summary.business_metrics.get(metric).and_then(serde_json::Value::as_u64) {
+                counts[key] = serde_json::json!(total);
+            }
+        }
+        let reason = summary.error_summary.as_ref().map(|error| serde_json::json!({
+            "stage": error.stage,
+            "code": diagnostic_code(&error.message).unwrap_or(&error.code),
+        }));
+        self.details = Some(serde_json::json!({
+            "diagnostic_counts": counts,
+            "diagnostic_error": reason,
+            "actual_engines": summary.actual_engines,
+        }));
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -724,6 +767,8 @@ pub fn format_terminal_summary_with_outputs(
     output_paths: &[String],
 ) -> Vec<String> {
     let stats = &summary.input_stats;
+    let menu = summary.menu_id.as_deref();
+    let compact = matches!(menu, Some("1-1" | "1-4" | "2-3" | "3-1" | "4-4" | "5-5" | "6-1" | "7-2"));
     let modified_books = summary
         .business_metrics
         .get("已修改工作簿数")
@@ -798,7 +843,9 @@ pub fn format_terminal_summary_with_outputs(
             .filter(|(_, count)| *count > 0),
         );
     }
-    let mut lines = vec![
+    let mut lines = if compact {
+        vec![format!("{}：{status}（耗时 {}）", summary.feature_name, elapsed_seconds(summary.total_elapsed_ms))]
+    } else { vec![
         terminal_reading_line(
             (summary.input_stats_available || stats.selected > 0).then_some(stats.selected as u64),
             summary
@@ -821,8 +868,14 @@ pub fn format_terminal_summary_with_outputs(
         terminal_technology_line(summary.actual_engines.iter().map(String::as_str)),
         terminal_result_line(summary.overall_status, summary.total_elapsed_ms),
         format!("{}：{status}", summary.feature_name),
-    ];
-    if summary.input_stats_available {
+    ] };
+    if compact && menu == Some("6-1") && summary.output_stats.as_ref().is_some_and(|output| output.saved == Some(true)) {
+        if let Some(planned) = summary.business_metrics.get("计划归档文件数").and_then(serde_json::Value::as_u64) {
+            lines.push(format!("已生成归档计划：{planned} 个文件，实际复制 0 个"));
+        }
+    } else if compact && menu == Some("5-5") && summary.input_stats_available {
+        lines.push(format!("已读取并检查 {} 份，读取失败 {} 份", stats.succeeded, stats.failed));
+    } else if summary.input_stats_available {
         let mut counts = Vec::new();
         for (label, value) in [
             ("成功", stats.succeeded),
@@ -840,6 +893,14 @@ pub fn format_terminal_summary_with_outputs(
         }
     } else if stats.selected > 0 {
         lines.push(format!("输入：{}（统计不可用）", stats.selected));
+    }
+    if compact {
+        if let Some([ok, skipped, failed]) = configuration_counts {
+            lines.push(format!("配置项：成功 {ok}，跳过 {skipped}，失败 {failed}"));
+        }
+        if menu == Some("4-4") && !summary.actual_engines.is_empty() {
+            lines.push(terminal_technology_line(summary.actual_engines.iter().map(String::as_str)).replacen("技术路径", "实际引擎：", 1));
+        }
     }
 
     // 2) Feature-specific business metrics. These are the numbers the user
@@ -893,6 +954,13 @@ pub fn format_terminal_summary_with_outputs(
         }
     }
     for (name, value) in &summary.business_metrics {
+        if compact && (matches!(name.as_str(), "成功配置任务" | "跳过配置任务" | "失败配置任务" | "成功配置项" | "跳过配置项" | "失败配置项")
+            || menu == Some("4-4") && matches!(name.as_str(), "成功转换数" | "失败转换数")
+            || menu == Some("5-5") && matches!(name.as_str(), "失败工作簿数" | "发现差异数")
+            || menu == Some("6-1") && matches!(name.as_str(), "发现文件数" | "已复制数" | "跳过数" | "失败数" | "无效条目数")
+            || menu == Some("7-2") && matches!(name.as_str(), "读取工作表数" | "读取非空行数")) {
+            continue;
+        }
         if name.contains("计划操作")
             || name.contains("计划文件")
             || name.contains("公式缓存")
@@ -957,17 +1025,27 @@ pub fn format_terminal_summary_with_outputs(
             _ => continue,
         };
         if let Some(reason) = &input.message {
-            lines.push(format!(
-                "{label}：{}，{}",
-                input.file_name,
-                summarize_error_message(reason)
-            ));
+            let reason = summarize_error_message(reason);
+            let heading = format!("工作簿「{}」", input.file_name);
+            let location = if compact && reason.starts_with(&heading) { "" } else { &input.file_name };
+            lines.push(if location.is_empty() {
+                format!("{label}：{reason}")
+            } else {
+                format!("{label}：{location}，{reason}")
+            });
         }
     }
 
     // 3) Items needing attention, grouped by category so the user sees what
     //    kind of problem they have before the individual files.
-    if !summary.business_issues.is_empty() || summary.error_summary.is_some() {
+    let error = summary.error_summary.as_ref().filter(|error| {
+        !compact || !summary.inputs.iter().any(|input| {
+            input.status == FileStatus::Failed && error.sheet_name.is_none()
+                && error.file_name.as_deref() == Some(input.file_name.as_str())
+                && input.message.as_deref() == Some(error.message.as_str())
+        })
+    });
+    if !compact && (!summary.business_issues.is_empty() || error.is_some()) {
         lines.push(String::new());
         lines.push("需要关注：".to_owned());
     }
@@ -975,10 +1053,10 @@ pub fn format_terminal_summary_with_outputs(
         let issue_count = summary.business_issues.iter().fold(0usize, |total, issue| {
             total.saturating_add(issue.count.unwrap_or(1))
         });
-        lines.push(format!(
+        if !compact { lines.push(format!(
             "  [业务异常] {issue_count} 项（明细 {} 条）",
             summary.business_issues.len()
-        ));
+        )); }
         lines.extend(summary.business_issues.iter().map(|issue| {
             let location = [
                 issue.file_name.as_deref(),
@@ -1003,7 +1081,7 @@ pub fn format_terminal_summary_with_outputs(
             }
         }));
     }
-    if let Some(error) = &summary.error_summary {
+    if let Some(error) = error {
         let stage = match error.stage.as_str() {
             "configuration_read" | "configuration_load" => "读取配置",
             "configuration_repair" => "修复配置",
@@ -1012,19 +1090,22 @@ pub fn format_terminal_summary_with_outputs(
             "output_save" | "report_write" | "summary_write" => "保存结果",
             "target_commit" | "report_publish" => "提交结果",
             "open_resource" => "打开资源",
+            "static_print" => "准备打印",
+            "conversion" => "转换文件",
             other => other,
         };
-        lines.push(format!("失败阶段：{stage}"));
         let location = [error.file_name.as_deref(), error.sheet_name.as_deref()]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join(" / ");
-        lines.push(format!(
-            "失败：{}，{}",
-            location_lead(&location),
-            summarize_error_message(&error.message)
-        ));
+        let reason = summarize_error_message(&error.message);
+        if compact && location.is_empty() {
+            lines.push(format!("失败：{stage}，{reason}"));
+        } else {
+            lines.push(format!("失败阶段：{stage}"));
+            lines.push(format!("失败：{}，{reason}", location_lead(&location)));
+        }
     }
 
     // 4) Outputs and the single diagnostic pointer the user needs.
@@ -1057,12 +1138,13 @@ pub fn format_terminal_summary_with_outputs(
         || summary.overall_status == TaskStatus::Failed
     {
         if let Some(path) = &summary.diagnostic_log_path {
-            lines.push(format!("详细日志：{path}（运行编号 {}）", summary.run_id));
+            let report = shareable_diagnostic_path(Path::new(path));
+            lines.push(format!("诊断报告：{}", report.display()));
         }
     }
     // 2-3 prints its totals after the configuration rows with the exact
     // committed append count and the completed targets' dedup count.
-    if summary.feature_id != "2-3" || summary.error_summary.is_some() {
+    if !compact && (summary.feature_id != "2-3" || summary.error_summary.is_some()) {
         lines.push(terminal_batch_total(
             &summary.feature_name,
             &totals,
@@ -1103,6 +1185,8 @@ pub fn summarize_error_message(message: &str) -> String {
         || message.contains("另一个程序")
     {
         Some("文件被占用或没有访问权限，请关闭相关文件并检查权限")
+    } else if lower.contains("invalid cfb file") || lower.contains("invalid ole header") {
+        Some("文件内容损坏或并非有效的 XLS 工作簿，请从源文件重新另存为 Excel 工作簿")
     } else if lower.contains("zip error")
         || lower.contains("invalid zip")
         || lower.contains("bad zip")
@@ -1173,11 +1257,15 @@ pub fn summary_line_level(line: &str, overall: TaskStatus) -> Level {
     {
         return Level::Error;
     }
-    let attention = line.contains("需要关注：")
+    let attention = line.starts_with("跳过：") || line.contains("需要关注：")
         || line.trim_start().starts_with("[业务异常]")
         || line.trim_start().starts_with('[');
     if attention {
         return Level::Warn;
+    }
+    if matches!(line.split('：').next(), Some("文件" | "配置项" | "生成" | "实际引擎" | "输出" | "输出目录" | "诊断报告" | "核对工作表数" | "已生成归档计划"))
+        || line.starts_with("已读取并检查 ") {
+        return Level::Info;
     }
     match overall {
         TaskStatus::Failed => Level::Error,
@@ -1489,6 +1577,14 @@ impl RunTracker {
         status: &str,
         message: impl Into<String>,
     ) -> LogEvent {
+        let details = if name == "run_finished" {
+            Some(serde_json::json!({
+                "diagnostic_counts": (!self.input_paths.is_empty()).then(|| self.input_stats()),
+                "actual_engines": self.actual_engines,
+            }))
+        } else {
+            None
+        };
         LogEvent {
             schema_version: 1,
             timestamp: Local::now().to_rfc3339(),
@@ -1512,7 +1608,7 @@ impl RunTracker {
             error_code: None,
             engine: None,
             elapsed_ms: None,
-            details: None,
+            details,
         }
     }
 
@@ -1608,6 +1704,9 @@ impl RunTracker {
 pub struct EventWriter {
     path: PathBuf,
     file: File,
+    line: Vec<u8>,
+    report: DiagnosticReport,
+    captured_errors: BTreeSet<(String, String)>,
 }
 impl EventWriter {
     pub fn create(dir: &Path, feature_id: &str, run_id: &str) -> io::Result<Self> {
@@ -1631,18 +1730,94 @@ impl EventWriter {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            file,
+            line: Vec::with_capacity(1024),
+            report: DiagnosticReport::new(),
+            captured_errors: BTreeSet::new(),
+        })
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn write(&mut self, event: &LogEvent) -> io::Result<()> {
-        write_event_line(&mut self.file, event)
+        let capture = event.level == Level::Error
+            && self.captured_errors.len() < 32
+            && self.captured_errors.insert((event.stage.clone(), event.error_code.clone().unwrap_or_default()));
+        self.line.clear();
+        serialize_event_line(&mut self.line, event, capture)?;
+        self.file.write_all(&self.line)?;
+        self.report.observe(event);
+        if event.event_name == "run_finished" {
+            let path = shareable_diagnostic_path(&self.path);
+            fs::create_dir_all(path.parent().expect("diagnostic directory"))?;
+            let mut report = OpenOptions::new().write(true).create_new(true).open(path)?;
+            report.write_all(self.report.render(event).as_bytes())?;
+        }
+        Ok(())
     }
 }
 
+pub fn shareable_diagnostic_path(event_path: &Path) -> PathBuf {
+    let parent = event_path.parent().unwrap_or_else(|| Path::new(""));
+    let log_dir = if parent.file_name().is_some_and(|name| name == "run-events") {
+        parent.parent().unwrap_or(parent)
+    } else {
+        parent
+    };
+    let name = event_path.file_stem().unwrap_or_default().to_string_lossy();
+    log_dir.join("run-diagnostics").join(format!("{name}.diagnostic.md"))
+}
+
+#[cfg(test)]
 fn write_event_line(writer: &mut impl Write, event: &LogEvent) -> io::Result<()> {
-    if event.level == Level::Error {
+    serialize_event_line(writer, event, event.level == Level::Error)
+}
+
+#[cfg(test)]
+#[test]
+fn shareable_report_groups_errors_without_raw_values_or_repeated_backtraces() -> io::Result<()> {
+    let tracker = RunTracker::new("PT-4-2", "Excel 格式转换", &[PathBuf::from(r"C:\PrivateUser\客户台账.xls")]);
+    let root = std::env::temp_dir().join(format!("rusttools-shareable-{}", tracker.run_id));
+    let mut writer = EventWriter::create(&root.join("run-events"), &tracker.feature_id, &tracker.run_id)?;
+    let mut event = tracker.event(Level::Error, "file_result", "conversion", "failed", "private-account-1234");
+    event.file_index = Some(1);
+    event.sheet_name = Some("客户台账".to_owned());
+    event.config_row = Some(14);
+    event.cell_address = Some("$D$10".to_owned());
+    event.elapsed_ms = Some(53);
+    event.error_code = Some("FILE_CONVERT_FAILED".to_owned());
+    event.details = Some(serde_json::json!({"error_chain": r"open C:\PrivateUser\private-account-1234.xls: external path grammar outside qualified simple filenames"}));
+    writer.write(&event)?;
+    writer.write(&event)?;
+    let mut warning = tracker.event(Level::Warn, "file_result", "conversion", "converted", "存在转换提示");
+    warning.details = Some(serde_json::json!({"conversion_notices": ["转换后重算未应用，保留原有缓存：private-account-1234"]}));
+    writer.write(&warning)?;
+    let mut finished = tracker.event(Level::Info, "run_finished", "run", "Failed", "转换结束");
+    finished.elapsed_ms = Some(120);
+    writer.write(&finished)?;
+
+    let local = fs::read_to_string(writer.path())?;
+    assert_eq!(local.matches("\"diagnostic_backtrace\":").count(), 1);
+    let report_path = shareable_diagnostic_path(writer.path());
+    let report = fs::read_to_string(&report_path)?;
+    assert!(report.contains("XLS_EXTERNAL_PATH_UNSUPPORTED") && report.contains("2 次"));
+    assert!(report.contains("FORMULA_RECALC_CACHE_RETAINED"));
+    assert!(report.contains("文件 #1 / 配置第 14 行 / $D$10"));
+    assert!(report.contains("累计 ms") && report.contains("| `conversion` | 2 | 106 | 53 |"));
+    for private in ["PrivateUser", "客户台账", "private-account-1234"] {
+        assert!(!report.contains(private));
+    }
+    drop(writer);
+    assert_eq!(retain_completed_events(&root.join("run-events"), None, Some(1))?, 1);
+    assert!(!report_path.exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn serialize_event_line(writer: &mut impl Write, event: &LogEvent, capture_backtrace: bool) -> io::Result<()> {
+    if capture_backtrace {
         let mut diagnostic = serde_json::to_value(event).map_err(io::Error::other)?;
         // Capture the reporting call stack without changing terminal output.
         // It is distinct from an originating Python/COM traceback in details.
@@ -1717,15 +1892,17 @@ pub fn retain_completed_events(
         {
             continue;
         }
-        files.push((path, metadata.modified()?, length));
+        let report = verified_diagnostic_companion(&path, run_id)?;
+        let size = length.saturating_add(report.as_ref().map_or(0, |(_, size)| *size));
+        files.push((path, metadata.modified()?, size, report));
     }
-    files.sort_by_key(|(_, modified, _)| *modified);
+    files.sort_by_key(|(_, modified, _, _)| *modified);
     let now = SystemTime::now();
     let mut total = files
         .iter()
-        .fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
+        .fold(0u64, |sum, (_, _, size, _)| sum.saturating_add(*size));
     let mut removed = 0;
-    for (path, modified, size) in files {
+    for (path, modified, size, report) in files {
         let expired = days
             .and_then(|value| value.checked_mul(86_400))
             .is_some_and(|seconds| {
@@ -1738,12 +1915,40 @@ pub fn retain_completed_events(
             let current = fs::symlink_metadata(&path)?;
             if current.is_file() && !current.file_type().is_symlink() {
                 fs::remove_file(path)?;
+                if let Some((report, _)) = report {
+                    let metadata = fs::symlink_metadata(&report)?;
+                    if metadata.is_file() && !metadata.file_type().is_symlink() {
+                        fs::remove_file(report)?;
+                    }
+                }
                 total = total.saturating_sub(size);
                 removed += 1;
             }
         }
     }
     Ok(removed)
+}
+
+fn verified_diagnostic_companion(event_path: &Path, run_id: &str) -> io::Result<Option<(PathBuf, u64)>> {
+    let report = shareable_diagnostic_path(event_path);
+    let Some(dir) = report.parent() else { return Ok(None) };
+    for (path, directory) in [(dir, true), (report.as_path(), false)] {
+        match fs::symlink_metadata(path) {
+            Ok(info) if !info.file_type().is_symlink() && (directory && info.is_dir() || !directory && info.is_file()) => {},
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let file = File::open(&report)?;
+    let len = file.metadata()?.len();
+    let mut prefix = Vec::new();
+    file.take(1024).read_to_end(&mut prefix)?;
+    let prefix = String::from_utf8_lossy(&prefix);
+    if prefix.starts_with("# RustTools 运行诊断\n") && prefix.lines().any(|line| line == format!("- 运行 {run_id}")) {
+        return Ok(Some((report, len)));
+    }
+    Ok(None)
 }
 
 pub fn terminal_line(level: Level, message: &str) -> String {
@@ -2353,6 +2558,7 @@ mod tests {
             "结束",
         ))?;
         let done_path = done_writer.path().to_owned();
+        let done_report = shareable_diagnostic_path(&done_path);
         drop(done_writer);
         let mut active_writer = EventWriter::create(&root, &active.feature_id, &active.run_id)?;
         active_writer.write(&active.event(Level::Info, "run_started", "run", "started", "开始"))?;
@@ -2361,11 +2567,13 @@ mod tests {
         fs::write(&unrelated, b"business data")?;
         assert_eq!(retain_completed_events(&root, None, Some(1))?, 1);
         assert!(!done_path.exists());
+        assert!(!done_report.exists());
         assert!(active_path.exists());
         assert_eq!(fs::read(&unrelated)?, b"business data");
         drop(active_writer);
         fs::remove_file(active_path)?;
         fs::remove_file(unrelated)?;
+        fs::remove_dir(root.join("run-diagnostics"))?;
         fs::remove_dir(root)
     }
 }

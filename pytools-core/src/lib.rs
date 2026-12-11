@@ -44,6 +44,7 @@ pub mod result_validation;
 pub mod review_output;
 pub mod rule_engine;
 pub mod run_logging;
+mod diagnostic_report;
 pub mod sheet_extract;
 pub mod sheet_rename;
 pub mod source_discovery;

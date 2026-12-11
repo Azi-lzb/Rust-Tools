@@ -373,9 +373,12 @@ fn record_xls_fallback(
     error: anyhow::Error,
     started: Instant,
 ) {
-    let reason = crate::run_logging::summarize_error_message(&format!("{error:#}"));
+    let root = error.root_cause().to_string();
+    let reason = crate::run_logging::summarize_error_message(&root);
+    let code = crate::run_logging::diagnostic_code(&root).unwrap_or("CONVERSION_ENGINE_REJECTED");
     attempts.push(serde_json::json!({
-        "engine": engine, "status": "failed", "elapsed_ms": started.elapsed().as_millis(), "reason": reason
+        "engine": engine, "status": "failed", "elapsed_ms": started.elapsed().as_millis(),
+        "reason": reason, "diagnostic_code": code
     }));
     errors.push(format!("{engine}: {reason}"));
     if error.is::<FormulaLoss>() {
