@@ -157,6 +157,17 @@ pub fn output_extension<F: Read + Seek>(
     })
 }
 
+pub fn has_workbook_header<F: Read + Seek>(container: &mut cfb::CompoundFile<F>) -> bool {
+    let Ok(mut workbook) = container.open_stream("/Workbook") else {
+        return false;
+    };
+    let mut header = [0; 8];
+    workbook.read_exact(&mut header).is_ok()
+        && word(&header[2..]) >= 4
+        && workbook.len() >= 4 + u64::from(word(&header[2..]))
+        && validate_bof(word(&header), &header[4..], 0x0005).is_ok()
+}
+
 pub fn prepare(
     xls: &[u8],
     extended: bool,

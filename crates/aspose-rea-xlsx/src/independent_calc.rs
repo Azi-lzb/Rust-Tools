@@ -51,7 +51,7 @@ pub struct TextCollationUnavailable;
 
 impl std::fmt::Display for TextCollationUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("text collation is currently qualified only on Windows")
+        formatter.write_str("text collation is unavailable for this comparison on this platform")
     }
 }
 
@@ -1634,14 +1634,14 @@ fn binary_with_final_rule(op: Binary, left: Value, right: Value, final_arithmeti
     if matches!(op, Concatenate) {
         return Ok(text::concatenated(left, right));
     }
-    if matches!(
-        op,
-        Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
-    ) {
+    if matches!(op, Equal | NotEqual) {
+        return Ok(Value::Boolean(
+            text::equal(left, right)? == matches!(op, Equal),
+        ));
+    }
+    if matches!(op, Less | LessEqual | Greater | GreaterEqual) {
         let comparison = text::compare(left, right)?;
         return Ok(Value::Boolean(match op {
-            Equal => comparison.is_eq(),
-            NotEqual => comparison.is_ne(),
             Less => comparison.is_lt(),
             LessEqual => comparison.is_le(),
             Greater => comparison.is_gt(),
@@ -1973,6 +1973,106 @@ mod tests {
             evaluate(&mut calc),
             [Value::Number(310.0), Value::Number(222.0)]
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn exact_text_criteria_and_lookups_match_excel_for_common_labels() {
+        let formulas = [
+            ("SUMIFS(B1:B4,A1:A4,\"惠州分行（本级）\")", Value::Number(10.0)),
+            ("SUMIFS(B1:B4,A1:A4,\"zk01\")", Value::Number(30.0)),
+            ("COUNTIFS(A1:A4,\"<>惠州分行（本级）\")", Value::Number(3.0)),
+            ("COUNTIF(A1:A4,\"惠州*\")", Value::Number(3.0)),
+            ("COUNTIF(A1:A4,\"惠州~*\")", Value::Number(1.0)),
+            ("A1=A2", Value::Boolean(false)),
+            ("A3=\"zk01\"", Value::Boolean(true)),
+            ("VLOOKUP(\"zk01\",A1:B4,2,FALSE)", Value::Number(30.0)),
+            ("MATCH(\"zk01\",A1:A4,0)", Value::Number(3.0)),
+            ("_xlfn.XLOOKUP(\"zk01\",A1:A4,B1:B4)", Value::Number(30.0)),
+        ];
+        let mut calc = Calculation::from_sheets(vec![Sheet {
+            name: "Data".into(),
+            values: BTreeMap::from([
+                ((1, 1), Data::String("惠州分行（本级）".into())),
+                ((2, 1), Data::String("惠州分行(本级)".into())),
+                ((3, 1), Data::String("ZK01".into())),
+                ((4, 1), Data::String("惠州*".into())),
+                ((1, 2), Data::Int(10)),
+                ((2, 2), Data::Int(20)),
+                ((3, 2), Data::Int(30)),
+                ((4, 2), Data::Int(40)),
+            ]),
+            formulas: formulas
+                .iter()
+                .enumerate()
+                .map(|(row, (formula, _))| ((row as u32 + 1, 3), Formula::ordinary((*formula).into())))
+                .collect(),
+            excluded: Vec::new(),
+        }]);
+        for (row, (formula, expected)) in formulas.iter().enumerate() {
+            let result = calc.preview("Data", &[format!("C{}", row + 1)]).unwrap();
+            assert_eq!(&result[0].calculated, expected, "{formula}");
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn width_distinct_text_and_numeric_criteria_follow_excel() {
+        let labels = ["ＡＢＣ", "ABC", "ａｂｃ", "ＡＢＣ１", "１", "1", "１２，３４５", "１００％"];
+        let formulas = [
+            ("A1=A2", Value::Boolean(false)),
+            ("A1=A3", Value::Boolean(true)),
+            ("A5=A6", Value::Boolean(false)),
+            ("\"惠 州\"=\"惠　州\"", Value::Boolean(false)),
+            ("SUMIFS(B1:B8,A1:A8,\"ＡＢＣ\")", Value::Number(40.0)),
+            ("COUNTIF(A1:A8,\"ＡＢ*\")", Value::Number(3.0)),
+            ("VLOOKUP(\"ＡＢＣ\",A1:B8,2,FALSE)", Value::Number(10.0)),
+            ("COUNTIF(A5:A8,\"１\")", Value::Number(3.0)),
+            ("COUNTIF(A5:A8,\"１２，３４５\")", Value::Number(1.0)),
+            ("COUNTIF(A5:A8,\"＜１\")", Value::Number(0.0)),
+        ];
+        let mut calc = Calculation::from_sheets(vec![Sheet {
+            name: "Data".into(),
+            values: labels
+                .iter()
+                .enumerate()
+                .flat_map(|(index, label)| {
+                    let row = index as u32 + 1;
+                    [((row, 1), Data::String((*label).into())), ((row, 2), Data::Int(i64::from(row) * 10))]
+                })
+                .collect(),
+            formulas: formulas
+                .iter()
+                .enumerate()
+                .map(|(index, (formula, _))| ((index as u32 + 1, 3), Formula::ordinary((*formula).into())))
+                .collect(),
+            excluded: Vec::new(),
+        }]);
+        for (index, (formula, expected)) in formulas.iter().enumerate() {
+            let result = calc.preview("Data", &[format!("C{}", index + 1)]).unwrap();
+            assert_eq!(&result[0].calculated, expected, "{formula}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unqualified_text_collation_refuses_without_a_guessed_result() {
+        for (op, left, right) in [
+            (Binary::Equal, "é", "e\u{301}"),
+            (Binary::Less, "甲", "乙"),
+        ] {
+            let result = binary(op, Value::Text(left.into()), Value::Text(right.into()));
+            assert!(result.unwrap_err().is::<TextCollationUnavailable>());
+        }
+
+        let mut calc = Calculation::from_sheets(vec![Sheet {
+            name: "Data".into(),
+            values: BTreeMap::from([((1, 1), Data::String("XA".into()))]),
+            formulas: BTreeMap::from([((1, 2), Formula::ordinary("COUNTIF(A1,\"X~A*\")".into()))]),
+            excluded: Vec::new(),
+        }]);
+        let result = calc.preview("Data", &["B1".to_owned()]);
+        assert!(result.unwrap_err().is::<TextCollationUnavailable>());
     }
 
     #[test]
@@ -2354,7 +2454,7 @@ mod tests {
         );
 
         let text_result = calc.preview("Data", &["C2".into()]);
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             assert_eq!(text_result.unwrap()[0].calculated, Value::Number(3.0));
         } else {
             assert!(text_result.unwrap_err().is::<TextCollationUnavailable>());

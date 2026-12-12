@@ -11,7 +11,8 @@ Rust-Tools 是独立维护的 PyTools Rust 项目。正式源码目录为 `C:\Us
   `powershell -File packaging/windows-package.ps1` 组装。包内布局（解压后在根目录双击 exe 即用）：
   `RustTools.exe` + `config/config.xlsx` + `python/`（openpyxl 运行时）+ `doc/README.md`。
 - 4-4 自动转换普通 BIFF8 `.xls` 的顺序为 ASPOSE RUST → Aspose .NET → Excel/WPS COM（仅 Windows）→ Rust 转换（全）。含 VBA 时，两端依次尝试 ASPOSE RUST、Aspose .NET、Rust 转换（全），仅在保留 VBA 项目时输出 `.xlsm`。Windows 的 `.xlsx` 规范另存和 Word 转换继续使用 COM。
-- Windows 和 Linux 的 4-4 ASPOSE RUST 转换直接调用内置 crate，含 VBA 的 XLS 自动输出 XLSM。兼容包随附 Aspose.Cells .NET Worker，Windows 打包从 `dist/workers/aspose` 或 `-WorkerDirectory` 指定的根目录下的 `aspose/` 读取，Linux 从 `ASPOSE_WORKERS_SOURCE` 指定的根目录下的 `aspose/` 读取。
+- Windows 和 Linux 的 4-4 ASPOSE RUST 转换直接调用内置 crate，含 VBA 的 XLS 自动输出 XLSM。Windows 打包从 `dist/workers/aspose` 或 `-WorkerDirectory` 指定的根目录读取 Aspose.Cells .NET Worker。Linux 的 XLSX 包默认使用内置引擎与随包 Openpyxl，设置 `ASPOSE_WORKERS_SOURCE` 可另带该目录下的 `aspose/` Worker 和对应的系统依赖。
+- 4-4 自动路由和 ASPOSE RUST 也接受 `.et`、`.ett` 中经文件头确认的 BIFF8 工作簿，沿用 XLS 路线。原生 WPS ET/ETT 使用 Windows 的 WPS 路线。Linux 上可先用 WPS 表格把原生文件另存为 `.xlsx`。
 - 项目根目录的 `config.xlsx` 是本地用户配置，已被 Git 忽略；不要将业务文件或本地配置提交到仓库。
 - Linux DEB 首次安装使用随包配置模板。升级遇到配置冲突时，在终端安装器中按 **N**（默认）保留 `/opt/rusttools/config/config.xlsx`，或按 **Y** 使用新版默认模板。业务工作簿不参与替换。
 

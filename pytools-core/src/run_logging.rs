@@ -1175,6 +1175,8 @@ pub fn summarize_error_message(message: &str) -> String {
     let lower = message.to_ascii_lowercase();
     let reason = if lower.contains("formula cached value") {
         Some("公式尚无计算结果，请在 Excel/WPS 中计算并保存后重试")
+    } else if lower.contains("text collation is unavailable for this comparison") {
+        Some("ASPOSE RUST 在当前平台无法重算这类文本比较，请改选自动路由或 BetterOffice")
     } else if message.contains("未找到可用的 openpyxl 运行时")
         || message.contains("openpyxl worker 不可用")
     {

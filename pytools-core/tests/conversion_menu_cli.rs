@@ -486,9 +486,9 @@ fn menu_4_4_linked_converts_mixed_batch_and_guards_existing_output() -> Result<(
     let config = create_config(root.path())?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/timeline/wide_summary_legacy.xls");
-    let first = root.path().join("01 有效 工作簿.xls");
-    let invalid = root.path().join("02 无效 工作簿.xls");
-    let last = root.path().join("03 陈旧缓存 工作簿.xls");
+    let first = root.path().join("01 有效 工作簿.ET");
+    let invalid = root.path().join("02 无效 工作簿.et");
+    let last = root.path().join("03 陈旧缓存 工作簿.ett");
     fs::copy(&fixture, &first)?;
     fs::write(&invalid, b"not a BIFF8 workbook")?;
     let mut formula_xls = fs::read(
@@ -520,6 +520,7 @@ fn menu_4_4_linked_converts_mixed_batch_and_guards_existing_output() -> Result<(
     assert_eq!(report["failed"], 1, "{report}");
     assert_eq!(report["items"][0]["status"], "converted", "{report}");
     assert_eq!(report["items"][1]["status"], "failed", "{report}");
+    assert!(report["items"][1]["detail"].as_str().unwrap().contains("未识别为 BIFF8 XLS"), "{report}");
     assert_eq!(report["items"][2]["status"], "converted", "{report}");
     let first_detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
     assert_eq!(first_detail["engine"], "xls-linked");
@@ -763,8 +764,8 @@ fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
     let config = create_config(root.path())?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/timeline/wide_summary_elapsed_duration.xls");
-    let source = root.path().join("source.xls");
-    fs::copy(fixture, &source)?;
+    let source = root.path().join(if engine == "xls-linked" { "source.et" } else { "source.xls" });
+    fs::copy(&fixture, &source)?;
     let original = fs::read(&source)?;
     let mut child = menu_command(&config);
     child
@@ -780,15 +781,15 @@ fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
     let auto = menu.find("1 自动路由").context("missing automatic mode")?;
     let net = menu.find("3 Aspose .NET").context("missing Aspose .NET mode")?;
     if cfg!(any(windows, target_os = "linux")) {
-        let rea = menu.find("2 ASPOSE RUST（仅 XLS）").context("missing ASPOSE RUST mode")?;
+        let rea = menu.find("2 ASPOSE RUST（XLS / BIFF8 ET、ETT）").context("missing ASPOSE RUST mode")?;
         assert!(auto < rea && rea < net, "{menu}");
     }
     assert_eq!(menu.contains("4 Excel/WPS COM"), cfg!(windows));
     if cfg!(windows) {
-        for (option, engine) in [("2 ASPOSE RUST", "xls-linked"), ("3 Aspose .NET", "aspose")] {
+        for (option, engine) in [("2 ASPOSE RUST（XLS / BIFF8 ET、ETT）", "xls-linked"), ("3 Aspose .NET（仅 XLS）", "aspose")] {
             let timing = pytools_core::engine_reference::menu_timing("4-4-xls", engine);
             assert!(!timing.is_empty(), "missing conversion benchmark for {engine}");
-            assert!(menu.contains(&format!("{option}（仅 XLS）{timing}")), "{menu}");
+            assert!(menu.contains(&format!("{option}{timing}")), "{menu}");
         }
         assert!(menu.contains("4 Excel/WPS COM（含 ET/ETT）（1× 基准）"));
     }
@@ -802,10 +803,14 @@ fn check_menu_4_4_probe(mode: &str, engine: &str) -> Result<()> {
     assert_eq!(report["failed"], 0, "{report}");
     let detail: Value = serde_json::from_str(report["items"][0]["detail"].as_str().unwrap())?;
     assert_eq!(detail["engine"], engine);
+    if mode == "1" && engine == "xls-linked" {
+        assert_eq!(detail["route_attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["route_attempts"][0]["status"], "succeeded");
+    }
     let saved = PathBuf::from(report["items"][0]["output"].as_str().unwrap());
     assert_eq!(saved.extension().and_then(|ext| ext.to_str()), Some("xlsx"));
     let saved_book = read_workbook(saved)?;
-    let source_book = read_workbook(&source)?;
+    let source_book = read_workbook(&fixture)?;
     assert!(source_book
         .sheets
         .iter()

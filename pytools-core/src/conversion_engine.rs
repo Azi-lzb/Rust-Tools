@@ -1923,11 +1923,14 @@ pub(crate) fn recalculate_named_validation_with_rust(
             "unsupported union reference",
             "iterative array calculation is unsupported",
         ];
+        if error.is::<excel_aspose::TextCollationUnavailable>() {
+            return Err(error).context(AsposeRustRecalcRefusal(
+                "ASPOSE RUST 当前平台不支持这类公式文本比较".to_owned(),
+            ));
+        }
         for cause in error.chain() {
             let message = cause.to_string();
-            if cause.is::<excel_aspose::TextCollationUnavailable>()
-                || UNSUPPORTED.iter().any(|prefix| message.starts_with(prefix))
-            {
+            if UNSUPPORTED.iter().any(|prefix| message.starts_with(prefix)) {
                 bail!(AsposeRustRecalcRefusal(message));
             }
         }

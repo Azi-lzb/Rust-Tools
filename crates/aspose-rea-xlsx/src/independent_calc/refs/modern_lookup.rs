@@ -278,6 +278,12 @@ impl Calculation {
                 }
                 continue;
             }
+            if mode == MatchMode::Exact {
+                if text::equal(value, key.clone())? {
+                    return Ok(Some(index));
+                }
+                continue;
+            }
             let order = text::compare(value.clone(), key.clone())?;
             if order == Ordering::Equal {
                 return Ok(Some(index));

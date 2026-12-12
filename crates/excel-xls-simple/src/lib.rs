@@ -338,10 +338,24 @@ fn vba_notices(prepared: biff::Prepared) -> Vec<String> {
 /// Chooses the output extension from the BIFF8 globals and VBA storage.
 pub fn extended_output_extension(source: &Path) -> Result<&'static str> {
     require_extension(source, "xls")?;
+    biff8_output_extension(source)
+}
+
+/// Chooses the output extension for a BIFF8 container with an alternate suffix.
+pub fn biff8_output_extension(source: &Path) -> Result<&'static str> {
     let file = fs::File::open(source).with_context(|| format!("open XLS {}", source.display()))?;
     let mut container = cfb::CompoundFile::open(file)
         .with_context(|| format!("read XLS container {}", source.display()))?;
     biff::output_extension(&mut container).with_context(|| source.display().to_string())
+}
+
+/// Check the workbook BOF without reading the remaining BIFF records.
+pub fn has_biff8_workbook_header(source: &Path) -> Result<bool> {
+    let file = fs::File::open(source)?;
+    let Ok(mut container) = cfb::CompoundFile::open(file) else {
+        return Ok(false);
+    };
+    Ok(biff::has_workbook_header(&mut container))
 }
 
 /// Reject a truncated scalar RK in the automatic conversion route. Other

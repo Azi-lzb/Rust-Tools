@@ -32,7 +32,7 @@ TARGET="x86_64-unknown-linux-gnu.2.28"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-}"
 
 cd "$WORKSPACE"
-branch="$(git branch --show-current)"
+branch="$(git symbolic-ref --quiet --short HEAD || test "$?" -eq 1)"
 case "${PACKAGE_KIND:-test}" in
   release)
     [[ "$branch" == main && "${RELEASE_ACCEPTED:-}" == yes ]] || {
@@ -131,8 +131,13 @@ mv "$APP_ROOT/python/worker/openpyxl_worker.py" "$APP_ROOT/python/openpyxl_worke
 mv "$APP_ROOT/python/worker/libreoffice_calc_worker.py" "$APP_ROOT/python/libreoffice_calc_worker.py"
 rmdir "$APP_ROOT/python/worker"
 
-bash "$WORKSPACE/packaging/aspose/stage-linux-workers.sh" \
-    "${ASPOSE_WORKERS_SOURCE:?set ASPOSE_WORKERS_SOURCE to the published linux-x64 Aspose.Cells worker root}" "$APP_ROOT"
+legacy_worker_depends=""
+if [[ -n "${ASPOSE_WORKERS_SOURCE:-}" ]]; then
+    bash "$WORKSPACE/packaging/aspose/stage-linux-workers.sh" "$ASPOSE_WORKERS_SOURCE" "$APP_ROOT"
+    legacy_worker_depends=", libstdc++6, zlib1g, libssl3 | libssl1.1, libicu72 | libicu70 | libicu67 | libicu66 | libicu63 | libicu60 | libicu74 | libicu76 | libicu77 | libicu78"
+else
+    echo "Aspose.Cells .NET worker omitted (set ASPOSE_WORKERS_SOURCE to bundle it)"
+fi
 
 # 默认与 Windows 一样生成配置模板。只有显式传 0 才打包项目根配置。
 # 注册为 conffile 后，配置冲突由 dpkg 提供保留或替换选项。
@@ -179,12 +184,14 @@ echo "== protecting application files from group/other writes =="
 chmod -R go-w "$APP_ROOT"
 installed_size="$(du -sk --exclude=DEBIAN "$STAGING/opt" "$STAGING/usr" | awk '{s+=$1} END {print s}')"
 sed -e "s/@VERSION@/$VERSION/" -e "s/@INSTALLED_SIZE@/$installed_size/" \
+    -e "s/@LEGACY_WORKER_DEPENDS@/$legacy_worker_depends/" \
     "$WORKSPACE/$CRATE/packaging/deb/control.in" > "$STAGING/DEBIAN/control"
 
 echo "== building deb =="
 mkdir -p "$OUT_DIR"
 deb="$OUT_DIR/rusttools_${VERSION}_amd64.deb"
 [[ ! -e "$deb" ]] || { echo "Refusing to overwrite existing DEB: $deb" >&2; exit 1; }
+chmod 0755 "$STAGING"
 # Older dpkg versions on glibc 2.28 systems cannot unpack zstd-compressed DEBs.
 dpkg-deb --build -Zxz -z3 --root-owner-group "$STAGING" "$deb"
 
@@ -198,7 +205,8 @@ dpkg -x "$deb" "$smoke_dir"
 fixture="$WORKSPACE/$CRATE/tests/fixtures/summary_used_range/error_token_matrix.xlsx"
 (cd /tmp && "$smoke_dir/opt/rusttools/RustTools" summary-used-range \
     --output-dir "$smoke_dir/out" --log-dir "$smoke_dir/out/logs" --log-view off \
-    "$fixture" | head -c 200)
+    "$fixture" > "$smoke_dir/summary.json")
+head -c 200 "$smoke_dir/summary.json"
 echo
 echo "== smoke test: openpyxl worker availability =="
 "$smoke_dir/opt/rusttools/python/runtime/bin/python3" -I \
@@ -294,21 +302,22 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-echo "== smoke test: in-process BIFF8 conversion and explicit alternate engines =="
-legacy="$WORKSPACE/$CRATE/tests/fixtures/timeline/wide_summary_legacy.xls"
-cp "$legacy" "$smoke_plan_dir/legacy.xls"
-for engine in auto aspose xls-simple-full; do
-    env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
-        -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
-        XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
-        convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
-        --engine "$engine" --output-dir "$smoke_plan_dir/$engine-output" --log-view off \
-        "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/$engine-result.json"
-done
-cmp "$legacy" "$smoke_plan_dir/legacy.xls"
 test ! -e "$smoke_dir/opt/rusttools/workers/aspose-words"
 test ! -e "$smoke_dir/opt/rusttools/workers/xls-converter"
-"$RUNTIME_PY" -I - "$smoke_plan_dir" <<'PYEOF'
+if [[ -n "${ASPOSE_WORKERS_SOURCE:-}" ]]; then
+    echo "== smoke test: in-process BIFF8 conversion and explicit alternate engines =="
+    legacy="$WORKSPACE/$CRATE/tests/fixtures/timeline/wide_summary_legacy.xls"
+    cp "$legacy" "$smoke_plan_dir/legacy.xls"
+    for engine in auto aspose xls-simple-full; do
+        env -u PYTOOLS_CONVERT_ENGINES_DISABLED -u RUSTTOOLS_ASPOSE_WORKER_EXE \
+            -u RUSTTOOLS_ASPOSE_WORKER_DLL -u RUSTTOOLS_ASPOSE_DOTNET \
+            XDG_STATE_HOME="$smoke_plan_dir/state" "$smoke_dir/opt/rusttools/RustTools" \
+            convert-excel --config "$smoke_dir/opt/rusttools/config/config.xlsx" \
+            --engine "$engine" --output-dir "$smoke_plan_dir/$engine-output" --log-view off \
+            "$smoke_plan_dir/legacy.xls" > "$smoke_plan_dir/$engine-result.json"
+    done
+    cmp "$legacy" "$smoke_plan_dir/legacy.xls"
+    "$RUNTIME_PY" -I - "$smoke_plan_dir" <<'PYEOF'
 import json
 from pathlib import Path
 import sys
@@ -331,6 +340,9 @@ for mode, expected in (("auto", "xls-linked"), ("aspose", "aspose"), ("xls-simpl
         workbook.close()
 print("in-process BIFF8 and explicit alternate engine smoke: PASS")
 PYEOF
+else
+    test ! -e "$smoke_dir/opt/rusttools/workers/aspose"
+fi
 
 # Installation/upgrade testing is explicitly separate: isolated_install_smoke.sh.
 rm -rf "$smoke_plan_dir" "$smoke_dir" "$STAGING"

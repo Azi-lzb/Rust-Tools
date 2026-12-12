@@ -167,7 +167,7 @@ fn run_pending_validation_calculations(
                     emitter.emit(
                         "validation_calculation",
                         "warning",
-                        format!("ASPOSE RUST 无法重算该工作簿，转用 BetterOffice：{error}"),
+                        format!("ASPOSE RUST 无法重算该工作簿，转用 BetterOffice：{error:#}"),
                         progress,
                         Some(&item.source),
                         Some(started.elapsed()),

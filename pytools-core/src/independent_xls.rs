@@ -90,7 +90,8 @@ mod platform {
         };
         let staged_input = scratch
             .0
-            .join(input.file_name().context("XLS 输入缺少文件名")?);
+            .join(input.file_name().context("XLS 输入缺少文件名")?)
+            .with_extension("xls");
         // Separate generated files from the source copy.
         let candidate_dir = scratch.0.join("output");
         fs::create_dir(&candidate_dir)?;

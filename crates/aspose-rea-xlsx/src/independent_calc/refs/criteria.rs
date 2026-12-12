@@ -115,6 +115,10 @@ impl Criterion {
                     .then_some(Ordering::Equal)
             }
             (Value::Text(_) | Value::Utf16Text(_), Value::Text(_) | Value::Utf16Text(_)) => {
+                if matches!(op, Relation::Equal | Relation::NotEqual) {
+                    return Ok(text::equal(cell.clone(), target.clone())?
+                        == matches!(op, Relation::Equal));
+                }
                 Some(text::compare(cell.clone(), target.clone())?)
             }
             _ => None,
@@ -124,10 +128,63 @@ impl Criterion {
 }
 
 fn number(text: &str) -> Option<f64> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
+    let text = text.trim();
+    if let Ok(value) = text.parse::<f64>() {
+        return value.is_finite().then_some(value);
+    }
+    if !text.chars().any(|character| {
+        matches!(character, '０'..='９' | '＋' | '－' | '．' | 'Ｅ' | 'ｅ' | '％' | '，' | '＄')
+    }) {
+        return None;
+    }
+
+    // Excel treats number-shaped criteria as numbers. Narrow these characters
+    // only for numeric coercion; the regular text comparison preserves width.
+    let ascii: String = text.chars().map(text::narrow_fullwidth_ascii).collect();
+    let percent = ascii.ends_with('%');
+    if percent && ascii.contains('$') {
+        return None;
+    }
+    let body = ascii.strip_suffix('%').unwrap_or(&ascii);
+    let signed_currency;
+    let body = if let Some(magnitude) = body.strip_prefix("-$") {
+        signed_currency = format!("-{magnitude}");
+        &signed_currency
+    } else if let Some(magnitude) = body.strip_prefix("+$") {
+        signed_currency = format!("+{magnitude}");
+        &signed_currency
+    } else {
+        body.strip_prefix('$').unwrap_or(body)
+    };
+    let ungrouped;
+    let body = if body.contains(',') {
+        let unsigned = body.trim_start_matches(['-', '+']);
+        let (integer, decimals) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let mut groups = integer.split(',');
+        let first = groups.next()?;
+        if !(1..=3).contains(&first.len())
+            || !first.bytes().all(|byte| byte.is_ascii_digit())
+            || !groups.all(|part| part.len() == 3 && part.bytes().all(|byte| byte.is_ascii_digit()))
+            || decimals.contains(',')
+        {
+            return None;
+        }
+        ungrouped = body.replace(',', "");
+        ungrouped.as_str()
+    } else {
+        body
+    };
+    let value = if percent {
+        let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?.checked_sub(2)?),
+            None => (body, -2),
+        };
+        // Parse the final decimal once to preserve exact numeric criteria such as ３５％.
+        format!("{mantissa}e{exponent}").parse::<f64>().ok()?
+    } else {
+        body.parse::<f64>().ok()?
+    };
+    value.is_finite().then_some(value)
 }
 
 fn range(value: Operand) -> Result<Area, CalculationError> {

@@ -106,10 +106,17 @@ if command -v ldd >/dev/null 2>&1; then
         fi
       done < <(objdump -T "$object" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu)
     fi
-  done < <(find "$temporary/runtime" -type f \( -name 'python3' -o \( -name 'python3.*' -a ! -name '*-config' \) -o -name '*.so' -o -name '*.so.*' \) -print0)
+  done < <(
+    printf '%s\0' "$resolved_python"
+    find "$temporary/runtime" -type f ! -path "$resolved_python" \( \
+      \( -path "$temporary/runtime/bin/python3.*" ! -name '*-config' \) -o \
+      -name '*.so' -o -name '*.so.*' \
+    \) -print0
+  )
 fi
 
 [[ ! -e "$destination" ]] || fail "destination appeared during staging: $destination"
+chmod 0755 "$temporary"
 mv -T -- "$temporary" "$destination"
 trap - EXIT
 echo "staged openpyxl worker for $product_id at $destination"

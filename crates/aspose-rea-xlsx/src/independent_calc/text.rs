@@ -198,6 +198,68 @@ fn scientific(
     )))
 }
 
+pub(super) fn equal(left: Value, right: Value) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if let (Some(a), Some(b)) = (comparison_text(&left), comparison_text(&right)) {
+        if a == b {
+            return Ok(true);
+        }
+        if a.chars().all(portable_equality_character) && b.chars().all(portable_equality_character) {
+            return Ok(a
+                .chars()
+                .map(comparison_lowercase)
+                .eq(b.chars().map(comparison_lowercase)));
+        }
+    }
+    Ok(compare(left, right)?.is_eq())
+}
+
+#[cfg(target_os = "linux")]
+fn comparison_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::Text(text) => Some(text),
+        Value::Blank => Some(""),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn portable_equality_character(character: char) -> bool {
+    // Excel and the Windows invariant collation agree on equality in this alphabet.
+    // Keep ordering and unverified characters on the existing collation path.
+    matches!(
+        character,
+        ' '..='~' | '\u{3000}' | '【' | '】' | '\u{4e00}'..='\u{9fff}' | '！'..='～'
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn comparison_lowercase(character: char) -> char {
+    if ('Ａ'..='Ｚ').contains(&character) {
+        char::from_u32(u32::from(character) + 32).expect("fullwidth lowercase letter")
+    } else {
+        character.to_ascii_lowercase()
+    }
+}
+
+pub(super) fn narrow_fullwidth_ascii(character: char) -> char {
+    if ('！'..='～').contains(&character) {
+        char::from_u32(u32::from(character) - 0xfee0).expect("ASCII equivalent of fullwidth form")
+    } else {
+        character
+    }
+}
+
+pub(super) fn wildcard_units_equal(left: u16, right: u16) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if let (Some(a), Some(b)) = (char::from_u32(left.into()), char::from_u32(right.into())) {
+        if portable_equality_character(a) && portable_equality_character(b) {
+            return Ok(comparison_lowercase(a) == comparison_lowercase(b));
+        }
+    }
+    Ok(compare_units(&[left], &[right])?.is_eq())
+}
+
 pub(super) fn compare(left: Value, right: Value) -> Result<Ordering> {
     fn with_peer(value: Value, peer: &Value) -> Value {
         if !matches!(value, Value::Blank) {

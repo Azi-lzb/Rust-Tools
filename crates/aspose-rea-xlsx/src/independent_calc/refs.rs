@@ -672,10 +672,14 @@ impl Calculation {
                 }
                 continue;
             }
+            if mode == 0 {
+                if text::equal(candidate, needle.clone())? {
+                    return Ok(Value::Number((position + 1) as f64));
+                }
+                continue;
+            }
             let order = text::compare(candidate, needle.clone())?;
             match (mode, order) {
-                (0, Ordering::Equal) => return Ok(Value::Number((position + 1) as f64)),
-                (0, _) => {}
                 (1, Ordering::Greater) | (-1, Ordering::Less) => break,
                 _ => found = Some(position + 1),
             }
@@ -806,7 +810,7 @@ impl Calculation {
                     _ => false,
                 }
             } else {
-                text::compare(value, needle.clone())?.is_eq()
+                text::equal(value, needle.clone())?
             };
             if matches {
                 selected = Some(output_address);
@@ -937,7 +941,11 @@ enum Token {
     Literal(u16),
 }
 
-struct Wildcard(Vec<Token>);
+struct Wildcard {
+    tokens: Vec<Token>,
+    #[cfg(target_os = "linux")]
+    portable_escapes: bool,
+}
 
 impl Wildcard {
     fn parse(pattern: &str) -> Self {
@@ -953,24 +961,31 @@ impl Wildcard {
                 _ => Token::Literal(unit),
             });
         }
-        Self(tokens)
+        Self {
+            tokens,
+            // Excel treats other uses of the tilde differently depending on the rest of the pattern.
+            #[cfg(target_os = "linux")]
+            portable_escapes: pattern.split('~').skip(1).all(|tail| tail.starts_with(['*', '?'])),
+        }
     }
 
     fn matches(&self, input: &str, calc: &mut Calculation, depth: usize) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if !self.portable_escapes {
+            return Err(super::TextCollationUnavailable.into());
+        }
         let input: Vec<_> = input.encode_utf16().collect();
         let (mut token, mut pos, mut retry) = (0, 0, None);
         while pos < input.len() {
             calc.visit(depth)?;
-            let matches = match self.0.get(token) {
+            let matches = match self.tokens.get(token) {
                 Some(Token::Star) => {
                     token += 1;
                     retry = Some((token, pos));
                     continue;
                 }
                 Some(Token::Any) => true,
-                Some(Token::Literal(target)) => {
-                    text::compare_units(&[*target], &input[pos..=pos])?.is_eq()
-                }
+                Some(Token::Literal(target)) => text::wildcard_units_equal(*target, input[pos])?,
                 None => false,
             };
             if matches {
@@ -984,7 +999,7 @@ impl Wildcard {
                 return Ok(false);
             }
         }
-        Ok(self.0[token..]
+        Ok(self.tokens[token..]
             .iter()
             .all(|token| matches!(token, Token::Star)))
     }

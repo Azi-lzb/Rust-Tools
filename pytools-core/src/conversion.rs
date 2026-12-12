@@ -219,8 +219,14 @@ pub fn convert_word_files_in_source_folders(
 pub fn convert_one(input: &Path, output: &Path, target: &str, engine: &str) -> Result<String> {
     let mut runtime = crate::conversion_engine::ConversionRuntime::default();
     let target = target.trim().trim_start_matches('.').to_ascii_lowercase();
-    if engine == "auto" && is_xls_input(input) && matches!(target.as_str(), "xlsx" | "xlsm") {
-        return convert_xls_automatically(input, output, &target, &mut runtime, None);
+    let engine = canonical_xls_engine(engine);
+    if matches!(engine, "auto" | XLS_LINKED_ENGINE) && matches!(target.as_str(), "xlsx" | "xlsm") {
+        if engine == "auto" && (is_xls_input(input) || is_biff8_wps_input(input)?) {
+            return convert_xls_automatically(input, output, &target, &mut runtime, None);
+        }
+        if engine == XLS_LINKED_ENGINE && is_biff8_wps_input(input)? {
+            return crate::independent_xls::convert(input, output, "xls", &target);
+        }
     }
     convert_one_with_runtime(input, output, &target, engine, &mut runtime)
 }
@@ -231,6 +237,19 @@ pub fn is_xls_input(input: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
 }
 
+/// WPS and Excel can both use a Compound File container. Check the workbook
+/// BOF before sending an ET/ETT suffix through the BIFF8 converter.
+pub fn is_biff8_wps_input(input: &Path) -> Result<bool> {
+    let wps_suffix = input.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("et") || ext.eq_ignore_ascii_case("ett")
+    });
+    if wps_suffix {
+        excel_xls_simple::has_biff8_workbook_header(input)
+    } else {
+        Ok(false)
+    }
+}
+
 fn convert_xls_automatically(
     input: &Path,
     output: &Path,
@@ -239,7 +258,7 @@ fn convert_xls_automatically(
     shared_fallback: Option<&std::sync::Mutex<crate::conversion_engine::ConversionRuntime>>,
 ) -> Result<String> {
     let source_hash = crate::file_commit::sha256_file(input)?;
-    let required = excel_xls_simple::extended_output_extension(input)?;
+    let required = excel_xls_simple::biff8_output_extension(input)?;
     anyhow::ensure!(
         required != "xlsm" || target == "xlsm",
         "源 XLS 含 VBA，请选择自动输出格式或 XLSM"
@@ -297,6 +316,19 @@ fn convert_xls_automatically(
     }
     let scratch = unique_conversion_input_temp_dir(parent)?;
     let _cleanup = TempDirGuard(scratch.clone());
+    // The linked converter already stages its own XLS copy. Only fallback
+    // engines need a separate alias with an XLS extension.
+    let staged = if is_xls_input(input) {
+        None
+    } else {
+        let (staged, guard) = stage_input_with_extension(input, &scratch.join("target.xlsx"), "xls")?;
+        crate::file_commit::verify_planning_snapshot(&staged, Some(&source_hash))?;
+        Some((staged, guard))
+    };
+    let fallback_input = staged.as_ref().map_or(input, |(path, _)| path.as_path());
+    let _origin = staged.as_ref().map(|_| {
+        crate::review_output::ReviewOriginScope::enter_if_unset(input, &source_hash)
+    });
     let engines: &[&str] = match (target, cfg!(windows), cfg!(target_os = "linux")) {
         ("xlsm", true, _) | ("xlsm", _, true) => &["aspose", XLS_SIMPLE_FULL_ENGINE],
         ("xlsm", false, false) => &[XLS_SIMPLE_FULL_ENGINE],
@@ -309,15 +341,15 @@ fn convert_xls_automatically(
         let result = match shared_fallback {
             Some(shared) => {
                 let mut shared = shared.lock().map_err(|_| anyhow!("XLS 回退会话不可用"))?;
-                convert_one_with_runtime(input, &candidate, target, engine, &mut shared)
+                convert_one_with_runtime(fallback_input, &candidate, target, engine, &mut shared)
             }
-            None => convert_one_with_runtime(input, &candidate, target, engine, runtime),
+            None => convert_one_with_runtime(fallback_input, &candidate, target, engine, runtime),
         }
             .and_then(|detail| {
                 let mut detail: serde_json::Value = serde_json::from_str(&detail)?;
                 if *engine == "aspose" {
                     detail["source_formula_cells_checked"] = serde_json::json!(
-                        crate::xls_simple_recalc::verify_converted_formula_cells(input, &candidate)
+                        crate::xls_simple_recalc::verify_converted_formula_cells(fallback_input, &candidate)
                             .map_err(|error| crate::review_output::retain_validation_error(
                                 input, &candidate, "xls-formula-preservation", error
                             ))?
@@ -410,6 +442,9 @@ pub(crate) fn convert_one_with_runtime(
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if is_wps_native_spreadsheet(&source_ext) && (engine == XLS_LINKED_ENGINE || cfg!(target_os = "linux")) {
+        anyhow::bail!(".ET/.ETT 未识别为 BIFF8 XLS，请在 WPS 表格中另存为 .xlsx");
+    }
     if matches!(engine, XLS_SIMPLE_FULL_ENGINE | XLS_LINKED_ENGINE) {
         match fs::symlink_metadata(output) {
             Ok(_) => {
@@ -1126,6 +1161,18 @@ impl ConversionBatch<'_> {
             .and_then(|x| x.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let biff8_alias = if is_wps_native_spreadsheet(&ext) && (independent || excel_auto) {
+            match is_biff8_wps_input(input) {
+                Ok(biff8) => biff8,
+                Err(error) => return Ok(fail_before_conversion(
+                    format!("无法读取 .{ext} 的格式头：{error}"),
+                    "input_read_failed",
+                    "无法读取输入文件，请检查访问权限后重试。",
+                )),
+            }
+        } else {
+            false
+        };
         let category_ok = match category {
             ConversionCategory::Excel
                 if independent
@@ -1133,7 +1180,7 @@ impl ConversionBatch<'_> {
                     || engine == "aspose"
                     || (excel_auto && (cfg!(target_os = "linux") || target == "xlsm")) =>
             {
-                ext == "xls"
+                ext == "xls" || biff8_alias
             }
             ConversionCategory::Excel => matches!(
                 ext.as_str(),
@@ -1142,15 +1189,22 @@ impl ConversionBatch<'_> {
             ConversionCategory::Word => matches!(ext.as_str(), "doc" | "docx" | "wps" | "wpt"),
         };
         if !category_ok {
+            let detail = if is_wps_native_spreadsheet(&ext) && (independent || excel_auto) {
+                ".ET/.ETT 未识别为 BIFF8 XLS，请在 WPS 表格中另存为 .xlsx".to_owned()
+            } else {
+                format!("unsupported same-category conversion source: .{ext}")
+            };
             return Ok(fail_before_conversion(
-                format!("unsupported same-category conversion source: .{ext}"),
+                detail,
                 "unsupported_format",
                 "不支持的文件格式。",
             ));
         }
-        let auto_xls = excel_auto && ext == "xls";
+        let auto_xls = excel_auto && (ext == "xls" || biff8_alias);
         let safe_name = extended_probe || independent || auto_xls;
-        let file_target = if (safe_name || engine == "aspose") && target == "auto" {
+        let file_target = if biff8_alias && target == "auto" {
+            excel_xls_simple::biff8_output_extension(input)
+        } else if (safe_name || engine == "aspose") && target == "auto" {
             excel_xls_simple::extended_output_extension(input)
         } else if target == "auto" {
             Ok("xlsx")
@@ -1185,7 +1239,7 @@ impl ConversionBatch<'_> {
             output = file_output_dir.join(format!("{stem}_{i}.{target}"));
             i += 1;
         }
-        let components = conversion_components(&ext, target, engine);
+        let components = conversion_components(if biff8_alias { "xls" } else { &ext }, target, engine);
         let same_format_copy =
             ext == target && !(ext == "xlsx" && target == "xlsx") && engine != "aspose";
         let xlsx_save_as_normalization = ext == "xlsx" && target == "xlsx";
@@ -1195,6 +1249,8 @@ impl ConversionBatch<'_> {
             convert_probe_with_available_name(&file_output_dir, &stem, target, |candidate| {
                 if auto_xls {
                     convert_xls_automatically(input, candidate, target, runtime, shared_fallback)
+                } else if biff8_alias {
+                    crate::independent_xls::convert(input, candidate, "xls", target)
                 } else {
                     convert_one_with_runtime(input, candidate, target, engine, runtime)
                 }

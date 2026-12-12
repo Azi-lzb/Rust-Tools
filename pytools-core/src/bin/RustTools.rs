@@ -6795,12 +6795,12 @@ where
                 ("清理工作簿内容命名前缀", NativeFileFilter::ExcelWorkbooks)
             }
             "files.office_conversion.excel" => {
-                let filter = if matches!(
-                    conversion_engine,
-                    "aspose" | pytools_core::conversion::XLS_LINKED_ENGINE
-                ) || cfg!(target_os = "linux")
-                {
+                let filter = if conversion_engine == "aspose" {
                     NativeFileFilter::XlsOnly
+                } else if conversion_engine == pytools_core::conversion::XLS_LINKED_ENGINE
+                    || cfg!(target_os = "linux")
+                {
+                    NativeFileFilter::Biff8Conversion
                 } else {
                     NativeFileFilter::ExcelConversion
                 };
@@ -7926,6 +7926,7 @@ where
 enum NativeFileFilter {
     ExcelWorkbooks,
     ExcelConversion,
+    Biff8Conversion,
     XlsOnly,
     XlsxOrXlsm,
     XlsxOnly,
@@ -7943,6 +7944,7 @@ impl NativeFileFilter {
                 "Excel / WPS 表格 (*.et;*.ett;*.xls;*.xlsx;*.xlsm;*.xlsb;*.csv)\0*.et;*.ett;*.xls;*.xlsx;*.xlsm;*.xlsb;*.csv\0WPS 表格 (*.et;*.ett)\0*.et;*.ett\0All files (*.*)\0*.*\0\0"
             }
             Self::XlsOnly => "Excel 97–2003 files (*.xls)\0*.xls\0\0",
+            Self::Biff8Conversion => "Excel 97–2003 / WPS (*.xls;*.et;*.ett)\0*.xls;*.et;*.ett\0\0",
             Self::XlsxOrXlsm => {
                 "Excel files (*.xlsx;*.xlsm)\0*.xlsx;*.xlsm\0All files (*.*)\0*.*\0\0"
             }
@@ -7963,6 +7965,7 @@ impl NativeFileFilter {
         match self {
             Self::ExcelWorkbooks => matches!(extension.as_str(), "xlsx" | "xlsm" | "xls"),
             Self::XlsOnly => extension == "xls",
+            Self::Biff8Conversion => matches!(extension.as_str(), "xls" | "et" | "ett"),
             Self::ExcelConversion => {
                 matches!(
                     extension.as_str(),
@@ -15808,7 +15811,9 @@ fn run_convert_file_cli(arguments: Vec<String>) -> Result<()> {
         .get("engine")
         .map(String::as_str)
         .unwrap_or("auto");
-    let probe = pytools_core::conversion::is_xls_input(&input)
+    let biff8_alias = matches!(engine, "auto" | "xls-independent" | pytools_core::conversion::XLS_LINKED_ENGINE)
+        && pytools_core::conversion::is_biff8_wps_input(&input)?;
+    let probe = (pytools_core::conversion::is_xls_input(&input) || biff8_alias)
         && pytools_core::conversion::uses_xls_output_probe(engine);
     let target = if probe {
         let target = options
@@ -15818,7 +15823,7 @@ fn run_convert_file_cli(arguments: Vec<String>) -> Result<()> {
             .unwrap_or("auto");
         let target = target.trim().trim_start_matches('.');
         if target.eq_ignore_ascii_case("auto") {
-            excel_xls_simple::extended_output_extension(&input)?.to_owned()
+            excel_xls_simple::biff8_output_extension(&input)?.to_owned()
         } else {
             target.to_ascii_lowercase()
         }
@@ -20708,10 +20713,10 @@ fn choose_conversion_mode<R: BufRead, W: Write>(
             if cfg!(windows) {
                 writeln!(output, "  1 自动路由（含 ET/ETT）")?;
             } else {
-                writeln!(output, "  1 自动路由")?;
+                writeln!(output, "  1 自动路由（BIFF8，含 ET/ETT）")?;
             }
             if cfg!(any(windows, target_os = "linux")) {
-                writeln!(output, "  2 ASPOSE RUST（仅 XLS）{}", menu_timing("4-4-xls", XLS_LINKED_ENGINE))?;
+                writeln!(output, "  2 ASPOSE RUST（XLS / BIFF8 ET、ETT）{}", menu_timing("4-4-xls", XLS_LINKED_ENGINE))?;
             }
             writeln!(output, "  3 Aspose .NET（仅 XLS）{}", menu_timing("4-4-xls", "aspose"))?;
             if cfg!(windows) {
@@ -21235,7 +21240,7 @@ fn run_named_validation_extract_cli(arguments: Vec<String>, interactive: bool) -
         Err(error) => {
             if business_noop {
                 Err(error.context(BusinessNoData))
-            } else if interactive {
+            } else if interactive && !error.is::<excel_aspose::TextCollationUnavailable>() {
                 Err(anyhow::anyhow!(
                     "按模板校验区域提取校验失败；请检查失败阶段、源工作簿副本和模板配置"
                 ))
@@ -25395,6 +25400,7 @@ fn print_usage() {
          convert-word --config <config.xlsx> [--to docx] [--engine auto|com|pywin32] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
          convert-file --input <file> [--to <extension>] [--output <file>] [--engine auto|xls-linked|aspose|com|pywin32|xls-simple-full|native]\n\
          ASPOSE RUST（xls-linked，Windows/Linux crate 直连）和 Aspose .NET（aspose）接受 XLS，默认自动选格式。含 VBA 时校验宏项目后输出 XLSM。\n\
+         自动路由和 ASPOSE RUST 也接受确认为 BIFF8 的 ET/ETT；原生 WPS ET/ETT 需在 Windows 通过 WPS 转换。\n\
          xls-simple-full 只接受 BIFF8 XLS。默认按每个源文件选格式（含 VBA 用 XLSM，其余用 XLSX）；此路径接受 --to auto 或 --to xlsm。非 BIFF8 探针路径的 convert-file 必须指定 --to\n\
          Windows 普通 BIFF8 XLS → XLSX 自动路由：ASPOSE RUST 直连 → Aspose .NET → Excel/WPS COM → Rust 转换（全）。Linux 或含 VBA 的 XLSM 跳过 COM。Word 仅支持 Windows COM\n\
          native = 按值重建（C01，丢弃样式/公式缓存）；Excel 公式文本保留但不重算，CSV 按文本写入\n\
@@ -25431,6 +25437,7 @@ mod conversion_picker_tests {
             assert!(default_patterns.split(';').any(|entry| entry == pattern));
             assert!(wps_patterns.split(';').any(|entry| entry == pattern));
             assert!(filter.accepts_folder_file(Path::new(file)));
+            assert!(NativeFileFilter::Biff8Conversion.accepts_folder_file(Path::new(file)));
             assert!(!NativeFileFilter::XlsOnly.accepts_folder_file(Path::new(file)));
         }
     }
