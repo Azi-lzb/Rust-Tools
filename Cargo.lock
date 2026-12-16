@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "pytools-core"
-version = "1.6.1"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "aspose-rea-biff",
@@ -1444,6 +1444,7 @@ dependencies = [
  "excel-xls-simple",
  "ooxml-patch",
  "rayon",
+ "regex",
  "roxmltree",
  "rust_xlsxwriter",
  "serde",

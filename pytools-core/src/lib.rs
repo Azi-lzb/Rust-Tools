@@ -28,6 +28,7 @@ pub mod excel_core_diag;
 pub mod excel_edit_router;
 pub mod excel_open_repair_batch;
 pub mod file_commit;
+pub mod file_rename_rules;
 pub mod file_sort_prefix;
 pub mod fx_header;
 pub mod inplace_edit;

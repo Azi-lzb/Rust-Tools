@@ -32,6 +32,13 @@ use pytools_core::file_commit::{
     commit_validated_candidate as replace_target_from_candidate, copy_workbook_to_new_target,
     create_target_from_candidate, sha256_file, verify_planning_snapshot,
 };
+use pytools_core::file_rename_rules::{
+    apply_rename_plan, build_rename_plan, collect_rename_targets, find_rename_rule_set,
+    format_rename_plan_preview, format_rename_rule_list, format_rename_rule_sets,
+    load_rename_rule_sets, write_rename_preview_workbook, RenamePlan, RenameRowStatus,
+    RenameRuleSet, RenameScope,
+    RENAME_SHEET as BATCH_RENAME_RULES_SHEET,
+};
 use pytools_core::file_sort_prefix::{
     run_content_prefix_rename_xlsx_candidate,
     run_content_prefix_rename_xlsx_candidate_with_progress,
@@ -457,6 +464,7 @@ fn run() -> Result<()> {
         "unrename-by-content" => run_content_prefix_unrename_cli(arguments, false),
         "rename-local-map" => run_local_filename_map(arguments),
         "rename-batch" => run_batch_rename(arguments, false),
+        "rename-rules" => run_rename_rules(arguments),
         _ => {
             print_usage();
             bail!("unsupported command {command:?}")
@@ -6686,6 +6694,10 @@ where
             output,
             "  7  修复 Excel COM 无法打开的工作簿（生成修复副本；原件不变）  【自动补全角括号表名引号/修正冻结窗格矛盾】"
         )?;
+        writeln!(
+            output,
+            "  8  批量重命名文件（按规则组；文件名/扩展名/文件夹名；支持正则）  【批量重命名】"
+        )?;
         writeln!(output, "  0  返回")?;
         writeln!(output, "----------------------")?;
         let Some(menu_choice) = read_menu_choice(input, output, "子菜单选择> ")? else {
@@ -6752,9 +6764,10 @@ where
             "5" => "files.rename_sheets",
             "6" => "files.submission_check",
             "7" => "files.excel_open_repair",
+            "8" => "files.batch_rename_rules",
             "0" => return Ok(()),
             _ => {
-                writeln!(output, "仅接受 1、2、3、4、5、6、7 或 0")?;
+                writeln!(output, "仅接受 1、2、3、4、5、6、7、8 或 0")?;
                 continue;
             }
         };
@@ -6782,6 +6795,17 @@ where
         } else {
             None
         };
+        if operation_id == "files.batch_rename_rules" {
+            run_interactive_batch_rename_rules_menu(
+                input,
+                output,
+                config_path,
+                global,
+                log_view,
+                allow_native_dialog,
+            )?;
+            return Ok(());
+        }
         let (title, filter) = match operation_id {
             "files.institution_filename_normalize" => {
                 ("批量重命名文件", NativeFileFilter::AllFiles)
@@ -22437,6 +22461,636 @@ fn remove_regular_candidate(path: &Path) -> Result<()> {
     })
 }
 
+struct RenameRulesRunOutcome {
+    plan: RenamePlan,
+    run_id: String,
+    run_summary_path: Option<PathBuf>,
+    preview_path: Option<PathBuf>,
+}
+
+fn print_selected_folders<W: Write>(output: &mut W, folders: &[PathBuf]) -> Result<()> {
+    writeln!(output, "→ 已选择文件夹 {} 个：", folders.len())?;
+    let shown = if folders.len() > 12 { 5 } else { folders.len() };
+    for (index, folder) in folders.iter().take(shown).enumerate() {
+        writeln!(
+            output,
+            "  {}. {}",
+            index + 1,
+            display_path_for_user(folder)
+        )?;
+    }
+    if shown < folders.len() {
+        writeln!(
+            output,
+            "  …… 其余 {} 个文件夹将按批次处理",
+            folders.len() - shown
+        )?;
+    }
+    Ok(())
+}
+
+fn choose_rename_rule_set<R, W>(
+    input: &mut R,
+    output: &mut W,
+    rule_sets: &[RenameRuleSet],
+) -> Result<Option<RenameRuleSet>>
+where
+    R: BufRead,
+    W: Write,
+{
+    if rule_sets.is_empty() {
+        writeln!(
+            output,
+            "[提示] 配置表「{BATCH_RENAME_RULES_SHEET}」中没有规则组，请先在配置中填写规则。"
+        )?;
+        return Ok(None);
+    }
+    writeln!(
+        output,
+        "可用规则组（配置表「{BATCH_RENAME_RULES_SHEET}」）："
+    )?;
+    write!(output, "{}", format_rename_rule_sets(rule_sets))?;
+    writeln!(output, "  0  取消")?;
+    loop {
+        let Some(choice) = read_menu_choice(input, output, "规则组> ")? else {
+            return Ok(None);
+        };
+        let choice = choice.trim();
+        if choice == "0" {
+            return Ok(None);
+        }
+        let selected = if let Ok(number) = choice.parse::<usize>() {
+            (1..=rule_sets.len())
+                .contains(&number)
+                .then(|| rule_sets[number - 1].clone())
+        } else {
+            rule_sets
+                .iter()
+                .find(|rule_set| rule_set.name == choice)
+                .cloned()
+        };
+        let Some(rule_set) = selected else {
+            writeln!(output, "请输入列表中的编号或规则组名称（输入 0 取消）。")?;
+            continue;
+        };
+        writeln!(
+            output,
+            "规则组「{}」（{}，执行规则 {} 条）：",
+            rule_set.name,
+            if rule_set.enabled { "已启用" } else { "已停用" },
+            rule_set.rule_names.len()
+        )?;
+        write!(output, "{}", format_rename_rule_list(&rule_set))?;
+        if !rule_set.enabled {
+            writeln!(
+                output,
+                "[提示] 该规则组已停用，请在配置表「{BATCH_RENAME_RULES_SHEET}」右侧把「组是否启用」改为 是 或留空。"
+            )?;
+            continue;
+        }
+        if rule_set.rules.is_empty() {
+            writeln!(
+                output,
+                "[提示] 该规则组没有可执行的规则，请检查「执行规则」与规则库的启用状态。"
+            )?;
+            continue;
+        }
+        return Ok(Some(rule_set));
+    }
+}
+
+fn choose_rename_scope<R, W>(
+    input: &mut R,
+    output: &mut W,
+) -> Result<Option<RenameScope>>
+where
+    R: BufRead,
+    W: Write,
+{
+    loop {
+        writeln!(output, "替换范围：")?;
+        writeln!(output, "  1  仅文件名（不含扩展名，文件）")?;
+        writeln!(output, "  2  仅扩展名（文件）")?;
+        writeln!(output, "  3  全名（含扩展名，文件）")?;
+        writeln!(output, "  4  文件夹名")?;
+        writeln!(output, "  0  取消")?;
+        let Some(choice) = read_menu_choice(input, output, "替换范围> ")? else {
+            return Ok(None);
+        };
+        match choice.trim() {
+            "0" => return Ok(None),
+            "1" => return Ok(Some(RenameScope::Stem)),
+            "2" => return Ok(Some(RenameScope::Extension)),
+            "3" => return Ok(Some(RenameScope::FullName)),
+            "4" => return Ok(Some(RenameScope::FolderName)),
+            _ => writeln!(output, "仅接受 1、2、3、4 或 0。")?,
+        }
+    }
+}
+
+fn choose_rename_folders<R, W>(
+    input: &mut R,
+    output: &mut W,
+    title: &str,
+    allow_native_dialog: bool,
+) -> Result<Option<Vec<PathBuf>>>
+where
+    R: BufRead,
+    W: Write,
+{
+    let mut folders = Vec::new();
+    if allow_native_dialog {
+        if let Some(selected) = native_folder_dialog(title) {
+            folders.push(selected);
+        }
+    }
+    if folders.is_empty() {
+        writeln!(
+            output,
+            "→ 可手动输入文件夹路径（多个路径用分号分隔），或输入 0 取消："
+        )?;
+        let Some(raw) = read_menu_choice(input, output, "文件夹路径> ")? else {
+            return Ok(None);
+        };
+        let Some(paths) = parse_manual_path_list(&raw) else {
+            return Ok(None);
+        };
+        folders.extend(paths);
+        return Ok(Some(folders));
+    }
+    writeln!(output, "→ 已选择文件夹 {} 个：", folders.len())?;
+    for (index, folder) in folders.iter().enumerate() {
+        writeln!(output, "  {}. {}", index + 1, display_path_for_user(folder))?;
+    }
+    writeln!(output, "→ 可补充其它文件夹路径（分号分隔，留空继续）：")?;
+    if let Some(raw) = read_menu_choice(input, output, "补充路径> ")? {
+        if let Some(paths) = parse_manual_path_list(&raw) {
+            folders.extend(paths);
+        }
+    }
+    Ok(Some(folders))
+}
+
+fn choose_rename_targets_for_menu<R, W>(
+    scope: RenameScope,
+    input: &mut R,
+    output: &mut W,
+    allow_native_dialog: bool,
+) -> Result<Option<Vec<PathBuf>>>
+where
+    R: BufRead,
+    W: Write,
+{
+    if !scope.targets_folders() {
+        let Some(files) = choose_source_files_or_folders(
+            "选择批量重命名的文件",
+            NativeFileFilter::AllFiles,
+            input,
+            output,
+            allow_native_dialog,
+        )?
+        else {
+            return Ok(None);
+        };
+        if files.is_empty() {
+            writeln!(output, "[提示] 所选范围内没有符合条件的文件。")?;
+            return Ok(None);
+        }
+        return Ok(Some(files));
+    }
+    loop {
+        writeln!(output, "选择要改名的文件夹：")?;
+        writeln!(output, "  1  直接选择文件夹本身（可多选）")?;
+        writeln!(output, "  2  选择父文件夹（仅当前层的子文件夹）")?;
+        writeln!(output, "  3  选择父文件夹（递归子文件夹）")?;
+        writeln!(output, "  0  取消")?;
+        let Some(mode) = read_menu_choice(input, output, "选择方式> ")? else {
+            return Ok(None);
+        };
+        let mode = mode.trim().to_owned();
+        if mode == "0" {
+            return Ok(None);
+        }
+        if !matches!(mode.as_str(), "1" | "2" | "3") {
+            writeln!(output, "仅接受 1、2、3 或 0。")?;
+            continue;
+        }
+        let title = if mode == "1" {
+            "选择要改名的文件夹（可多选）"
+        } else {
+            "选择包含目标文件夹的父文件夹"
+        };
+        let Some(selected) = choose_rename_folders(input, output, title, allow_native_dialog)?
+        else {
+            return Ok(None);
+        };
+        let (recursive, include_given) = match mode.as_str() {
+            "1" => (false, true),
+            "2" => (false, false),
+            _ => (true, false),
+        };
+        let targets = collect_rename_targets(scope, &selected, recursive, include_given)?;
+        if targets.is_empty() {
+            writeln!(output, "[提示] 所选范围内没有可改名的文件夹。")?;
+            return Ok(None);
+        }
+        print_selected_folders(output, &targets)?;
+        return Ok(Some(targets));
+    }
+}
+
+fn run_interactive_batch_rename_rules_menu<R, W>(
+    input: &mut R,
+    output: &mut W,
+    config_path: &Path,
+    global: &GlobalConfig,
+    log_view: &str,
+    allow_native_dialog: bool,
+) -> Result<()>
+where
+    R: BufRead,
+    W: Write,
+{
+    let rule_sets = match load_rename_rule_sets(config_path) {
+        Ok(rule_sets) => rule_sets,
+        Err(error) => {
+            writeln!(output, "[失败] 无法读取批量重命名规则：{error:#}")?;
+            return Ok(());
+        }
+    };
+    let Some(rule_set) = choose_rename_rule_set(input, output, &rule_sets)? else {
+        writeln!(output, "[已取消]")?;
+        return Ok(());
+    };
+    let Some(scope) = choose_rename_scope(input, output)? else {
+        writeln!(output, "[已取消]")?;
+        return Ok(());
+    };
+    let Some(targets) =
+        choose_rename_targets_for_menu(scope, input, output, allow_native_dialog)?
+    else {
+        writeln!(output, "[已取消]")?;
+        return Ok(());
+    };
+    let plan = build_rename_plan(&rule_set, scope, &targets);
+    let preview_path = match write_rename_preview_workbook(&plan, &global.output_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            writeln!(output, "[失败] 无法生成改名预览 Excel：{error:#}")?;
+            return Ok(());
+        }
+    };
+    writeln!(
+        output,
+        "→ 改名预览文件：{}",
+        display_path_for_user(&preview_path)
+    )?;
+    write!(output, "{}", format_rename_plan_preview(&plan))?;
+    let counts = plan.counts();
+    if counts.pending == 0 {
+        writeln!(
+            output,
+            "[提示] 没有待执行的改名（待改名 0 项），未修改任何文件或文件夹。"
+        )?;
+        return Ok(());
+    }
+    let Some(answer) = read_menu_choice(input, output, "确认执行以上改名？[y/N] > ")? else {
+        writeln!(output, "[已取消]")?;
+        return Ok(());
+    };
+    if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "是") {
+        writeln!(output, "[已取消]")?;
+        return Ok(());
+    }
+    execute_rename_rules_with_session(&global.log_dir, log_view, false, move || {
+        Ok((plan, Some(preview_path)))
+    })?;
+    Ok(())
+}
+
+fn execute_rename_rules_with_session<F>(
+    log_dir: &Path,
+    log_view: &str,
+    dry_run: bool,
+    build_plan: F,
+) -> Result<RenameRulesRunOutcome>
+where
+    F: FnOnce() -> Result<(RenamePlan, Option<PathBuf>)>,
+{
+    use pytools_core::run_logging::{FileStatus, Level};
+    let mut unified = UnifiedRunSession::new(log_dir, "PT-4-12", "批量重命名文件", log_view, None);
+    let plan_started = Instant::now();
+    unified.progress(
+        Level::Info,
+        "rename_plan",
+        "configuration",
+        "started",
+        "正在读取批量重命名规则并生成改名计划",
+        None,
+        Some("Calamine"),
+        None,
+    );
+    let (mut plan, preview_path) = match build_plan() {
+        Ok((plan, preview_path)) => (plan, preview_path),
+        Err(error) => {
+            unified.operation_failure(
+                "configuration_and_plan",
+                "RENAME_RULESET_FAILED",
+                "读取批量重命名规则或生成改名计划失败",
+                &error,
+            );
+            let (summary, _) = unified.finish(true, false, false, &[], None, None, None);
+            if log_view == "user" {
+                emit_unified_terminal_summary_with_outputs(&summary, &[]);
+            }
+            return Err(error);
+        }
+    };
+    let mut counts = plan.counts();
+    unified.progress(
+        Level::Info,
+        "rename_plan",
+        "configuration",
+        "completed",
+        &format!(
+            "批量重命名计划生成完成：待改名 {} 项，冲突 {} 项，无效名 {} 项，未变化 {} 项，跳过 {} 项",
+            counts.pending,
+            counts.conflict,
+            counts.invalid,
+            counts.unchanged,
+            counts.skipped
+        ),
+        Some(plan_started.elapsed().as_millis()),
+        Some("Calamine"),
+        None,
+    );
+    let source_paths: Vec<PathBuf> = plan
+        .rows
+        .iter()
+        .map(|row| PathBuf::from(&row.source_path))
+        .collect();
+    unified.set_inputs(&source_paths, Some(plan.rows.len()));
+    unified.set_business_metric("规则组", serde_json::json!(plan.rule_set));
+    unified.set_business_metric("规则数", serde_json::json!(plan.rule_count));
+    unified.set_business_metric("替换范围", serde_json::json!(plan.scope.label()));
+    if dry_run {
+        if log_view != "off" {
+            if let Some(path) = &preview_path {
+                eprintln!("改名预览文件：{}", display_path_for_user(path));
+            }
+            eprintln!("{}", format_rename_plan_preview(&plan));
+        }
+    } else {
+        let apply_started = Instant::now();
+        unified.progress(
+            Level::Info,
+            "rename_apply",
+            "rename",
+            "started",
+            &format!("开始执行批量改名：计划改名 {} 项", counts.pending),
+            None,
+            None,
+            None,
+        );
+        apply_rename_plan(&mut plan);
+        counts = plan.counts();
+        unified.progress(
+            Level::Info,
+            "rename_apply",
+            "rename",
+            "completed",
+            &format!(
+                "批量改名执行完成：已改名 {} 项，失败 {} 项",
+                counts.renamed, counts.failed
+            ),
+            Some(apply_started.elapsed().as_millis()),
+            None,
+            None,
+        );
+    }
+    for (index, row) in plan.rows.iter().enumerate() {
+        let (file_status, attempted, message, error_code) = if dry_run {
+            match row.status {
+                RenameRowStatus::Pending => (
+                    FileStatus::Succeeded,
+                    true,
+                    format!("仅预览：计划改名为 {}", row.new_name),
+                    None,
+                ),
+                RenameRowStatus::Unchanged => (
+                    FileStatus::Skipped,
+                    false,
+                    "规则应用后名称不变".to_owned(),
+                    None,
+                ),
+                _ => (FileStatus::Skipped, false, row.reason.clone(), None),
+            }
+        } else {
+            match row.status {
+                RenameRowStatus::Renamed => (
+                    FileStatus::Succeeded,
+                    true,
+                    format!("已改名为 {}", row.new_name),
+                    None,
+                ),
+                RenameRowStatus::Failed => (
+                    FileStatus::Failed,
+                    true,
+                    row.reason.clone(),
+                    Some("FILE_RENAME_FAILED"),
+                ),
+                RenameRowStatus::Unchanged => (
+                    FileStatus::Skipped,
+                    false,
+                    "规则应用后名称不变".to_owned(),
+                    None,
+                ),
+                _ => (FileStatus::Skipped, false, row.reason.clone(), None),
+            }
+        };
+        unified.file_result(
+            index + 1,
+            file_status,
+            attempted,
+            "rename",
+            &message,
+            error_code,
+            None,
+        );
+    }
+    if dry_run {
+        unified.set_business_metric("计划改名数", serde_json::json!(counts.pending));
+        unified.set_business_metric("冲突数", serde_json::json!(counts.conflict));
+        unified.set_business_metric("无效名数", serde_json::json!(counts.invalid));
+    } else {
+        unified.set_business_metric("实际改名数", serde_json::json!(counts.renamed));
+        unified.set_business_metric("失败数", serde_json::json!(counts.failed));
+        unified.set_business_metric("冲突数", serde_json::json!(counts.conflict));
+        unified.set_business_metric("无效名数", serde_json::json!(counts.invalid));
+    }
+    unified.set_business_metric("未变化数", serde_json::json!(counts.unchanged));
+    let no_op = if dry_run {
+        counts.pending == 0
+    } else {
+        counts.renamed == 0 && counts.failed == 0
+    };
+    let output_paths: Vec<PathBuf> = preview_path.iter().cloned().collect();
+    let (summary, run_summary_path) =
+        unified.finish(false, false, no_op, &output_paths, None, None, None);
+    let run_id = summary.run_id.clone();
+    if log_view == "user" {
+        emit_unified_terminal_summary_with_outputs(&summary, &[]);
+    }
+    Ok(RenameRulesRunOutcome {
+        plan,
+        run_id,
+        run_summary_path,
+        preview_path,
+    })
+}
+
+fn run_rename_rules(arguments: Vec<String>) -> Result<()> {
+    let mut arguments = arguments.into_iter();
+    let mut config_path = None::<PathBuf>;
+    let mut rule_set_name = None::<String>;
+    let mut scope = None::<RenameScope>;
+    let mut recursive = false;
+    let mut dry_run = false;
+    let mut yes = false;
+    let mut list = false;
+    let mut log_dir = None::<PathBuf>;
+    let mut log_view = "user".to_owned();
+    let mut output_dir = None::<PathBuf>;
+    let mut paths = Vec::<PathBuf>::new();
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--config" => {
+                config_path = Some(PathBuf::from(
+                    arguments.next().context("--config requires a path")?,
+                ));
+            }
+            "--rule-set" => {
+                rule_set_name = Some(arguments.next().context("--rule-set requires a value")?);
+            }
+            "--scope" => {
+                let value = arguments.next().context("--scope requires a value")?;
+                scope = Some(RenameScope::parse(&value).with_context(|| {
+                    format!(
+                        "unrecognized --scope {value:?}; expected stem, extension, full, or folder"
+                    )
+                })?);
+            }
+            "--recursive" => recursive = true,
+            "--dry-run" => dry_run = true,
+            "--yes" | "-y" => yes = true,
+            "--list" => list = true,
+            "--output-dir" => {
+                output_dir = Some(PathBuf::from(
+                    arguments.next().context("--output-dir requires a path")?,
+                ));
+            }
+            "--log-dir" => {
+                log_dir = Some(PathBuf::from(
+                    arguments.next().context("--log-dir requires a path")?,
+                ));
+            }
+            "--log-view" => {
+                log_view = arguments
+                    .next()
+                    .context("--log-view requires user, developer, or off")?;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return Ok(());
+            }
+            value if value.starts_with('-') => bail!("unknown option {value:?}"),
+            path => paths.push(PathBuf::from(path)),
+        }
+    }
+    let config_path = config_path.context("--config is required")?;
+    anyhow::ensure!(
+        matches!(log_view.as_str(), "user" | "developer" | "off"),
+        "--log-view must be user, developer, or off"
+    );
+    if list {
+        let rule_sets = load_rename_rule_sets(&config_path)?;
+        print!("{}", format_rename_rule_sets(&rule_sets));
+        for rule_set in &rule_sets {
+            println!("规则组「{}」：", rule_set.name);
+            print!("{}", format_rename_rule_list(rule_set));
+        }
+        return Ok(());
+    }
+    let rule_set_name = rule_set_name.context("--rule-set is required (or use --list)")?;
+    let scope = scope.context("--scope is required: stem, extension, full, or folder")?;
+    anyhow::ensure!(!paths.is_empty(), "provide at least one file or folder path");
+    anyhow::ensure!(
+        !(dry_run && yes),
+        "--dry-run and --yes cannot be combined"
+    );
+    anyhow::ensure!(
+        dry_run || yes,
+        "non-interactive execution requires --yes to confirm renames, or use --dry-run to preview"
+    );
+    let log_dir = log_dir.unwrap_or_else(pytools_core::run_logging::default_log_dir);
+    let output_dir = output_dir.unwrap_or_else(|| {
+        pytools_core::config::load_global(&config_path)
+            .map(|global| global.output_dir)
+            .unwrap_or_else(|_| PathBuf::from("output"))
+    });
+    let config_for_plan = config_path.clone();
+    let rule_set_for_plan = rule_set_name.clone();
+    let outcome = execute_rename_rules_with_session(&log_dir, &log_view, dry_run, move || {
+        let rule_sets = load_rename_rule_sets(&config_for_plan)?;
+        let Some(rule_set) = find_rename_rule_set(&rule_sets, &rule_set_for_plan) else {
+            let available = rule_sets
+                .iter()
+                .map(|rule_set| rule_set.name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            bail!(
+                "配置表「{BATCH_RENAME_RULES_SHEET}」中找不到规则组「{rule_set_for_plan}」；可用规则组：{available}"
+            );
+        };
+        anyhow::ensure!(
+            rule_set.enabled,
+            "规则组「{rule_set_for_plan}」已停用，请在配置表「{BATCH_RENAME_RULES_SHEET}」右侧将「组是否启用」设为 是 或留空"
+        );
+        anyhow::ensure!(
+            !rule_set.rules.is_empty(),
+            "规则组「{rule_set_for_plan}」没有可执行的规则"
+        );
+        let targets = collect_rename_targets(scope, &paths, recursive, true)?;
+        let plan = build_rename_plan(rule_set, scope, &targets);
+        let preview_path = write_rename_preview_workbook(&plan, &output_dir)?;
+        Ok((plan, Some(preview_path)))
+    })?;
+    let plan = outcome.plan;
+    let preview_path = outcome.preview_path;
+    let counts = plan.counts();
+    let rule_set_name = plan.rule_set.clone();
+    let rule_count = plan.rule_count;
+    let scope_name = plan.scope.cli_name();
+    let mut output = serde_json::json!({
+        "feature_id": "PT-4-12",
+        "dry_run": dry_run,
+        "rule_set": rule_set_name,
+        "rule_count": rule_count,
+        "scope": scope_name,
+        "counts": counts,
+        "plan": plan,
+        "run_id": outcome.run_id,
+    });
+    if let Some(path) = outcome.run_summary_path {
+        output["run_summary_path"] = serde_json::json!(path);
+    }
+    if let Some(path) = preview_path {
+        output["preview_path"] = serde_json::json!(path);
+    }
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
 fn run_local_filename_map(arguments: Vec<String>) -> Result<()> {
     let mut arguments = arguments.into_iter();
     let mut config_path = None::<PathBuf>;
@@ -25352,7 +26006,7 @@ fn print_usage() {
     eprintln!(
         "Usage:\n\
          pytools [menu] [--config <config.xlsx>] [--log-dir <directory>] [--log-view user|developer|off]\n\
-         no command opens the rustTools menu; available categories: 1 (data extraction and summaries 1-7), 2 (configured deduplication and append 1-4), 3 (static print 3-1 and precheck 3-3), 4 (file processing 1-7), 5 (special reports 1-7), 6 (archive preview and copy), and 7 (configuration and quick actions 1-5)\n\
+         no command opens the rustTools menu; available categories: 1 (data extraction and summaries 1-7), 2 (configured deduplication and append 1-4), 3 (static print 3-1 and precheck 3-3), 4 (file processing 1-8), 5 (special reports 1-7), 6 (archive preview and copy), and 7 (configuration and quick actions 1-5)\n\
          timeline-precheck --config <workbook.xlsx>\n\
          timeline-compare --config <workbook.xlsx> --template <workbook.xlsx> [--log-dir <dir>] [--log-view user|developer|off] <source.xlsx>...\n\
          timeline-extract --config <workbook.xlsx> [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] [--capabilities <json> --platform <id> [--commit-target]] [<source.xlsx>...]\n\
@@ -25413,6 +26067,7 @@ fn print_usage() {
          pytools unrename-by-content --config <workbook.xlsx> [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
          pytools rename-local-map --config <workbook.xlsx> [--log-dir <dir>] [--log-view user|developer|off] <file>...\n\
          pytools rename-batch --config <workbook.xlsx> [--log-dir <dir>] [--log-view user|developer|off] [<file-or-directory>...]\n\
+         pytools rename-rules --config <workbook.xlsx> --rule-set <group> --scope stem|extension|full|folder [--recursive] [--dry-run | --yes] [--output-dir <dir>] [--log-dir <dir>] [--log-view user|developer|off] [--list] <file-or-directory>...\n\
          The region-sum command runs the Rust non-COM regional total check. Without --config,\n\
          output defaults to ./output. Logs default to the per-user Rust-Tools state directory\n\
          unless --log-dir or the global configuration specifies another path. File-sort-prefix\n\

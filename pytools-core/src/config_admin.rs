@@ -135,6 +135,25 @@ const SHEET_SPECS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "批量重命名",
+        &[
+            "规则名称",
+            "是否启用",
+            "操作",
+            "匹配方式",
+            "查找",
+            "替换",
+            "区分大小写",
+            "适用后缀",
+            "备注",
+            "",
+            "规则组",
+            "组是否启用",
+            "执行规则",
+            "组备注",
+        ],
+    ),
+    (
         "归档类型配置",
         &[
             "是否启用",
@@ -283,6 +302,9 @@ pub fn initialize_new_config(path: impl AsRef<Path>) -> Result<ConfigInitResult>
         let sheet = workbook.add_worksheet();
         sheet.set_name(*sheet_name)?;
         for (col, header) in headers.iter().enumerate() {
+            if header.is_empty() {
+                continue;
+            }
             sheet.write_string(0, col as u16, *header)?;
             if let Some(note) = header_note(sheet_name, header) {
                 // Keep the author as comment metadata; rust_xlsxwriter prefixes
@@ -370,6 +392,9 @@ fn ensure_header_layout_unambiguous(
 ) -> Result<()> {
     let mut expected_columns = BTreeMap::<&str, Vec<usize>>::new();
     for (index, header) in headers.iter().enumerate() {
+        if header.is_empty() {
+            continue;
+        }
         expected_columns.entry(header).or_default().push(index + 1);
     }
 
@@ -439,6 +464,9 @@ pub fn build_config_repair_plan(
         if let Some(sheet) = dump.sheets.iter().find(|sheet| sheet.name == *sheet_name) {
             ensure_header_layout_unambiguous(sheet_name, sheet, headers)?;
             for (column, header) in headers.iter().enumerate() {
+                if header.is_empty() {
+                    continue;
+                }
                 let address = format!("{}1", column_letters(column + 1));
                 if sheet.formulas.contains_key(&address) || cell_text(sheet, &address) != *header {
                     operations.push(EditOperation::SetCellValue {
@@ -463,6 +491,9 @@ pub fn build_config_repair_plan(
                 name: (*sheet_name).to_owned(),
             });
             for (column, header) in headers.iter().enumerate() {
+                if header.is_empty() {
+                    continue;
+                }
                 let address = format!("{}1", column_letters(column + 1));
                 operations.push(EditOperation::SetCellValue {
                     sheet: (*sheet_name).to_owned(),
@@ -1241,6 +1272,71 @@ const HEADER_NOTES: &[(&str, &str, &str)] = &[
         "重命名配置",
         "备注",
         "备注字段（仅人工说明）：程序不读取。建议写适用文件或报表类型。",
+    ),
+    (
+        "批量重命名",
+        "规则名称",
+        "关键字段（程序读取）：规则库唯一名称，不能重复；规则组按名称引用。左侧规则库每行一条规则，预置规则默认停用。",
+    ),
+    (
+        "批量重命名",
+        "是否启用",
+        "关键字段（程序读取）：留空=启用；否/N/0/false/停用/禁用=停用该规则。停用的规则不能在已启用的规则组中引用。",
+    ),
+    (
+        "批量重命名",
+        "操作",
+        "关键字段（程序读取）：替换（默认、留空）/转小写/转大写/单词首字母大写/句首大写；大小写操作作用于本次选择的范围文本。",
+    ),
+    (
+        "批量重命名",
+        "匹配方式",
+        "关键字段（程序读取）：替换操作使用；普通（默认，按字面替换）或正则（支持 $1、${name} 捕获组引用）。大小写操作不使用此列。",
+    ),
+    (
+        "批量重命名",
+        "查找",
+        "关键字段（程序读取）：替换操作使用，必须非空；按单元格原样读取（保留首尾空格）。正则可直接填 \\s+、\\d+、\\x20 等；查找单个空格建议在正则模式填 \\x20。大小写操作不使用此列。",
+    ),
+    (
+        "批量重命名",
+        "替换",
+        "关键字段（程序读取）：替换后的文本；留空表示删除匹配内容；普通模式不解析 $ 捕获组；替换为空格可写 \\x20。大小写操作不使用此列。",
+    ),
+    (
+        "批量重命名",
+        "区分大小写",
+        "关键字段（程序读取）：替换操作使用；留空=不区分大小写（默认），填 是/Y/1 区分大小写；正则内联 (?i) 也可用。大小写操作不使用此列。",
+    ),
+    (
+        "批量重命名",
+        "适用后缀",
+        "可选：如 xlsx;.xls 或 txt，多个用分号/逗号分隔；* 或留空=所有文件；填写具体后缀后该规则不作用于文件夹。",
+    ),
+    (
+        "批量重命名",
+        "备注",
+        "备注字段（仅人工说明）：程序不读取。",
+    ),
+    (
+        "批量重命名",
+        "规则组",
+        "关键字段（程序读取）：右侧规则组配置，一个规则组占一行且名称唯一；菜单和 CLI 按名称选择规则组。",
+    ),
+    (
+        "批量重命名",
+        "组是否启用",
+        "关键字段（程序读取）：留空=启用；否/N/0/false/停用=停用。停用的规则组只显示、不可执行。",
+    ),
+    (
+        "批量重命名",
+        "执行规则",
+        "关键字段（程序读取）：按顺序填写左侧规则库中的规则名称，多个用分号或逗号分隔（也支持 →、->、换行）。引用的规则必须在规则库中启用。示例：去除首尾空格;压缩连续空格;去除末尾括号编号",
+    ),
+    (
+        "批量重命名",
+        "组备注",
+        "备注字段（仅人工说明）：程序不读取。",
     ),
     (
         "归档类型配置",

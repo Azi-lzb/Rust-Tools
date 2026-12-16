@@ -381,7 +381,7 @@ fn rename_to_available_path(source: &Path, desired_path: &Path) -> io::Result<Pa
 }
 
 #[cfg(windows)]
-fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
@@ -404,7 +404,7 @@ fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()>
 }
 
 #[cfg(target_os = "linux")]
-fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::raw::c_int;
     use std::os::unix::ffi::OsStrExt;
@@ -434,7 +434,7 @@ fn rename_without_replacing(source: &Path, destination: &Path) -> io::Result<()>
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn rename_without_replacing(_source: &Path, _destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replacing(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "atomic no-replace rename is unavailable on this platform",
