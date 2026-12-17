@@ -233,6 +233,39 @@ fn archive_sorts_explicit_root_files_and_skips_already_archived_subfolders() -> 
     );
     assert!(preview.rows.iter().any(|row| row.category == "202609"));
     assert!(preview.rows.iter().any(|row| row.category == "202610"));
+    let archived_skip = preview
+        .rows
+        .iter()
+        .find(|row| row.file_name == "2025.01.xlsx")
+        .expect("archived subfolder file must be reported as skipped");
+    assert!(
+        archived_skip.status.contains("位于归档目标目录的子文件夹内"),
+        "{:?}",
+        archived_skip
+    );
+    let output_skip = archive_by_date_preview(
+        std::slice::from_ref(&preview.output),
+        &archive,
+        &reports,
+        None,
+    )?;
+    assert!(output_skip
+        .rows
+        .iter()
+        .any(|row| row.status.contains("位于输出目录内")));
+    assert_eq!(
+        output_skip
+            .rows
+            .iter()
+            .filter(|row| row.status == "待归档")
+            .count(),
+        0
+    );
+    let subdir_skip = archive_by_date_preview(&[archive.join("202609")], &archive, &reports, None)?;
+    assert!(subdir_skip
+        .rows
+        .iter()
+        .any(|row| row.status.contains("位于归档目标目录的子文件夹内")));
     let directory_preview =
         archive_by_date_preview(&[archive.clone()], &archive, &reports, None)?;
     assert_eq!(

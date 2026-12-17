@@ -186,7 +186,8 @@ fn archive(
         target_root_identity.clone(),
         archive_path_identity(output_dir)?,
     ];
-    let (files, invalid) = collect_files(paths, &excluded, &target_root_identity)?;
+    let (files, invalid, skipped_inputs) =
+        collect_files(paths, &excluded, &target_root_identity)?;
     let mut planned = HashSet::new();
     let mut rows = Vec::new();
     for path in invalid {
@@ -203,6 +204,23 @@ fn archive(
             planned_target_path: String::new(),
             target_path: String::new(),
             status: "跳过：非文件".into(),
+            note: String::new(),
+        });
+    }
+    for (path, reason) in skipped_inputs {
+        rows.push(ArchiveRow {
+            source_sha256: None,
+            source_path: path.display().to_string(),
+            file_name: path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            mode: kind.into(),
+            category: String::new(),
+            target_dir: String::new(),
+            planned_target_path: String::new(),
+            target_path: String::new(),
+            status: reason,
             note: String::new(),
         });
     }
@@ -513,9 +531,10 @@ fn collect_files(
     paths: &[PathBuf],
     excluded: &[PathBuf],
     target_root_identity: &Path,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, String)>)> {
     let mut files = Vec::new();
     let mut invalid = Vec::new();
+    let mut skipped_inputs = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
         let metadata = match fs::metadata(path) {
@@ -537,6 +556,11 @@ fn collect_files(
                     // collect only its direct files (files waiting to be
                     // sorted) and never re-ingest category subfolders.
                     collect_archive_root_direct_files(path, &mut files, &mut seen)?;
+                } else {
+                    skipped_inputs.push((
+                        path.clone(),
+                        "跳过：位于归档目标目录的子文件夹内（不重复归档）".to_owned(),
+                    ));
                 }
                 continue;
             }
@@ -548,12 +572,20 @@ fn collect_files(
                 .parent()
                 .is_some_and(|parent| parent == target_root_identity);
             if !metadata.is_file() || !direct_child {
+                skipped_inputs.push((
+                    path.clone(),
+                    "跳过：位于归档目标目录的子文件夹内（不重复归档）".to_owned(),
+                ));
                 continue;
             }
         } else if excluded
             .iter()
             .any(|root| identity.starts_with(root))
         {
+            skipped_inputs.push((
+                path.clone(),
+                "跳过：位于输出目录内（不作为归档源）".to_owned(),
+            ));
             continue;
         }
         if metadata.is_dir() {
@@ -584,11 +616,22 @@ fn collect_files(
             if seen.insert(key) {
                 files.push(path.clone());
             }
+        } else if metadata.is_file()
+            && path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .starts_with("~$")
+        {
+            skipped_inputs.push((
+                path.clone(),
+                "跳过：Office 临时文件（~$）".to_owned(),
+            ));
         } else {
             invalid.push(path.clone());
         }
     }
-    Ok((files, invalid))
+    Ok((files, invalid, skipped_inputs))
 }
 
 fn collect_archive_root_direct_files(

@@ -22111,7 +22111,10 @@ fn run_archive_menu_operation(
             for row in &result.rows {
                 let level = if row.status.starts_with("失败") {
                     Some(Level::Error)
-                } else if row.status.starts_with("无效") {
+                } else if row.status.starts_with("跳过")
+                    || row.status.starts_with("未识别")
+                    || row.status.starts_with("无效")
+                {
                     Some(Level::Warn)
                 } else {
                     None

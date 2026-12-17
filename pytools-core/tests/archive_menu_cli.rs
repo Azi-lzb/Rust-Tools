@@ -252,6 +252,30 @@ fn archive_copy_menu_supports_current_level_and_recursive_folder_selection() -> 
     Ok(())
 }
 
+#[test]
+fn archive_menu_reports_why_an_archived_subfolder_file_was_skipped() -> Result<()> {
+    let root = TestDirectory::new()?;
+    let config = create_app_config(root.path())?;
+    let target = root.path().join("date-target");
+    let archived = target.join("202609").join("2026.09.xlsx");
+    write_source(&archived, b"archived")?;
+    let input = format!(
+        "6\n4\n1\n{}\n{}\n0\n",
+        archived.display(),
+        target.display()
+    );
+    let output = run_menu(&config, "user", &input)?;
+    assert_menu_success(&output, "PT-8-4")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("2026.09.xlsx"), "{stderr}");
+    assert!(
+        stderr.contains("位于归档目标目录的子文件夹内"),
+        "{stderr}"
+    );
+    assert!(!target.join("202609").join("2026.09_1.xlsx").exists());
+    Ok(())
+}
+
 fn create_app_config(root: &Path) -> Result<PathBuf> {
     let app_dir = root.join("app");
     let config_dir = app_dir.join("config");
