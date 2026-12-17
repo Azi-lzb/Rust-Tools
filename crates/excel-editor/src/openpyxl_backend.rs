@@ -3382,7 +3382,9 @@ fn defined_name_identity(name: &CanonicalDefinedName) -> (Option<String>, String
 
 fn is_print_area_name(element: &CanonicalXmlElement) -> bool {
     element.attributes.iter().any(|(namespace, name, value)| {
-        namespace.is_empty() && name == "name" && value.eq_ignore_ascii_case("_xlnm.Print_Area")
+        namespace.is_empty()
+            && name == "name"
+            && value.eq_ignore_ascii_case("_xlnm.Print_Area")
     })
 }
 

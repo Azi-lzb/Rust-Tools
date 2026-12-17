@@ -13,7 +13,7 @@
     "worksheet_names_dimensions_values_and_types": "preserved"
   },
   "compared_cells": 44,
-  "entry_point": "pytools menu -> 7 -> 6",
+  "entry_point": "pytools menu -> 5 -> 6",
   "inputs": {
     "damaged_xlsx_expected_failures": 1,
     "filtered_unverified_formats": 1,
@@ -22,9 +22,9 @@
   "schema_version": 1,
   "stats": {
     "extracted_sheets": 4,
-    "failed_files": 1,
+    "failed_files": 2,
     "files": 2,
-    "output_files": 1
+    "output_files": 4
   },
   "status": "passed",
   "suite": "pytools.sheet_extract_area_menu_parity",
