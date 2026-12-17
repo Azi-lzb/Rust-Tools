@@ -198,6 +198,68 @@ fn archive_nested_destination_does_not_reingest_previous_archive_files() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn archive_sorts_explicit_root_files_and_skips_already_archived_subfolders() -> Result<()> {
+    let d = Root::new();
+    let archive = d.p("数据归档");
+    let existing = archive.join("202609").join("2025.01.xlsx");
+    fs::create_dir_all(existing.parent().unwrap())?;
+    fs::write(&existing, b"existing archive")?;
+    let sep = archive.join("2026.09.xlsx");
+    let oct = archive.join("2026.10.xlsx");
+    fs::write(&sep, b"sep")?;
+    fs::write(&oct, b"oct")?;
+    let reports = d.p("reports");
+    let preview = archive_by_date_preview(
+        &[sep.clone(), oct.clone(), existing.clone()],
+        &archive,
+        &reports,
+        None,
+    )?;
+    assert_eq!(
+        preview
+            .rows
+            .iter()
+            .filter(|row| row.status == "待归档")
+            .count(),
+        2,
+        "direct files in the archive root must remain valid sources: {:?}",
+        preview
+            .rows
+            .iter()
+            .map(|row| (&row.source_path, &row.category, &row.status))
+            .collect::<Vec<_>>()
+    );
+    assert!(preview.rows.iter().any(|row| row.category == "202609"));
+    assert!(preview.rows.iter().any(|row| row.category == "202610"));
+    let directory_preview =
+        archive_by_date_preview(&[archive.clone()], &archive, &reports, None)?;
+    assert_eq!(
+        directory_preview.rows.len(),
+        2,
+        "explicit archive root directory must only pick its direct files"
+    );
+    assert!(directory_preview
+        .rows
+        .iter()
+        .all(|row| row.file_name != "2025.01.xlsx"));
+    let copy = archive_by_date_copy(&[sep.clone(), oct.clone()], &archive, &reports, None)?;
+    assert_eq!(copy.copied, 2);
+    assert_eq!(copy.failed, 0);
+    assert_eq!(
+        fs::read(archive.join("202609").join("2026.09.xlsx"))?,
+        b"sep"
+    );
+    assert_eq!(
+        fs::read(archive.join("202610").join("2026.10.xlsx"))?,
+        b"oct"
+    );
+    assert_eq!(fs::read(&sep)?, b"sep");
+    assert_eq!(fs::read(&oct)?, b"oct");
+    assert_eq!(fs::read(&existing)?, b"existing archive");
+    Ok(())
+}
 #[test]
 #[ignore = "requires packaged Windows Python/openpyxl/pywin32 and Excel COM; execute explicitly with --include-ignored"]
 fn synthetic_python_cli_and_print_boundaries() -> Result<()> {

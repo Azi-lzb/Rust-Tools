@@ -181,11 +181,12 @@ fn archive(
             .transpose()?
             .unwrap_or_default()
     };
+    let target_root_identity = archive_path_identity(target_root)?;
     let excluded = [
-        archive_path_identity(target_root)?,
+        target_root_identity.clone(),
         archive_path_identity(output_dir)?,
     ];
-    let (files, invalid) = collect_files(paths, &excluded)?;
+    let (files, invalid) = collect_files(paths, &excluded, &target_root_identity)?;
     let mut planned = HashSet::new();
     let mut rows = Vec::new();
     for path in invalid {
@@ -508,17 +509,15 @@ fn load_type_config(path: &Path) -> Result<TypeConfig> {
     out.exclude = exclude;
     Ok(out)
 }
-fn collect_files(paths: &[PathBuf], excluded: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+fn collect_files(
+    paths: &[PathBuf],
+    excluded: &[PathBuf],
+    target_root_identity: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut files = Vec::new();
     let mut invalid = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
-        if excluded
-            .iter()
-            .any(|root| archive_path_identity(path).is_ok_and(|p| p.starts_with(root)))
-        {
-            continue;
-        }
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -530,6 +529,33 @@ fn collect_files(paths: &[PathBuf], excluded: &[PathBuf]) -> Result<(Vec<PathBuf
                     .with_context(|| format!("inspect archive input {}", path.display()));
             }
         };
+        let identity = archive_path_identity(path)?;
+        if identity.starts_with(target_root_identity) {
+            if metadata.is_dir() {
+                if identity.as_path() == target_root_identity {
+                    // The user explicitly selected the archive root itself:
+                    // collect only its direct files (files waiting to be
+                    // sorted) and never re-ingest category subfolders.
+                    collect_archive_root_direct_files(path, &mut files, &mut seen)?;
+                }
+                continue;
+            }
+            // An explicitly selected file that still lives directly in the
+            // archive root is a valid source for in-place date/type sorting.
+            // Files in existing category subfolders are already archived and
+            // must not become future sources again.
+            let direct_child = identity
+                .parent()
+                .is_some_and(|parent| parent == target_root_identity);
+            if !metadata.is_file() || !direct_child {
+                continue;
+            }
+        } else if excluded
+            .iter()
+            .any(|root| identity.starts_with(root))
+        {
+            continue;
+        }
         if metadata.is_dir() {
             let mut children = Vec::new();
             walk_files(path, &mut children, &mut HashSet::new(), excluded)?;
@@ -563,6 +589,40 @@ fn collect_files(paths: &[PathBuf], excluded: &[PathBuf]) -> Result<(Vec<PathBuf
         }
     }
     Ok((files, invalid))
+}
+
+fn collect_archive_root_direct_files(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(root)
+        .with_context(|| format!("scan archive directory {}", root.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    #[cfg(windows)]
+    entries.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
+    #[cfg(not(windows))]
+    entries.sort();
+    for path in entries {
+        let metadata = fs::metadata(&path)
+            .with_context(|| format!("inspect archive input {}", path.display()))?;
+        if metadata.is_file()
+            && !path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .starts_with("~$")
+        {
+            let key = path
+                .canonicalize()
+                .with_context(|| format!("resolve archive input {}", path.display()))?;
+            if seen.insert(key) {
+                files.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 fn walk_files(
     root: &Path,
